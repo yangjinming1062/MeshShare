@@ -99,9 +99,9 @@ pub(super) fn popup_monitor_menu(
         return Err("悬浮监控条尚未创建".to_string());
     };
     #[cfg(target_os = "windows")]
-    let lock_label = "锁定悬浮条（双击解锁）";
+    let lock_label = "锁定悬浮条";
     #[cfg(not(target_os = "windows"))]
-    let lock_label = "锁定悬浮条（忽略鼠标）";
+    let lock_label = "锁定悬浮条";
     let lock = MenuItem::with_id(&app, "monitor-lock-now", lock_label, true, None::<&str>)
         .map_err(|error| error.to_string())?;
     let hide = MenuItem::with_id(&app, "monitor-hide-now", "隐藏悬浮条", true, None::<&str>)
