@@ -80,7 +80,7 @@ cargo test --manifest-path backend/Cargo.toml --no-default-features --features h
 
 ## 发布
 
-推送 `vMAJOR.MINOR.PATCH` 标签触发[发布工作流](../.github/workflows/release.yml)。工作流以标签设定产物版本，验证并上传安装包和更新清单，发布为预发行版。完成平台验收后在 GitHub 将它晋级为稳定版，客户端从稳定版渠道获取更新。
+推送 `vMAJOR.MINOR.PATCH` 标签触发[发布工作流](../.github/workflows/release.yml)。工作流以标签设定产物版本，在草稿中上传并核对安装包和更新清单，全部通过后发布为稳定版并标记为 Latest，客户端从 Latest 发布获取更新。标签推送即对外发布，平台验收在打标签前完成。
 
 | 产物 | 架构与格式 |
 | --- | --- |
@@ -94,7 +94,7 @@ cargo test --manifest-path backend/Cargo.toml --no-default-features --features h
 - 发布说明由[生成脚本](../.github/scripts/gen_release_notes.py)根据提交生成，并追加[下载指南](../.github/release-download-guide.md)。`LLM_API_KEY` 使用 Actions Secret，`LLM_BASE_URL` 和 `LLM_MODEL_NAME` 可用 Secret 或 Variable。
 - 桌面与 Linux-headless 版的更新使用 Tauri 签名密钥。首次配置以 `npm --prefix backend run tauri -- signer generate --write-keys ~/.tauri/meshshare-updater.key` 在仓库外生成密钥，将公钥写入 [Tauri 配置](../backend/tauri.conf.json)，把原样的单行私钥存入 `TAURI_SIGNING_PRIVATE_KEY`，密码存入 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。客户端使用已内置的公钥验证更新，更换公钥需要手动升级已安装的客户端。
 - macOS 安装包采用 ad-hoc 签名。Android 覆盖安装须保持发布证书一致，通过 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 配置签名。版本号与签名校验见[发布工作流](../.github/workflows/release.yml)和[清单生成脚本](../.github/scripts/generate_updater_manifest.py)。
-- 重跑失败任务沿用标签对应的源码。修复发布脚本后用指向修复提交的新版本标签。重跑时按工作流报错检查多余附件，已晋级的稳定版受工作流保护。
+- 重跑失败任务沿用标签对应的源码，草稿状态的发布可继续填充附件。修复发布脚本后用指向修复提交的新版本标签。重跑时按工作流报错检查多余附件，已发布的版本不再接受覆盖。
 
 ## 平台验收
 

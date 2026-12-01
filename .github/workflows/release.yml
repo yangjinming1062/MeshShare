@@ -301,7 +301,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: release-notes
-      - name: Publish verified prerelease installers
+      - name: Publish verified installers
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -351,8 +351,8 @@ jobs:
           python3 -m json.tool latest.json >/dev/null
 
           mapfile -t matching_releases < <(gh release list --repo "$GH_REPO" --limit 100 \
-            --json tagName,isDraft,isPrerelease \
-            --jq ".[] | select(.tagName == \"$GITHUB_REF_NAME\") | [.tagName, .isDraft, .isPrerelease] | @tsv")
+            --json tagName,isDraft \
+            --jq ".[] | select(.tagName == \"$GITHUB_REF_NAME\") | [.tagName, .isDraft] | @tsv")
           if (( ${#matching_releases[@]} > 1 )); then
             echo "::error::Multiple releases for $GITHUB_REF_NAME. Resolve the duplicate releases before retrying."
             printf '%s\n' "${matching_releases[@]}"
@@ -360,14 +360,13 @@ jobs:
           fi
           if (( ${#matching_releases[@]} == 1 )); then
             release_id=$(gh release view "$GITHUB_REF_NAME" --repo "$GH_REPO" --json databaseId --jq '.databaseId')
-            release_state=$(gh release view "$GITHUB_REF_NAME" --repo "$GH_REPO" --json isDraft,isPrerelease --jq '[.isDraft, .isPrerelease] | @tsv')
-            IFS=$'\t' read -r is_draft is_prerelease <<< "$release_state"
-            if [[ "$is_draft" != "true" && "$is_prerelease" != "true" ]]; then
-              echo "::error::Release $GITHUB_REF_NAME is already stable; refusing to overwrite its manual promotion"
+            is_draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GH_REPO" --json isDraft --jq '.isDraft')
+            if [[ "$is_draft" != "true" ]]; then
+              echo "::error::Release $GITHUB_REF_NAME is already published; a re-run will not replace its assets. Publish a new tag or repair the release manually."
               exit 1
             fi
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --prerelease \
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
               --repo "$GH_REPO" --title "$GITHUB_REF_NAME" --notes-file release-notes.md
             release_id=$(gh release view "$GITHUB_REF_NAME" --repo "$GH_REPO" --json databaseId --jq '.databaseId')
           fi
@@ -397,5 +396,11 @@ jobs:
             echo "::error::Release assets do not match the installers and updater manifest for $GITHUB_REF_NAME"
             exit 1
           fi
-          gh release edit "$GITHUB_REF_NAME" --repo "$GH_REPO" --notes-file release-notes.md --draft=false --prerelease
-          echo "Published $GITHUB_REF_NAME as a prerelease; promote it manually after validation."
+          gh release edit "$GITHUB_REF_NAME" --repo "$GH_REPO" --notes-file release-notes.md --draft=false --prerelease=false
+          gh release edit "$GITHUB_REF_NAME" --repo "$GH_REPO" --latest
+          latest_tag=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name')
+          if [[ "$latest_tag" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::releases/latest resolves to $latest_tag instead of $GITHUB_REF_NAME"
+            exit 1
+          fi
+          echo "Published $GITHUB_REF_NAME as the latest stable release."

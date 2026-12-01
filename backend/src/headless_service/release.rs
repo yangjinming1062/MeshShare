@@ -44,7 +44,7 @@ pub(super) fn candidate(bytes: &[u8], current: &Version) -> Result<Option<(Versi
         return Ok(None);
     }
     let Some(asset) = manifest.platforms.remove("linux-x86_64-headless-deb") else {
-        // 第一份 headless 正式产物晋级前，最新稳定版只包含 GUI 安装包。
+        // 旧版稳定清单不含 headless 产物，此时不提供更新。
         return Ok(None);
     };
     let endpoint = endpoint()?;
