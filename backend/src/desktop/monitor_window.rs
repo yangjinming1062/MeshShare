@@ -1,3 +1,5 @@
+#[cfg(not(target_os = "linux"))]
+use crate::current_monitor_capabilities;
 #[cfg(target_os = "macos")]
 use crate::monitor::layout::monitor_height;
 #[cfg(target_os = "windows")]
@@ -7,7 +9,7 @@ use crate::monitor::layout::{MonitorPlacement, MONITOR_WIDTH};
 #[cfg(target_os = "windows")]
 use crate::windows;
 use crate::{
-    current_monitor_capabilities, effective_monitor_locked,
+    effective_monitor_locked,
     monitor::{devices::MonitorTarget, Controller},
     NodeRuntime,
 };
