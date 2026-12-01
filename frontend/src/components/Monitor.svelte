@@ -9,9 +9,14 @@
   type MonitorView = {
     metrics: HardwareMetrics | null;
     capabilities: MonitorCapabilities;
+    can_toggle_lock: boolean;
   };
 
   let view: MonitorView | null = null;
+  let pendingLock = false;
+  let pendingTimer: number | undefined;
+  let lockPulse = false;
+  let pulseTimer: number | undefined;
   $: metrics = isMetricsStale(view?.metrics) ? null : view?.metrics ?? null;
 
   onMount(() => {
@@ -69,6 +74,44 @@
     };
   });
 
+  /**
+   * 拖拽区域把双击当成最大化。这里拦下第二次按下，等松开后再锁定穿透，
+   * 免得抬起事件在锁定生效后落到下层窗口。
+   */
+  function beginLockToggle(event: MouseEvent) {
+    if (event.button !== 0) return;
+    window.clearTimeout(pendingTimer);
+    // 新的一次按下会撤销没有走完的双击，免得旧状态被下一次松开消费。
+    pendingLock = event.detail === 2 && Boolean(view?.can_toggle_lock);
+    if (!pendingLock) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // 按住不放或窗口被移走时，不让旧的双击在下一次松开时生效。
+    pendingTimer = window.setTimeout(() => {
+      pendingLock = false;
+    }, 600);
+  }
+
+  function endLockToggle(event: MouseEvent) {
+    if (event.button !== 0 || !pendingLock) return;
+    pendingLock = false;
+    window.clearTimeout(pendingTimer);
+    void lockBar();
+  }
+
+  async function lockBar() {
+    try {
+      await invoke('set_monitor_locked', { locked: true });
+      lockPulse = true;
+      window.clearTimeout(pulseTimer);
+      pulseTimer = window.setTimeout(() => {
+        lockPulse = false;
+      }, 480);
+    } catch (error) {
+      console.warn('切换悬浮监控条锁定失败', error);
+    }
+  }
+
   async function openMenu(event: MouseEvent) {
     event.preventDefault();
     try {
@@ -79,7 +122,15 @@
   }
 </script>
 
-<main data-tauri-drag-region="deep" on:contextmenu={openMenu} style:border-radius={`${monitorCornerRadius}px`}>
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<main
+  data-tauri-drag-region="deep"
+  class:lock-pulse={lockPulse}
+  on:contextmenu={openMenu}
+  on:mousedown={beginLockToggle}
+  on:mouseup={endLockToggle}
+  style:border-radius={`${monitorCornerRadius}px`}
+>
   <div><b>CPU</b><span>{formatPercent(metrics?.cpu_usage_percent)}</span></div>
   <div><b>GPU</b><span>{formatPercent(gpuUtilization(metrics))}</span></div>
   <div><b>↑</b><span>{formatRate(metrics?.network_up_bytes_per_sec)}</span></div>
@@ -109,8 +160,10 @@
     font-family: system-ui, sans-serif;
     line-height: 1.5;
     cursor: move;
+    transition: border-color .16s ease;
     user-select: none;
   }
+  main.lock-pulse { border-color: #b9d0f5b3; }
   div { min-width: 0; display: flex; align-items: baseline; gap: calc(4 * var(--unit)); white-space: nowrap; }
   b { color: #9db4d6; font-size: calc(10 * var(--unit)); font-weight: 700; letter-spacing: .06em; }
   span { font-family: "Cascadia Mono", "SF Mono", ui-monospace, Menlo, Consolas, "Liberation Mono", monospace; font-size: calc(11 * var(--unit)); font-variant-numeric: tabular-nums; }

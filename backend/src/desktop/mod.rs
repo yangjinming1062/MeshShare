@@ -141,6 +141,7 @@ pub fn run() {
             crate::set_remote_file_access,
             monitor_window::monitor_view,
             monitor_window::popup_monitor_menu,
+            monitor_window::set_monitor_locked,
             monitor_window::set_monitor_position,
             links::open_project_page,
             links::open_transfer_location,

@@ -450,8 +450,8 @@
       void listen<UpdateStatus>('update-status', ({ payload }) => {
         if (!remoteTarget && settingsSnapshot) settingsSnapshot = { ...settingsSnapshot, update_status: payload };
       }).then(saveUnlisten).catch((error) => console.error('监听更新状态失败', error));
-      void listen('monitor-unlocked', () => void refreshLocalMonitorSettings())
-        .then(saveUnlisten).catch((error) => console.error('监听悬浮条解锁失败', error));
+      void listen('monitor-lock-changed', () => void refreshLocalMonitorSettings())
+        .then(saveUnlisten).catch((error) => console.error('监听悬浮条锁定状态失败', error));
     }
     const start = async () => {
       if (pageStopped) return;

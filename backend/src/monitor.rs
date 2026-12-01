@@ -274,7 +274,7 @@ fn unlock_if_current(app: &AppHandle, revision: u64) -> Result<()> {
         && node.unlock_monitor_if_current(revision)?
     {
         refresh(app).map_err(anyhow::Error::msg)?;
-        if let Err(error) = app.emit_to("main", "monitor-unlocked", ()) {
+        if let Err(error) = app.emit_to("main", "monitor-lock-changed", ()) {
             eprintln!("通知主窗口刷新悬浮条设置失败：{error}");
         }
     }

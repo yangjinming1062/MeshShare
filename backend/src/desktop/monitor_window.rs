@@ -10,7 +10,7 @@ use anyhow::Context;
 use std::sync::Arc;
 use tauri::{
     menu::{Menu, MenuItem},
-    AppHandle, Manager, PhysicalRect, PhysicalSize, State,
+    AppHandle, Emitter, Manager, PhysicalRect, PhysicalSize, State,
 };
 #[cfg(target_os = "macos")]
 use tauri::{LogicalPosition, PhysicalPosition};
@@ -21,13 +21,17 @@ use tauri::{LogicalSize, WebviewWindow};
 pub(super) struct MonitorView {
     metrics: Option<HardwareMetrics>,
     capabilities: MonitorCapabilities,
+    can_toggle_lock: bool,
 }
 
 #[tauri::command]
 pub(super) fn monitor_view(app: AppHandle, state: State<'_, Arc<NodeRuntime>>) -> MonitorView {
+    let capabilities = current_monitor_capabilities(&app);
     MonitorView {
         metrics: state.local_metrics(),
-        capabilities: current_monitor_capabilities(&app),
+        capabilities,
+        // 只有能在锁定后双击解锁的桌面才提供双击锁定，免得悬浮条变成单向交互。
+        can_toggle_lock: cfg!(target_os = "windows") && capabilities.can_click_through,
     }
 }
 
@@ -98,18 +102,35 @@ pub(super) fn popup_monitor_menu(
     let Some(window) = app.get_webview_window("monitor") else {
         return Err("悬浮监控条尚未创建".to_string());
     };
-    #[cfg(target_os = "windows")]
-    let lock_label = "锁定悬浮条";
-    #[cfg(not(target_os = "windows"))]
-    let lock_label = "锁定悬浮条";
-    let lock = MenuItem::with_id(&app, "monitor-lock-now", lock_label, true, None::<&str>)
-        .map_err(|error| error.to_string())?;
     let hide = MenuItem::with_id(&app, "monitor-hide-now", "隐藏悬浮条", true, None::<&str>)
         .map_err(|error| error.to_string())?;
-    let menu = Menu::with_items(&app, &[&lock, &hide]).map_err(|error| error.to_string())?;
+    // 能双击锁定的桌面不再重复提供锁定菜单项。
+    #[cfg(not(target_os = "windows"))]
+    let menu = {
+        let lock = MenuItem::with_id(&app, "monitor-lock-now", "锁定悬浮条", true, None::<&str>)
+            .map_err(|error| error.to_string())?;
+        Menu::with_items(&app, &[&lock, &hide]).map_err(|error| error.to_string())?
+    };
+    #[cfg(target_os = "windows")]
+    let menu = Menu::with_items(&app, &[&hide]).map_err(|error| error.to_string())?;
     window
         .popup_menu(&menu)
         .map_err(|error| format!("无法打开悬浮条菜单：{error}"))
+}
+
+/// 悬浮条双击手势使用；写入状态与窗口应用走同一入口。
+#[tauri::command]
+pub(super) fn set_monitor_locked(
+    app: AppHandle,
+    state: State<'_, Arc<NodeRuntime>>,
+    locked: bool,
+) -> Result<(), String> {
+    crate::apply_monitor_locked(&app, &state, locked)?;
+    // 主窗口的按钮与提示跟随同一次状态变化刷新。
+    if let Err(error) = app.emit_to("main", "monitor-lock-changed", ()) {
+        eprintln!("通知主窗口刷新悬浮条设置失败：{error}");
+    }
+    Ok(())
 }
 
 #[tauri::command]
