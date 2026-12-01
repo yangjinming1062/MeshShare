@@ -12,6 +12,7 @@ import android.provider.DocumentsContract
 import android.provider.Settings
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.JSObject
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.Plugin
 import java.io.File
@@ -28,10 +29,40 @@ class StoragePlugin(activity: Activity) : Plugin(activity) {
     private val main = Handler(Looper.getMainLooper())
 
     @Command
+    fun receiveStorage(invoke: Invoke) {
+        val supportsAllFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        val granted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+        fun writableDirectory(root: File?): File? = root?.let { File(it, "MeshShare") }
+            ?.takeIf { (it.isDirectory || it.mkdirs()) && it.canWrite() }
+        try {
+            @Suppress("DEPRECATION")
+            val publicDir = if (granted) {
+                try {
+                    writableDirectory(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS))
+                } catch (_: SecurityException) {
+                    null
+                }
+            } else null
+            val directory = publicDir ?: writableDirectory(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS))
+            if (directory == null) {
+                invoke.reject("无法创建 Android 接收目录")
+                return
+            }
+            invoke.resolve(JSObject().apply {
+                put("directory", directory.absolutePath)
+                put("public_download", publicDir != null)
+                put("can_request_access", supportsAllFiles && !granted)
+            })
+        } catch (error: SecurityException) {
+            invoke.reject("无法访问 Android 接收目录", error)
+        }
+    }
+
+    @Command
     fun requestAllFilesAccess(invoke: Invoke) {
         main.post {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                invoke.resolve()
+                invoke.reject("当前 Android 版本使用应用专属接收目录")
                 return@post
             }
             openActivity(

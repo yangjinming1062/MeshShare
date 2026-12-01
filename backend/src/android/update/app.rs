@@ -287,7 +287,7 @@ impl AndroidUpdater {
         let mut shared = self.shared.lock();
         let mut next = shared.prefs.clone();
         change(&mut next);
-        crate::fsutil::atomic_write(&self.config_path, &serde_json::to_vec(&next)?)
+        crate::fsutil::atomic_write_json(&self.config_path, &next)
             .context("保存 Android 更新设置失败")?;
         shared.status.frequency = next.frequency;
         shared.prefs = next;
@@ -546,7 +546,7 @@ impl AndroidUpdater {
     }
 
     async fn check_release(&self, version_code: u64) -> Result<Option<Release>> {
-        let mut response = self
+        let response = self
             .client
             .get(format!("{RELEASES_URL}/latest/download/latest.json"))
             .send()
@@ -554,15 +554,9 @@ impl AndroidUpdater {
             .and_then(reqwest::Response::error_for_status)
             .map_err(reqwest::Error::without_url)
             .context("无法获取 GitHub 稳定版更新清单")?;
-        let mut body = Vec::new();
-        while let Some(bytes) = response
-            .chunk()
+        let body = crate::http::bounded_body(response, MANIFEST_LIMIT, |_, _| {})
             .await
-            .map_err(reqwest::Error::without_url)?
-        {
-            ensure!(body.len() + bytes.len() <= MANIFEST_LIMIT, "更新清单过大");
-            body.extend_from_slice(&bytes);
-        }
+            .context("无法读取更新清单")?;
         let manifest: Manifest = serde_json::from_slice(&body).context("更新清单格式无效")?;
         manifest.select(&self.version, version_code)
     }

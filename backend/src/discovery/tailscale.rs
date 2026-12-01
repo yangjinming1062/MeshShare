@@ -501,7 +501,7 @@ mod tests {
             port: address.port(),
             addresses: Vec::new(),
             mobile_addresses: Vec::new(),
-            terminal: None,
+            terminal: crate::model::TerminalKeys::test_client(),
             capabilities: Vec::new(),
         };
         for invalid in [

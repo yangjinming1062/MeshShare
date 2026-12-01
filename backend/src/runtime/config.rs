@@ -117,8 +117,6 @@ pub(super) fn load_or_create_config_with_hostname(
         clipboard_history_days: DEFAULT_CLIPBOARD_HISTORY_DAYS,
         receive_mode: ReceiveMode::default(),
         remote_file_access: profile == NodeProfile::Headless,
-        #[cfg(all(feature = "gui", not(target_os = "android")))]
-        terminal_access_migration: TerminalAccessMigration::NoLegacyPolicy,
         receive_directory: None,
         receive_directory_bookmark: None,
     };
@@ -167,6 +165,9 @@ pub(super) fn load_and_cleanup_desktop_temp_files(
         serde_json::from_slice::<Vec<PathBuf>>(&contents)
             .map_err(|error| anyhow::anyhow!("桌面临时文件登记损坏：{error}"))?
     };
+    if registered.is_empty() {
+        return Ok(HashSet::new());
+    }
     if registered.len() > MAX_DESKTOP_TEMP_FILES {
         return Err(anyhow::anyhow!("桌面临时文件登记超过数量上限"));
     }
@@ -208,17 +209,11 @@ pub(super) fn persist_desktop_temp_files(
 ) -> anyhow::Result<()> {
     let mut entries = files.iter().cloned().collect::<Vec<_>>();
     entries.sort();
-    crate::fsutil::atomic_write(
-        &desktop_temp_registry_path(data_dir),
-        &serde_json::to_vec_pretty(&entries)?,
-    )
+    crate::fsutil::atomic_write_json(&desktop_temp_registry_path(data_dir), &entries)
 }
 
 pub(super) fn persist_config(data_dir: &Path, config: &PersistedConfig) -> anyhow::Result<()> {
-    crate::fsutil::atomic_write(
-        &data_dir.join("node.json"),
-        &serde_json::to_vec_pretty(config)?,
-    )
+    crate::fsutil::atomic_write_json(&data_dir.join("node.json"), config)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,7 +235,7 @@ impl UpdateFrequency {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct PersistedConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     headless: bool,
@@ -263,63 +258,6 @@ pub(super) struct PersistedConfig {
     pub(super) receive_directory_bookmark: Option<Vec<u8>>,
     /// 是否允许其他设备在远程管理中浏览本机目录并选择发送。
     remote_file_access: bool,
-    #[cfg(all(feature = "gui", not(target_os = "android")))]
-    #[serde(default)]
-    terminal_access_migration: TerminalAccessMigration,
-}
-
-#[cfg(all(feature = "gui", not(target_os = "android")))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum TerminalAccessMigration {
-    // 配置缺少授权状态时，入站终端在本机确认前保持关闭。
-    #[default]
-    Pending,
-    NoLegacyPolicy,
-    AcceptedPolicy(String),
-}
-
-#[cfg(all(feature = "gui", not(target_os = "android")))]
-impl TerminalAccessMigration {
-    fn current(data_dir: &Path) -> anyhow::Result<Self> {
-        use anyhow::{ensure, Context};
-        use std::io::Read;
-        const MAX_BYTES: u64 = 1024 * 1024;
-
-        let path = data_dir.join("terminal-access.json");
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::NoLegacyPolicy)
-            }
-            Err(error) => return Err(error).context("无法检查本机终端授权记录"),
-        };
-        ensure!(
-            metadata.is_file() && metadata.len() <= MAX_BYTES,
-            "本机终端授权文件无效"
-        );
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .context("无法打开本机终端授权文件")?
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .context("无法读取本机终端授权文件")?;
-        ensure!(bytes.len() as u64 <= MAX_BYTES, "本机终端授权文件过大");
-        Ok(Self::AcceptedPolicy(format!("{:x}", Sha256::digest(bytes))))
-    }
-}
-
-#[cfg(all(feature = "gui", not(target_os = "android")))]
-impl PersistedConfig {
-    pub(super) fn terminal_host_ready(&self, data_dir: &Path) -> bool {
-        match TerminalAccessMigration::current(data_dir) {
-            Ok(current) => self.terminal_access_migration == current,
-            Err(error) => {
-                eprintln!("保持入站终端关闭：{error:#}");
-                false
-            }
-        }
-    }
 }
 
 /// 界面使用的接收设置：配置保留规范化路径，展示时去掉 Windows 扩展长度前缀。
@@ -349,23 +287,6 @@ pub(crate) struct MonitorPreferences {
 }
 
 impl NodeRuntime {
-    #[cfg(all(feature = "gui", not(target_os = "android")))]
-    pub(crate) fn allow_remote_terminal(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.profile == NodeProfile::Desktop,
-            "只有本机桌面可以确认终端访问"
-        );
-        if self.ssh.host_fingerprint().is_none() {
-            self.update_config(|config| {
-                config.terminal_access_migration =
-                    TerminalAccessMigration::current(&self.data_dir)?;
-                Ok(())
-            })?;
-            self.ssh.activate_host();
-        }
-        Ok(())
-    }
-
     pub fn monitor_visible(&self) -> bool {
         self.config.lock().monitor_visible
     }
@@ -386,8 +307,10 @@ impl NodeRuntime {
         config: &mut PersistedConfig,
         next: PersistedConfig,
     ) -> anyhow::Result<PersistedConfig> {
-        persist_config(&self.data_dir, &next)?;
-        *config = next.clone();
+        if *config != next {
+            persist_config(&self.data_dir, &next)?;
+            config.clone_from(&next);
+        }
         Ok(next)
     }
 

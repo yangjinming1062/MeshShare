@@ -1,7 +1,8 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import protocolVersion from '../../backend/protocol-version.json' with { type: 'json' };
 import type { BrowseListing, BrowseRoots, ClipboardHistoryDetail, ClipboardHistoryResponse, ClipboardSnapshot, HardwareMetrics, MobileSession, MobileTransferView, NodeInfo, NodeSettings, NodeSettingsPatch, OutgoingPrepareView, OutgoingStagingView, PeerInfo, TransferHistoryCleared, TransferHistoryEntry, TransferOffer, TransferProgress } from './types';
 
-export const NODE_PROTOCOL_VERSION = 2;
+export const NODE_PROTOCOL_VERSION = protocolVersion;
 
 let baseUrl = '';
 let suspendedBase = '';
@@ -47,7 +48,7 @@ export function apiUrl(path: string, target = baseUrl): string {
 }
 
 export function websocketUrl(target = baseUrl): string {
-  return apiUrl('/api/v1/ws?clipboard_updates=notice', target).replace(/^http/, 'ws');
+  return apiUrl('/api/v1/ws', target).replace(/^http/, 'ws');
 }
 
 async function fetchNode(path: string, options: RequestInit, target: RequestTarget): Promise<Response> {
@@ -119,8 +120,7 @@ export function isTransportFailure(error: unknown): boolean {
 }
 
 async function verifyPeerAddress(nodeId: string, base: string, timeoutMs = READ_TIMEOUT_MS): Promise<NodeInfo> {
-  const info = await requestWithTimeout<NodeInfo>('/api/v1/info', {}, base, timeoutMs);
-  if (info.protocol_version !== NODE_PROTOCOL_VERSION) throw new ApiError('节点协议版本不匹配', 421);
+  const info = await getInfo(base, timeoutMs);
   if (info.node_id !== nodeId) throw new ApiError('地址上的设备与目标不匹配', 421);
   return info;
 }
@@ -176,7 +176,11 @@ async function requestList<T>(path: string, target = baseUrl): Promise<T[]> {
   return payload;
 }
 
-export const getInfo = (target = baseUrl) => requestWithTimeout<NodeInfo>('/api/v1/info', {}, target);
+export async function getInfo(target = baseUrl, timeoutMs = READ_TIMEOUT_MS): Promise<NodeInfo> {
+  const info = await requestWithTimeout<NodeInfo>('/api/v1/info', {}, target, timeoutMs);
+  if (info.protocol_version !== NODE_PROTOCOL_VERSION) throw new ApiError('节点协议版本不匹配，请刷新页面或更新客户端', 421);
+  return info;
+}
 export const getPeers = (target = baseUrl) => requestList<PeerInfo>('/api/v1/peers', target);
 export const getMetrics = (target = baseUrl) => requestWithTimeout<HardwareMetrics | null>('/api/v1/metrics', {}, target);
 
@@ -213,6 +217,10 @@ export async function getClipboard(target = baseUrl, controller = new AbortContr
   const path = known
     ? `/api/v1/clipboard?known_event_id=${encodeURIComponent(known.event_id)}&known_clock=${clipboardClockKey(known.clock)}`
     : '/api/v1/clipboard';
+  return readClipboardJson<ClipboardSnapshot | null>(path, target, controller);
+}
+
+async function readClipboardJson<T>(path: string, target: string, controller: AbortController): Promise<T | undefined> {
   const abort = () => controller.abort(new DOMException('读取剪贴板超时', 'AbortError'));
   let timer = setTimeout(abort, READ_TIMEOUT_MS);
   const resetTimer = () => {
@@ -229,7 +237,7 @@ export async function getClipboard(target = baseUrl, controller = new AbortContr
         output.enqueue(chunk);
       },
     }));
-    return await readJson<ClipboardSnapshot | null>(new Response(body, { headers: response.headers }), path);
+    return await readJson<T>(new Response(body, { headers: response.headers }), path);
   } finally {
     clearTimeout(timer);
   }
@@ -252,7 +260,10 @@ export async function restartService(target: ManagedRequestTarget): Promise<void
   }
 }
 
-export const getClipboardHistory = (target = baseUrl) => requestWithTimeout<ClipboardHistoryResponse>('/api/v1/clipboard/history', {}, target);
+export function getClipboardHistory(target: string, controller: AbortController, revision: string) {
+  const query = revision ? '?known_revision=' + encodeURIComponent(revision) : '';
+  return readClipboardJson<ClipboardHistoryResponse>('/api/v1/clipboard/history' + query, target, controller);
+}
 export const getClipboardHistoryDetail = (eventId: string, target = baseUrl) => request<ClipboardHistoryDetail>(`/api/v1/clipboard/history/${encodeURIComponent(eventId)}`, {}, target);
 export const clipboardHistoryThumbnailUrl = (eventId: string, target = baseUrl) => apiUrl(`/api/v1/clipboard/history/${encodeURIComponent(eventId)}/thumbnail`, target);
 export const restoreClipboardHistory = (eventId: string, target = baseUrl) => request<ClipboardSnapshot>(`/api/v1/clipboard/history/${encodeURIComponent(eventId)}/restore`, { method: 'POST' }, target);

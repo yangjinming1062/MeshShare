@@ -30,7 +30,7 @@ fn test_peer(node_id: &str, capabilities: Vec<String>) -> PeerInfo {
         platform: "test".to_string(),
         addresses: Vec::new(),
         mobile_addresses: Vec::new(),
-        terminal: None,
+        terminal: crate::model::TerminalKeys::test_client(),
         capabilities,
         online: true,
         last_seen_ms: crate::clock::now_millis(),
@@ -550,16 +550,13 @@ fn existing_install_opens_its_saved_identity_permissions_and_history() {
     use serde_json::json;
     use std::fs;
     let root = temp_data_dir();
-    let policy = br#"{"policy":{"enabled":true},"signature":"previously confirmed locally"}"#;
-    fs::write(root.join("terminal-access.json"), policy).unwrap();
     let name = default_node_name(NodeProfile::Desktop, super::system_hostname());
     let config = serde_json::to_vec(&json!({
         "node_id": "original-node", "node_name": name, "monitor_visible": false,
         "monitor_position": {"x": 10, "y": 20}, "monitor_locked": true,
         "autostart_enabled": false, "update_frequency": "disabled",
         "clipboard_history_mode": "count", "clipboard_history_count": 42, "clipboard_history_days": 7,
-        "receive_mode": "confirm", "remote_file_access": true,
-        "terminal_access_migration": {"accepted_policy": format!("{:x}", Sha256::digest(policy))}
+        "receive_mode": "confirm", "remote_file_access": true
     })).unwrap();
     fs::write(root.join("node.json"), &config).unwrap();
     let ca = crate::mobile_tls::ensure(&root, &[std::net::Ipv4Addr::LOCALHOST]).unwrap();
@@ -619,7 +616,6 @@ fn existing_install_opens_its_saved_identity_permissions_and_history() {
     assert_eq!(fs::read(reopened_ca.ca_certificate_path).unwrap(), ca_bytes);
     assert_eq!(fs::read(ca_key_path).unwrap(), ca_key_bytes);
     assert_eq!(fs::read(root.join("node.json")).unwrap(), config);
-    assert_eq!(fs::read(root.join("terminal-access.json")).unwrap(), policy);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1156,11 +1152,15 @@ fn outgoing_history_offer(
 fn complete_incoming(runtime: &NodeRuntime, transfer_id: &str, source_node_id: &str) {
     runtime.add_transfer(incoming_history_offer(runtime, transfer_id, source_node_id));
     runtime
+        .set_transfer_acceptance(transfer_id, runtime.data_dir.clone())
+        .unwrap();
+    runtime
         .mark_item_received(
             transfer_id,
             &format!("{transfer_id}-item"),
             4,
             "0".repeat(64),
+            0,
         )
         .expect("complete incoming transfer");
 }
@@ -1180,12 +1180,12 @@ fn transfer_progress_reports_in_flight_bytes_without_double_counting() {
         .set_transfer_acceptance("live-progress", destination)
         .expect("accept transfer");
     runtime
-        .begin_transfer_upload("live-progress")
+        .begin_transfer_upload("live-progress", None)
         .expect("begin upload");
 
     for (received, expected) in [(40u64, 40u64), (60, 60), (30, 60)] {
         let progress = runtime
-            .report_transfer_progress("live-progress", "live-progress-item", received)
+            .report_transfer_progress("live-progress", "live-progress-item", received, 0)
             .expect("report progress");
         assert_eq!(progress.completed_bytes, expected);
         assert!(progress.offer.is_none());
@@ -1193,7 +1193,7 @@ fn transfer_progress_reports_in_flight_bytes_without_double_counting() {
         assert_eq!(progress.status, TransferStatus::Uploading);
     }
     let capped = runtime
-        .report_transfer_progress("live-progress", "live-progress-item", 999)
+        .report_transfer_progress("live-progress", "live-progress-item", 999, 0)
         .expect("report capped progress");
     assert_eq!(capped.completed_bytes, 100);
     let snapshot = runtime.transfers_snapshot().pop().unwrap();
@@ -1204,7 +1204,13 @@ fn transfer_progress_reports_in_flight_bytes_without_double_counting() {
     );
 
     let completed = runtime
-        .mark_item_received("live-progress", "live-progress-item", 100, "0".repeat(64))
+        .mark_item_received(
+            "live-progress",
+            "live-progress-item",
+            100,
+            "0".repeat(64),
+            0,
+        )
         .expect("complete transfer");
     assert_eq!(completed.completed_bytes, 100);
     assert_eq!(completed.completed_items, 1);
@@ -1236,38 +1242,38 @@ fn transfer_progress_continues_from_committed_bytes_across_items() {
         .set_transfer_acceptance("multi-live", destination)
         .expect("accept transfer");
     runtime
-        .begin_transfer_upload("multi-live")
+        .begin_transfer_upload("multi-live", None)
         .expect("begin upload");
 
     assert_eq!(
         runtime
-            .report_transfer_progress("multi-live", "first", 10)
+            .report_transfer_progress("multi-live", "first", 10, 0)
             .expect("report first")
             .completed_bytes,
         10
     );
     assert_eq!(
         runtime
-            .report_transfer_progress("multi-live", "first", 5)
+            .report_transfer_progress("multi-live", "first", 5, 0)
             .expect("keep first high watermark")
             .completed_bytes,
         10
     );
     let after_first = runtime
-        .mark_item_received("multi-live", "first", 10, "0".repeat(64))
+        .mark_item_received("multi-live", "first", 10, "0".repeat(64), 0)
         .expect("commit first");
     assert_eq!(after_first.completed_bytes, 10);
     assert_eq!(after_first.completed_items, 1);
     assert_eq!(after_first.status, TransferStatus::Uploading);
     assert_eq!(
         runtime
-            .report_transfer_progress("multi-live", "second", 5)
+            .report_transfer_progress("multi-live", "second", 5, 0)
             .expect("report second")
             .completed_bytes,
         15
     );
     let completed = runtime
-        .mark_item_received("multi-live", "second", 20, "0".repeat(64))
+        .mark_item_received("multi-live", "second", 20, "0".repeat(64), 0)
         .expect("commit second");
     assert_eq!(completed.completed_bytes, 30);
     assert_eq!(completed.completed_items, 2);
@@ -1298,11 +1304,11 @@ fn outgoing_progress_uses_receiver_ack_as_new_baseline() {
         .progress
         .status = TransferStatus::Accepted;
     runtime
-        .begin_transfer_upload("send-live")
+        .begin_transfer_upload("send-live", None)
         .expect("begin upload");
     assert_eq!(
         runtime
-            .report_transfer_progress("send-live", "first", 10)
+            .report_transfer_progress("send-live", "first", 10, 0)
             .expect("report first")
             .completed_bytes,
         10
@@ -1320,14 +1326,13 @@ fn outgoing_progress_uses_receiver_ack_as_new_baseline() {
         .transfer("send-live")
         .expect("find outgoing transfer");
     assert_eq!(record.committed_bytes, 10);
-    assert!(record.upload_in_flight.is_none());
     assert!(record.received_items.contains("first"));
     assert!(runtime
-        .report_transfer_progress("send-live", "first", 5)
+        .report_transfer_progress("send-live", "first", 5, 0)
         .is_none());
     assert_eq!(
         runtime
-            .report_transfer_progress("send-live", "second", 5)
+            .report_transfer_progress("send-live", "second", 5, 0)
             .expect("report second")
             .completed_bytes,
         15
@@ -1396,7 +1401,7 @@ fn transfer_history_captures_direction_peer_and_paths() {
         .set_transfer_acceptance("receive-one", destination.clone())
         .expect("accept receive");
     runtime
-        .mark_item_received("receive-one", "receive-one-item", 4, "0".repeat(64))
+        .mark_item_received("receive-one", "receive-one-item", 4, "0".repeat(64), 0)
         .expect("complete receive");
     runtime.add_outgoing_transfer(outgoing_history_offer(&runtime, "send-one", "peer-target"));
     runtime.set_transfer_source_paths(
@@ -1462,7 +1467,7 @@ fn receive_history_reveals_only_committed_items() {
         .retry_transfer("partial", TransferStatus::Accepted)
         .expect("retry in the same directory");
     runtime
-        .mark_item_received("partial", "second", 4, "0".repeat(64))
+        .mark_item_received("partial", "second", 4, "0".repeat(64), 1)
         .expect("commit the second item");
     runtime
         .fail_transfer("partial", "目标已存在".to_string(), TransferStatus::Failed)
@@ -1730,7 +1735,25 @@ fn duplicate_transfer_offer_does_not_reset_progress() {
     runtime
         .mark_transfer_accepted("duplicate", 0)
         .expect("accept transfer");
-    runtime.add_transfer(offer);
+    let mut other = offer.clone();
+    other.source_node_id = "other".into();
+    assert!(matches!(
+        runtime.receive_offer(other.into()),
+        Err(super::OfferError::Conflict)
+    ));
+    let mut changed = offer.clone();
+    changed.items[0].relative_path = "different-file".into();
+    assert!(matches!(
+        runtime.receive_offer(changed.into()),
+        Err(super::OfferError::Conflict)
+    ));
+    let (progress, added) = runtime.receive_offer(offer.into()).unwrap();
+    assert!(!added);
+    assert!(!runtime.apply_peer_progress(
+        &progress.offer.as_ref().unwrap().source_node_id,
+        progress.clone(),
+        None
+    ));
     assert_eq!(
         runtime
             .transfer("duplicate")
@@ -2537,10 +2560,7 @@ fn concurrent_clipboard_updates_keep_the_newest_hlc() {
         Some("newer")
     );
     assert!(updates.has_changed().unwrap());
-    assert_eq!(
-        updates.borrow_and_update().as_ref().unwrap().event_id,
-        "newer"
-    );
+    assert_eq!(updates.borrow_and_update().as_deref(), Some("newer"));
     assert!(!updates.has_changed().unwrap());
     let _ = std::fs::remove_dir_all(path);
 }
@@ -2660,6 +2680,58 @@ fn startup_removes_clipboard_history_temporary_files() {
 }
 
 #[test]
+fn failed_history_recovery_preserves_the_index_and_payloads() {
+    use std::fs;
+    let root = temp_data_dir();
+    let start = || NodeRuntime::new(root.clone(), 0, "test".into());
+    let node = start().unwrap();
+    for text in ["first", "second"] {
+        node.create_local_clipboard_named(Some(text.into()), None, "local".into())
+            .unwrap();
+    }
+    drop(node);
+    let index = root.join(CLIPBOARD_HISTORY_FILE);
+    let original = fs::read(&index).unwrap();
+    let payloads = root.join(CLIPBOARD_PAYLOAD_DIR);
+    let parked = root.join("saved-payloads");
+    fs::rename(&payloads, &parked).unwrap();
+    // 目录暂时缺失或被其他文件占用时，现有索引不能被空列表覆盖。
+    assert!(start().is_err());
+    assert_eq!(fs::read(&index).unwrap(), original);
+    fs::write(&payloads, b"unavailable").unwrap();
+    assert!(start().is_err());
+    assert_eq!(fs::read(&index).unwrap(), original);
+    fs::remove_file(&payloads).unwrap();
+    fs::rename(&parked, &payloads).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::metadata(&payloads).unwrap().permissions();
+        fs::set_permissions(&payloads, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = fs::read_dir(&payloads).is_err();
+        let result = start();
+        fs::set_permissions(&payloads, permissions).unwrap();
+        if denied {
+            assert!(result.is_err());
+            assert_eq!(fs::read(&index).unwrap(), original);
+        }
+    }
+    fs::write(&index, b"[").unwrap();
+    assert!(start().is_err());
+    assert_eq!(fs::read(&index).unwrap(), b"[");
+    assert_eq!(fs::read_dir(&payloads).unwrap().count(), 2);
+    fs::write(&index, original).unwrap();
+    let restored = start().unwrap().clipboard_history_list(None).unwrap();
+    let previews: Vec<_> = restored
+        .items
+        .iter()
+        .map(|item| item.text_preview.as_deref())
+        .collect();
+    assert_eq!(previews, [Some("second"), Some("first")]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn replaying_current_snapshot_does_not_recreate_cleared_history() {
     let path = temp_data_dir();
     let runtime = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into())
@@ -2684,7 +2756,11 @@ fn replaying_current_snapshot_does_not_recreate_cleared_history() {
         restored.clipboard_snapshot().unwrap().text.as_deref(),
         Some("current")
     );
-    assert!(restored.clipboard_history_list().items.is_empty());
+    assert!(restored
+        .clipboard_history_list(None)
+        .unwrap()
+        .items
+        .is_empty());
     let _ = std::fs::remove_dir_all(path);
 }
 
@@ -2702,7 +2778,7 @@ fn clipboard_history_persists_deduplicates_and_restores_current() {
     runtime
         .create_local_clipboard_named(Some("one".to_string()), None, "local".to_string())
         .expect("duplicate clipboard event");
-    let history = runtime.clipboard_history_list();
+    let history = runtime.clipboard_history_list(None).unwrap();
     assert_eq!(history.items.len(), 2);
     assert_eq!(history.items[0].text_preview.as_deref(), Some("one"));
 
@@ -2716,13 +2792,17 @@ fn clipboard_history_persists_deduplicates_and_restores_current() {
             .as_deref(),
         Some("one")
     );
-    let restored_history = restored.clipboard_history_list();
+    let restored_history = restored.clipboard_history_list(None).unwrap();
     assert_eq!(restored_history.items.len(), 2);
     let cleared = restored
         .clear_clipboard_history()
         .expect("clear clipboard history");
     assert_eq!(cleared, 2);
-    assert!(restored.clipboard_history_list().items.is_empty());
+    assert!(restored
+        .clipboard_history_list(None)
+        .unwrap()
+        .items
+        .is_empty());
     assert!(restored.clipboard_snapshot().is_some());
     let _ = std::fs::remove_dir_all(path);
 }
@@ -2824,7 +2904,9 @@ fn clipboard_history_thumbnail_is_generated_and_cleaned_up() {
     runtime
         .create_local_clipboard_named(Some("text".to_string()), None, "local".to_string())
         .expect("create text clipboard event");
-    let text_event_id = runtime.clipboard_history_list().items[0].event_id.clone();
+    let text_event_id = runtime.clipboard_history_list(None).unwrap().items[0]
+        .event_id
+        .clone();
     assert!(runtime
         .clipboard_history_thumbnail(&text_event_id)
         .is_none());
@@ -2853,7 +2935,7 @@ fn clipboard_history_count_setting_prunes_immediately() {
             .create_local_clipboard_named(Some(value.to_string()), None, "local".to_string())
             .expect("create clipboard event");
     }
-    let history = runtime.clipboard_history_list();
+    let history = runtime.clipboard_history_list(None).unwrap();
     assert_eq!(history.items.len(), 2);
     assert_eq!(history.items[0].text_preview.as_deref(), Some("three"));
     assert_eq!(history.items[1].text_preview.as_deref(), Some("two"));
@@ -2868,7 +2950,7 @@ fn clipboard_history_days_prune_uses_local_recorded_time() {
     runtime
         .create_local_clipboard_named(Some("old".to_string()), None, "local".to_string())
         .expect("create clipboard event");
-    runtime.clipboard_history.lock()[0].recorded_at_ms =
+    Arc::make_mut(&mut runtime.clipboard_history.lock().records[0]).recorded_at_ms =
         crate::clock::now_millis() - 2 * 24 * 60 * 60 * 1000;
     runtime
         .create_local_clipboard_named(Some("new".to_string()), None, "local".to_string())
@@ -2876,7 +2958,7 @@ fn clipboard_history_days_prune_uses_local_recorded_time() {
     runtime
         .set_clipboard_history_settings(ClipboardHistoryMode::Days, 1)
         .expect("set history days");
-    let history = runtime.clipboard_history_list();
+    let history = runtime.clipboard_history_list(None).unwrap();
     assert_eq!(history.items.len(), 1);
     assert_eq!(history.items[0].text_preview.as_deref(), Some("new"));
     let _ = std::fs::remove_dir_all(path);
@@ -2890,7 +2972,7 @@ fn clipboard_history_write_failure_keeps_previous_record_and_payload() {
     runtime
         .create_local_clipboard_named(Some("old".to_string()), None, "local".to_string())
         .expect("create old clipboard event");
-    let old = runtime.clipboard_history.lock()[0].clone();
+    let old = runtime.clipboard_history.lock().records[0].clone();
     let history_path = path.join(CLIPBOARD_HISTORY_FILE);
     std::fs::remove_file(&history_path).expect("remove history index");
     std::fs::create_dir(&history_path).expect("block history index");
@@ -2908,11 +2990,12 @@ fn clipboard_history_write_failure_keeps_previous_record_and_payload() {
             .as_deref(),
         Some("new")
     );
-    let history = runtime.clipboard_history.lock();
+    let guard = runtime.clipboard_history.lock();
+    let history = &guard.records;
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].event_id, old.event_id);
     assert_eq!(history[0].text_path, old.text_path);
-    drop(history);
+    drop(guard);
     assert_eq!(
         std::fs::read_dir(super::clipboard_payload_dir(&path))
             .expect("list history payloads")
@@ -2939,7 +3022,7 @@ fn clipboard_history_prunes_oldest_records_at_byte_limit() {
             .expect("create clipboard event");
     }
     let config = runtime.config.lock().clone();
-    let mut history = runtime.clipboard_history.lock().clone();
+    let mut history = runtime.clipboard_history.lock().records.clone();
     prune_clipboard_history_records_with_limit(
         &mut history,
         &config,
@@ -2986,7 +3069,8 @@ fn older_hlc_event_is_kept_in_history_without_replacing_current() {
         Some("new")
     );
     assert!(runtime
-        .clipboard_history_list()
+        .clipboard_history_list(None)
+        .unwrap()
         .items
         .iter()
         .any(|item| item.text_preview.as_deref() == Some("old")));
@@ -3347,6 +3431,12 @@ async fn outgoing_staging_survives_until_upload_starts() {
     runtime
         .begin_outgoing_staging(offer.clone())
         .expect("begin staging");
+    let mut incoming = offer.clone();
+    std::mem::swap(&mut incoming.source_node_id, &mut incoming.target_node_id);
+    assert!(matches!(
+        runtime.receive_offer(incoming.into()),
+        Err(super::OfferError::Conflict)
+    ));
     runtime.spawn_outgoing_upload_supervisor();
     tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
     // 还没调用 /start 时没有传输记录，监督器不能把复制式暂存清掉。
@@ -3359,6 +3449,12 @@ async fn outgoing_staging_survives_until_upload_starts() {
         runtime.outgoing_staging_counts(&offer.transfer_id),
         Some((1, 1))
     );
+    assert!(runtime.start_staged_transfer(&offer.transfer_id).unwrap().1);
+    assert!(!runtime.start_staged_transfer(&offer.transfer_id).unwrap().1);
+    assert!(runtime
+        .cancel_unstarted_staging(&offer.transfer_id)
+        .is_err());
+    assert!(runtime.is_outgoing_item_ready(&offer.transfer_id, &item.item_id));
     runtime
         .stopping
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3525,11 +3621,8 @@ async fn outgoing_paths_stream_original_files_without_copying() {
     assert_eq!(offer.items[0].sha256, expected_digest);
     assert_eq!(offer.items[0].relative_path, "payload.bin");
     // 原路径直传不应产生任何暂存副本。
-    let staging_dir = sender_dir.join("outgoing").join(&view.transfer_id);
-    let staged_files = std::fs::read_dir(&staging_dir)
-        .map(|entries| entries.filter_map(Result::ok).count())
-        .unwrap_or(0);
-    assert_eq!(staged_files, 0);
+    let staging_dir = sender_dir.join(super::OUTGOING_STAGING_DIR);
+    assert!(!staging_dir.exists());
 
     receiver.add_transfer(offer.clone());
     let destination =
@@ -3669,6 +3762,7 @@ async fn headless_stores_and_relays_a_remote_event_once_without_writing_a_system
     };
     let nas = start();
     let id = nas.node_id();
+    nas.set_peer(named_peer("a", "来源桌面", vec!["clipboard.text".into()]));
     assert!(nas.remote_file_access());
     assert!(nas.supports_capability(crate::model::TERMINAL_SSH_CAPABILITY));
     assert!(!nas.clipboard_status().retrying);
@@ -3694,10 +3788,10 @@ async fn headless_stores_and_relays_a_remote_event_once_without_writing_a_system
     }
     assert!(matches!(
         second.try_recv(),
-        Ok(WireMessage::ClipboardUpdate { .. })
+        Ok(WireMessage::ClipboardSnapshot {snapshot}) if snapshot.source_name == "来源桌面"
     ));
     assert!(second.try_recv().is_err());
-    assert_eq!(nas.clipboard_history_list().items.len(), 1);
+    assert_eq!(nas.clipboard_history_list(None).unwrap().items.len(), 1);
     #[cfg(not(target_os = "android"))]
     assert!(nas.take_system_clipboard_write().is_none());
     drop(nas);
@@ -3713,4 +3807,34 @@ async fn headless_stores_and_relays_a_remote_event_once_without_writing_a_system
     );
     drop(restarted);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn clipboard_history_revision_tracks_settings_changes_clear_and_restart() {
+    let root = temp_data_dir();
+    let start = || NodeRuntime::new(root.clone(), 0, "test".into()).unwrap();
+    let node = start();
+    node.create_local_clipboard_named(Some("历史预览".into()), None, "local".into())
+        .unwrap();
+    let first = node.clipboard_history_list(None).unwrap();
+    assert!(node.clipboard_history_list(Some(&first.revision)).is_none());
+    node.set_clipboard_history_settings(ClipboardHistoryMode::Days, 2)
+        .unwrap();
+    let settings = node.clipboard_history_list(Some(&first.revision)).unwrap();
+    assert_eq!(settings.items[0].text_preview.as_deref(), Some("历史预览"));
+    assert_eq!(settings.settings.days, 2);
+    drop(node);
+    let node = start();
+    let restored = node
+        .clipboard_history_list(Some(&settings.revision))
+        .unwrap();
+    assert_eq!(first.items[0].text_preview, restored.items[0].text_preview);
+    node.clear_clipboard_history().unwrap();
+    assert!(node
+        .clipboard_history_list(Some(&restored.revision))
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(node.clipboard_snapshot().is_some());
+    std::fs::remove_dir_all(root).unwrap();
 }

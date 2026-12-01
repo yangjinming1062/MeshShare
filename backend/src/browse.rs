@@ -107,10 +107,7 @@ fn collect_entries(directory: &Path) -> Result<(Vec<BrowseEntry>, bool), BrowseE
             .unwrap_or(false);
         let path = item.path();
         // 非 UTF-8 名称无法在 JSON 里往返寻址，跳过而不是返回占位字符。
-        let (Some(name), Some(_)) = (
-            item.file_name().to_str().map(str::to_string),
-            path.to_str().map(str::to_string),
-        ) else {
+        let (Ok(name), Some(_)) = (item.file_name().into_string(), path.to_str()) else {
             continue;
         };
         // 跟随符号链接取目标类型，指向目录的链接才能被进入；断链按普通文件处理。
@@ -128,12 +125,12 @@ fn collect_entries(directory: &Path) -> Result<(Vec<BrowseEntry>, bool), BrowseE
             modified_ms: metadata.as_ref().and_then(file_modified_ms),
         });
     }
-    entries.sort_by(|left, right| {
-        right
-            .directory
-            .cmp(&left.directory)
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-            .then_with(|| left.name.cmp(&right.name))
+    entries.sort_by_cached_key(|entry| {
+        (
+            !entry.directory,
+            entry.name.to_lowercase(),
+            entry.name.clone(),
+        )
     });
     Ok((entries, capped))
 }

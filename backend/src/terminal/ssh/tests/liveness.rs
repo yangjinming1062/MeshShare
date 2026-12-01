@@ -22,14 +22,14 @@ async fn inbound_shells_end_with_the_authenticated_peer_session_or_client_key() 
     let (tx, _rx) = crate::runtime::peer_channel(1);
     let _target = client.attach_peer_session(target, tx).unwrap();
     let hello = |node| Message::Text(serde_json::to_string(&WireMessage::Hello { node }).unwrap());
-    let mut legacy_disabled = client.node_info();
-    legacy_disabled.terminal.as_mut().unwrap().host_fingerprint = None;
-    legacy_disabled
+    let mut client_only = client.node_info();
+    client_only.terminal.host_fingerprint = None;
+    client_only
         .capabilities
         .retain(|cap| cap != crate::model::TERMINAL_SSH_CAPABILITY);
     let connect = || async {
         let (mut ws, _) = connect_async(&url).await.unwrap();
-        ws.send(hello(legacy_disabled.clone())).await.unwrap();
+        ws.send(hello(client_only.clone())).await.unwrap();
         wait_for_peer(&host, &client, false).await;
         ws
     };
@@ -38,12 +38,12 @@ async fn inbound_shells_end_with_the_authenticated_peer_session_or_client_key() 
     // 同一通道的 Hello 可以更新主机能力，出站 shell 仍绑定会话对应的客户端密钥。
     ws.send(hello(client.node_info())).await.unwrap();
     wait_for_peer(&host, &client, true).await;
-    ws.send(hello(legacy_disabled.clone())).await.unwrap();
+    ws.send(hello(client_only.clone())).await.unwrap();
     wait_for_peer(&host, &client, false).await;
     expect_shell_response(&mut first).await;
 
     let mut rotated = client.node_info();
-    rotated.terminal.as_mut().unwrap().client_fingerprint = other.ssh.client_fingerprint();
+    rotated.terminal.client_fingerprint = other.ssh.client_fingerprint();
     ws.send(hello(rotated)).await.unwrap();
     ws.send(hello(client.node_info())).await.unwrap();
     wait_disconnected(&mut first).await;

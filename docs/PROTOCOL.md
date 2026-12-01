@@ -1,6 +1,6 @@
 # MeshShare 节点协议
 
-HTTP 和 WebSocket 使用 `/api/v1`，原生节点的当前握手版本为 `2`。请求和响应以[路由及处理函数](../backend/src/server.rs)、[节点消息类型](../backend/src/model.rs)和[设置类型](../backend/src/control.rs)为准。常见业务错误返回 `{"error":"…"}`。节点的地址范围和操作权限见[网络与权限](ARCHITECTURE.md#网络与权限)。
+HTTP 和 WebSocket 使用 `/api/v1`。握手时双方核对[节点协议版本](../backend/protocol-version.json)，版本一致才能互连。请求和响应以[路由及处理函数](../backend/src/server.rs)、[节点消息类型](../backend/src/model.rs)和[设置类型](../backend/src/control.rs)为准。常见业务错误返回 `{"error":"…"}`。节点的地址范围和操作权限见[网络与权限](ARCHITECTURE.md#网络与权限)。
 
 ## HTTP 接口
 
@@ -34,6 +34,7 @@ Linux-headless 版声明 `node.headless.v1`。它的 `autostart_enabled` 对应 
 | `POST` | `/api/v1/clipboard/history/{event_id}/restore` | 用历史内容发布新事件 |
 
 - 读取快照时可同时传入 `known_event_id` 和 `known_clock`。后者格式为 `physical_ms:logical:node_id`。两者均匹配时返回 204，其余返回最新快照或 JSON `null`。
+- 历史列表响应携带 `revision`。刷新时可传入 `known_revision`，历史条目和保留设置均相同时返回 204。
 - 预览的最长边为 720 像素，可用同格式的 `clock` 绑定版本。事件已替换、版本不符或没有可用缩略预览时返回 404，客户端可用快照中的原图生成预览。
 - 文字和 PNG 文件各限 16 MiB，PNG 尺寸上限为 8192×8192。历史在目标节点本地保存，清空历史后仍可读取当前快照。
 
@@ -49,7 +50,9 @@ Linux-headless 版声明 `node.headless.v1`。它的 `autostart_enabled` 对应 
 | `PUT` | `/api/v1/transfers/{id}/items/{item_id}` | 上传单个文件流 |
 | `DELETE` | `/api/v1/transfers/{id}` | 移除失败任务 |
 
-`destination` 必须是接收节点可用的现有绝对目录。建单时 `target_node_id` 须与接收节点一致，地址变更时先用 `/api/v1/info` 核对身份，再对已确认的地址查询状态、上传或重试。失败任务移除时，记录不存在返回 404，记录处于其他状态返回 409。
+`destination` 必须是接收节点可用的现有绝对目录。重复提交同一传输 ID 和清单时返回已有进度，ID 被其他来源、出站准备任务或不同清单占用时返回 409。正在安装更新时，新建请求返回 425，传输记录已满时返回 503。建单时 `target_node_id` 须与接收节点一致，地址变更时先用 `/api/v1/info` 核对身份。
+
+上传项目和报告上传失败时，查询参数 `retry_count` 取自本次接收确认，省略表示首次尝试（0）。接收端对不匹配的代次返回 409。网页代理转发相同的代次和业务状态码。移除失败任务时，记录不存在返回 404，记录处于其他状态返回 409。
 
 历史按结束时间倒序，`GET` 和 `DELETE` 均可带 `session_id` 过滤网页会话记录。历史里的绝对路径属于返回记录的节点。接收记录可带 `item_root` 表示接收目录下的首个已提交顶层条目，打开目录前按本机实际路径检查。
 
@@ -68,7 +71,7 @@ Linux-headless 版声明 `node.headless.v1`。它的 `autostart_enabled` 对应 
 | `GET` / `POST` | `/api/v1/management/outgoing/{id}` / `/api/v1/management/outgoing/{id}/cancel` | 查询 / 取消远程准备任务 |
 | `POST` | `/api/v1/management/mobile/outgoing/paths` | 用 `session_id` 和 `paths` 从被管理机器向其网页会话发送 |
 
-`/outgoing` 仅允许回环请求。按路径发往另一节点时提交 `target_node_id` 和 `paths`，由持有文件的节点读取绝对路径并发往已连接的接收方。准备任务退出后，查询返回 404。
+`/outgoing` 仅允许回环请求。按路径发往另一节点时提交 `target_node_id` 和 `paths`，由持有文件的节点读取绝对路径并发往已连接的接收方。节点接管清单或取消准备后，准备进度查询返回 404。节点接管后重复调用 `start` 返回现有进度，取消暂存返回 409。
 
 桌面界面按 `management.remote.v1` 开放远程管理，按 `management.files.v1` 开放远程文件浏览；从被管理机器按路径直接发送到网页使用 `management.mobile-paths.v1`。远程浏览和路径发送均要求在被管理节点启用远程文件访问，否则返回 403。桌面版通过本机界面启用，Linux-headless 版随新建配置启用。
 
@@ -93,14 +96,14 @@ HTTPS 网页向其他节点传文件时，以 `/api/v1/mobile/peers/{peer_id}` �
 
 ## WebSocket 消息
 
-通过 `GET /api/v1/ws` 建立连接。消息形如 `{"type":"Ping","payload":{"at_ms":0}}`，结构见 [`WireMessage`](../backend/src/model.rs)。原生节点用 `Hello` 交换身份、版本和能力，当前连接地址、协议版本和通告有效时才登记对端。界面在连接建立时发送 `Ping`，之后每 15 秒保活，节点回复 `Pong`。用 `?clipboard_updates=notice` 订阅 `ClipboardChanged`，收到事件 ID 后通过 HTTP 获取快照。省略参数时，界面接收带内容的 `ClipboardUpdate`。
+通过 `GET /api/v1/ws` 建立连接。消息形如 `{"type":"Ping","payload":{"at_ms":0}}`，结构见 [`WireMessage`](../backend/src/model.rs)。原生节点用 `Hello` 交换身份、版本和能力，当前连接地址、协议版本和通告有效时才登记对端。界面在连接建立时发送 `Ping`，之后每 15 秒保活，节点回复 `Pong`。界面收到 `ClipboardChanged` 中的事件 ID 后通过 HTTP 读取快照。
 
 | 消息 | 调用方需要遵守的约定 |
 | --- | --- |
-| `ClipboardUpdate` / `ClipboardSnapshot` | 更新携带 `event`，重连交换 `snapshot`。按事件 ID 去重，按混合逻辑时钟选最新快照，转发保留原始来源。 |
+| `ClipboardUpdate` / `ClipboardSnapshot` | 来源节点发布 `event`，中继转发和重连交换使用带来源名称的 `snapshot`。按事件 ID 去重，按混合逻辑时钟选最新快照，转发保留原始来源。 |
 | `TransferOffer` | `offer` 的发送方须等于连接对端，目标须等于接收节点。 |
 | `TransferAction` | `accept`、`reject`、`cancel`、`fail` 只对当前 `retry_count` 生效。 |
-| `TransferProgress` | 节点直传的在途进度可省略 `offer`，沿用已有清单。字节包含当前在途数据，项目数只计已提交项目。进度须在清单总量内单调增长，同代终态禁止回到活动状态。 |
+| `TransferProgress` | 接收节点负责确认进度。发送节点根据接收端的回复更新出站任务。在途进度可省略 `offer`，沿用已有清单。字节包含当前在途数据，项目数只计已提交项目。进度须在清单总量内单调增长，同代终态禁止回到活动状态。 |
 | `TransferHistoryDeleted` | 仅在声明 `transfer.history.v1` 的节点间同步删除配对记录。离线时暂存待通知的 ID，重连后补发。 |
 | `MetricsUpdate` | 携带采集节点的最新快照。快照 `node_id` 须等于连接对端。 |
 
@@ -110,15 +113,15 @@ HTTPS 网页向其他节点传文件时，以 `/api/v1/mobile/peers/{peer_id}` �
 
 ## 传输安全约束
 
-- **清单与提交。** `relative_path` 必须是接收目录内的相对路径，拒绝路径穿越、归一化后重复的路径和符号链接。接收方先写临时文件，核对大小和 SHA-256，再提交最终文件，避免覆盖已有文件。原生节点经 WebSocket 发布的清单须有文件摘要，允许从 HTTP 建单中省略摘要，首次写入后由节点计算回填。
+- **清单与提交。** `relative_path` 必须是接收目录内的相对路径，拒绝路径穿越、归一化后重复的路径和符号链接。接收方先写临时文件，核对大小和 SHA-256，再提交最终文件，避免覆盖已有文件。Android 目录须支持硬链接或防覆盖重命名，否则此次提交失败。可在系统设置中关闭「所有文件访问」并重新发起传输，使用应用专属目录。原生节点经 WebSocket 发布的清单须有文件摘要，允许从 HTTP 建单中省略摘要，首次写入后由节点计算回填。
 - **失败与重试。** 发送端尚未收到建单回复时用 `awaiting_offer_reply` 标识。收到 `accepted` 可开始上传，`waiting` 表示仍需接收方确认。暂时失败可按项目重试，重复 PUT 会校验已提交文件并返回当前进度。手动重试由接收方的 HTTP `retry` 发起，`retry_count` 加一并保留已提交项目。目录失效时回到等待确认，正在安装更新时返回 425。
 - **超时与清理。** 已接受的节点传输在约 90 秒内仍未开始上传时失败，传输五分钟无进度时失败。网页会话闲置 90 秒后到期，节点回收相应暂存文件。启动时回收已登记的临时文件和上次运行的暂存区。
 
 ## 远程终端
 
-原生节点用 `Hello` 的 `node.terminal.client_fingerprint` 通告进程级 Ed25519 客户端指纹。Android 可发起远程终端。已开放入站终端的桌面版和 Linux-headless 版同时声明 `terminal.ssh.v3` 和独立的 `host_fingerprint`。桌面版确认授权后会在现有连接上发送新的 `Hello`。指纹使用 OpenSSH SHA-256 格式。
+原生节点用 `Hello` 的 `node.terminal.client_fingerprint` 通告进程级 Ed25519 客户端指纹。Android 可发起远程终端。桌面版和 Linux-headless 版同时声明 `terminal.ssh.v3` 和独立的 `host_fingerprint`。指纹使用 OpenSSH SHA-256 格式。
 
-发起端请求 `GET /api/v1/terminal/ssh`，携带 `Connection: Upgrade`、`Upgrade: meshshare-ssh-v3` 和 `X-MeshShare-Terminal-Target`。101 后同一连接承载 SSH。来源或入站授权校验失败返回 403，目标错误返回 421，升级协议错误返回 426，连接已满返回 429，节点退出时返回 503。
+发起端请求 `GET /api/v1/terminal/ssh`，携带 `Connection: Upgrade`、`Upgrade: meshshare-ssh-v3` 和 `X-MeshShare-Terminal-Target`。101 后同一连接承载 SSH。来源校验失败返回 403，目标错误返回 421，升级协议错误返回 426，连接已满返回 429，节点退出时返回 503。
 
 发起端用当前节点连接通告的指纹核对主机密钥。接收方以客户端节点 ID 为 SSH 用户名，按该节点当前连接校验客户端密钥。节点连接断开或客户端指纹变更会关闭对应 SSH 会话，重连后需重新打开终端。
 

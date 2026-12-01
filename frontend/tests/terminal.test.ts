@@ -12,7 +12,7 @@ test('the terminal button requires an online peer offering a ready v3 host', () 
   };
   assert.ok(canOpenTerminal(peer));
   assert.equal(canOpenTerminal({ ...peer, online: false }), false);
-  assert.equal(canOpenTerminal({ ...peer, capabilities: ['terminal.ssh.v2'], terminal: undefined }), false);
+  assert.equal(canOpenTerminal({ ...peer, capabilities: [] }), false);
   assert.equal(canOpenTerminal({ ...peer, terminal: { client_fingerprint: 'client' } }), false);
   assert.equal(canOpenTerminal({ ...peer, capabilities: [] }), false);
 });

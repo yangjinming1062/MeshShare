@@ -1,9 +1,12 @@
 use super::*;
+use anyhow::Context;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use image::imageops::FilterType;
 use image::ImageFormat;
-use std::io::Cursor;
+use std::borrow::Cow;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 const CLIPBOARD_THUMBNAIL_WIDTH: u32 = 96;
 const CLIPBOARD_THUMBNAIL_HEIGHT: u32 = 72;
@@ -86,19 +89,6 @@ pub(super) fn cleanup_clipboard_temp_files(data_dir: &Path) -> anyhow::Result<()
             remove_clipboard_temp_file(&entry.path());
         }
     }
-    let payload_dir = clipboard_payload_dir(data_dir);
-    let entries = match std::fs::read_dir(&payload_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_str().is_some_and(|name| name.contains(".tmp-")) {
-            remove_clipboard_temp_file(&entry.path());
-        }
-    }
     Ok(())
 }
 
@@ -110,102 +100,110 @@ pub(super) fn safe_clipboard_payload_name(name: &str, extension: &str) -> bool {
         && name.len() <= 128
 }
 
-pub(super) fn clipboard_history_record_valid(
-    data_dir: &Path,
+fn clipboard_history_record_valid(
+    directory: &Path,
     record: &ClipboardHistoryRecord,
-) -> bool {
+) -> std::io::Result<bool> {
     if record.event_id.is_empty()
         || record.event_id.len() > 256
         || record.source_node_id.is_empty()
         || record.source_node_id.len() > 256
         || record.source_name.len() > 256
         || record.content_hash.len() != 64
+        || (record.text_path.is_none() && record.text_len != 0)
+        || (record.image_path.is_none() && record.image_len != 0)
         || (record.text_path.is_none() && record.image_path.is_none())
     {
-        return false;
+        return Ok(false);
     }
-    let payload_dir = clipboard_payload_dir(data_dir);
-    let valid_file = |name: &str, extension, expected, limit| {
-        expected <= limit
-            && safe_clipboard_payload_name(name, extension)
-            && std::fs::symlink_metadata(payload_dir.join(name))
-                .is_ok_and(|meta| meta.is_file() && meta.len() == expected as u64)
-    };
-    record
-        .text_path
-        .as_deref()
-        .is_none_or(|name| valid_file(name, "txt", record.text_len, CLIPBOARD_TEXT_LIMIT))
-        && record.image_path.as_deref().is_none_or(|name| {
-            valid_file(name, "png", record.image_len, CLIPBOARD_IMAGE_LIMIT)
-                && std::fs::read(payload_dir.join(name))
-                    .is_ok_and(|bytes| crate::clipboard::is_valid_png(&bytes))
-        })
-}
-
-pub(super) fn load_clipboard_history(
-    data_dir: &Path,
-) -> anyhow::Result<Vec<ClipboardHistoryRecord>> {
-    let path = data_dir.join(CLIPBOARD_HISTORY_FILE);
-    let contents = match std::fs::read(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let records = match serde_json::from_slice::<Vec<ClipboardHistoryRecord>>(&contents) {
-        Ok(records) => records,
-        Err(error) => {
-            eprintln!("剪贴板历史索引损坏，已忽略：{error}");
-            return Ok(Vec::new());
+    for (name, extension, size, limit) in [
+        (
+            &record.text_path,
+            "txt",
+            record.text_len,
+            CLIPBOARD_TEXT_LIMIT,
+        ),
+        (
+            &record.image_path,
+            "png",
+            record.image_len,
+            CLIPBOARD_IMAGE_LIMIT,
+        ),
+    ] {
+        let Some(name) = name else { continue };
+        if size > limit || !safe_clipboard_payload_name(name, extension) {
+            return Ok(false);
         }
-    };
-    Ok(records
-        .into_iter()
-        .take(MAX_CLIPBOARD_HISTORY_COUNT)
-        .filter(|record| clipboard_history_record_valid(data_dir, record))
-        .collect())
-}
-
-pub(super) fn persist_clipboard_history(
-    data_dir: &Path,
-    history: &[ClipboardHistoryRecord],
-) -> anyhow::Result<()> {
-    std::fs::create_dir_all(clipboard_payload_dir(data_dir))?;
-    crate::fsutil::atomic_write(
-        &data_dir.join(CLIPBOARD_HISTORY_FILE),
-        &serde_json::to_vec_pretty(history)?,
-    )?;
-    let mut referenced = HashSet::new();
-    for record in history {
-        if let Some(path) = record.text_path.as_deref() {
-            referenced.insert(path.to_string());
+        let path = directory.join(name);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() || metadata.len() != size as u64 {
+            return Ok(false);
         }
-        if let Some(path) = record.image_path.as_deref() {
-            referenced.insert(path.to_string());
-            referenced.insert(clipboard_thumbnail_name(path));
+        if extension == "png" && !crate::clipboard::is_valid_png(&std::fs::read(path)?) {
+            return Ok(false);
         }
     }
-    let entries = match std::fs::read_dir(clipboard_payload_dir(data_dir)) {
-        Ok(entries) => entries,
-        Err(error) => {
-            // 索引已经原子替换完成。
-            // 清理失败不能上报为事务失败，
-            // 否则调用方会回滚内存，而磁盘已指向新索引。
-            // 无引用的陈旧文件在下次启动时重试是安全的。
-            eprintln!("清理剪贴板历史 payload 失败：{error}");
-            return Ok(());
+    Ok(true)
+}
+
+pub(super) fn restore_clipboard_history_index(
+    data_dir: &Path,
+    config: &PersistedConfig,
+) -> anyhow::Result<Vec<Arc<ClipboardHistoryRecord>>> {
+    let records: Vec<Arc<ClipboardHistoryRecord>> =
+        match std::fs::read(data_dir.join(CLIPBOARD_HISTORY_FILE)) {
+            Ok(contents) => serde_json::from_slice(&contents).context("无法解析剪贴板历史索引")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error).context("无法读取剪贴板历史索引"),
+        };
+    let directory = clipboard_payload_dir(data_dir);
+    if records.is_empty() {
+        std::fs::create_dir_all(&directory)?;
+    }
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&directory)
+            .context("无法访问剪贴板历史目录")?
+            .is_dir(),
+        "剪贴板历史载荷需要独立目录"
+    );
+    let entries = std::fs::read_dir(&directory).context("无法读取剪贴板历史目录")?;
+    let mut history = Vec::new();
+    for record in records.into_iter().take(MAX_CLIPBOARD_HISTORY_COUNT) {
+        if clipboard_history_record_valid(&directory, &record).context("无法读取剪贴板历史文件")?
+        {
+            history.push(record);
         }
-    };
+    }
+    prune_clipboard_history_records(&mut history, config, now_millis());
+    let referenced: HashSet<_> = history.iter().flat_map(|r| r.payload_names()).collect();
+    let mut unreferenced = Vec::new();
     for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if name.contains(".tmp-") {
-            remove_clipboard_temp_file(&entry.path());
-        } else if !referenced.contains(name) {
-            let _ = std::fs::remove_file(entry.path());
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| !referenced.contains(name))
+        {
+            unreferenced.push(entry.path());
         }
     }
-    Ok(())
+    // 完整读取索引和目录后才提交，避免将暂时无法读取的载荷当作孤立文件。
+    persist_clipboard_history(data_dir, &history)?;
+    for path in unreferenced {
+        remove_clipboard_temp_file(&path);
+    }
+    Ok(history)
+}
+
+fn persist_clipboard_history(
+    data_dir: &Path,
+    history: &[Arc<ClipboardHistoryRecord>],
+) -> anyhow::Result<()> {
+    crate::fsutil::atomic_write_json(&data_dir.join(CLIPBOARD_HISTORY_FILE), history)
 }
 
 pub(super) fn persist_clipboard_current(
@@ -263,6 +261,11 @@ pub(super) fn write_clipboard_history_record(
         updated_at_ms: snapshot.updated_at_ms,
         recorded_at_ms,
         content_hash,
+        text_preview: snapshot
+            .text
+            .as_deref()
+            .map(|text| OnceLock::from(preview_text(text.as_bytes())))
+            .unwrap_or_default(),
         text_path,
         image_path,
         text_len: snapshot.text.as_deref().map_or(0, str::len),
@@ -300,16 +303,14 @@ pub(super) fn load_history_snapshot(
     })
 }
 
-pub(super) fn remove_clipboard_record_payloads(data_dir: &Path, record: &ClipboardHistoryRecord) {
-    let directory = clipboard_payload_dir(data_dir);
-    for path in [record.text_path.as_deref(), record.image_path.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        let _ = std::fs::remove_file(directory.join(path));
-    }
-    if let Some(image_path) = record.image_path.as_deref() {
-        let _ = std::fs::remove_file(directory.join(clipboard_thumbnail_name(image_path)));
+fn preview_text(bytes: &[u8]) -> String {
+    let prefix = &bytes[..bytes.len().min(CLIPBOARD_HISTORY_PREVIEW_BYTES)];
+    match std::str::from_utf8(prefix) {
+        Ok(text) => text.to_owned(),
+        Err(error) if error.error_len().is_none() => {
+            String::from_utf8_lossy(&prefix[..error.valid_up_to()]).into_owned()
+        }
+        Err(_) => String::from_utf8_lossy(prefix).into_owned(),
     }
 }
 
@@ -351,7 +352,7 @@ pub(super) fn validated_clipboard_image(
 }
 
 pub(super) fn prune_clipboard_history_records(
-    history: &mut Vec<ClipboardHistoryRecord>,
+    history: &mut Vec<Arc<ClipboardHistoryRecord>>,
     config: &PersistedConfig,
     now: i64,
 ) {
@@ -359,7 +360,7 @@ pub(super) fn prune_clipboard_history_records(
 }
 
 pub(super) fn prune_clipboard_history_records_with_limit(
-    history: &mut Vec<ClipboardHistoryRecord>,
+    history: &mut Vec<Arc<ClipboardHistoryRecord>>,
     config: &PersistedConfig,
     now: i64,
     max_bytes: u64,
@@ -393,10 +394,49 @@ pub(super) struct ClipboardHistoryRecord {
     pub(super) updated_at_ms: i64,
     pub(super) recorded_at_ms: i64,
     pub(super) content_hash: String,
+    #[serde(skip)]
+    text_preview: OnceLock<String>,
     pub(super) text_path: Option<String>,
     pub(super) image_path: Option<String>,
     pub(super) text_len: usize,
     pub(super) image_len: usize,
+}
+
+pub(super) struct ClipboardHistory {
+    pub(super) records: Vec<Arc<ClipboardHistoryRecord>>,
+    pub(super) revision: Uuid,
+}
+
+impl ClipboardHistoryRecord {
+    fn payload_names(&self) -> impl Iterator<Item = Cow<'_, str>> {
+        self.text_path
+            .iter()
+            .chain(&self.image_path)
+            .map(|name| Cow::Borrowed(name.as_str()))
+            .chain(
+                self.image_path
+                    .as_deref()
+                    .map(|name| Cow::Owned(clipboard_thumbnail_name(name))),
+            )
+    }
+
+    fn preview(&self, data_dir: &Path) -> Option<String> {
+        let name = self.text_path.as_ref()?;
+        if let Some(preview) = self.text_preview.get() {
+            return Some(preview.clone());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(clipboard_payload_dir(data_dir).join(name))
+            .ok()?
+            .take(CLIPBOARD_HISTORY_PREVIEW_BYTES as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Some(
+            self.text_preview
+                .get_or_init(|| preview_text(&bytes))
+                .clone(),
+        )
+    }
 }
 
 impl NodeRuntime {
@@ -443,6 +483,27 @@ impl NodeRuntime {
         });
     }
 
+    fn replace_history(
+        &self,
+        history: &mut ClipboardHistory,
+        next: Vec<Arc<ClipboardHistoryRecord>>,
+    ) -> anyhow::Result<()> {
+        persist_clipboard_history(&self.data_dir, &next)?;
+        // 每次最多新增一条。替换或裁剪时，仅在索引提交成功后删除失去引用的文件。
+        if next.len() <= history.records.len() {
+            let retained: HashSet<_> = next.iter().flat_map(|r| r.payload_names()).collect();
+            let directory = clipboard_payload_dir(&self.data_dir);
+            for name in history.records.iter().flat_map(|r| r.payload_names()) {
+                if !retained.contains(name.as_ref()) {
+                    remove_clipboard_temp_file(&directory.join(name.as_ref()));
+                }
+            }
+        }
+        history.records = next;
+        history.revision = Uuid::new_v4();
+        Ok(())
+    }
+
     pub fn prune_clipboard_history(&self) -> usize {
         let _update_guard = self.clipboard_update.lock();
         let mut history = self.clipboard_history.lock();
@@ -451,40 +512,53 @@ impl NodeRuntime {
 
     fn prune_clipboard_history_locked(
         &self,
-        history: &mut Vec<ClipboardHistoryRecord>,
+        history: &mut ClipboardHistory,
         config: &PersistedConfig,
     ) -> usize {
-        let mut next = history.clone();
+        let mut next = history.records.clone();
         prune_clipboard_history_records(&mut next, config, now_millis());
-        let removed = history.len() - next.len();
+        let removed = history.records.len() - next.len();
         if removed > 0 {
-            if let Err(error) = persist_clipboard_history(&self.data_dir, &next) {
+            if let Err(error) = self.replace_history(history, next) {
                 eprintln!("保存剪贴板历史清理结果失败：{error}");
                 return 0;
             }
-            *history = next;
         }
         removed
     }
 
-    pub fn clipboard_history_list(&self) -> ClipboardHistoryList {
+    pub fn clipboard_history_list(
+        &self,
+        known_revision: Option<&str>,
+    ) -> Option<ClipboardHistoryList> {
         let _update_guard = self.clipboard_update.lock();
         let mut history = self.clipboard_history.lock();
         let config = self.config.lock().clone();
         self.prune_clipboard_history_locked(&mut history, &config);
-        ClipboardHistoryList {
-            settings: history_settings(&config),
+        let settings = history_settings(&config);
+        let revision = format!(
+            "{}-{:?}-{}-{}",
+            history.revision, settings.mode, settings.count, settings.days
+        );
+        if known_revision == Some(&revision) {
+            return None;
+        }
+        Some(ClipboardHistoryList {
+            revision,
+            settings,
             items: history
+                .records
                 .iter()
                 .map(|record| self.history_item(record))
                 .collect(),
-        }
+        })
     }
 
     pub fn clipboard_history_detail(&self, event_id: &str) -> Option<ClipboardHistoryDetail> {
         let _update_guard = self.clipboard_update.lock();
         let history = self.clipboard_history.lock();
         history
+            .records
             .iter()
             .find(|record| record.event_id == event_id)
             .and_then(|record| {
@@ -501,23 +575,13 @@ impl NodeRuntime {
         let _update_guard = self.clipboard_update.lock();
         let history = self.clipboard_history.lock();
         history
+            .records
             .iter()
             .find(|record| record.event_id == event_id)
             .and_then(|record| load_or_create_clipboard_thumbnail(&self.data_dir, record))
     }
 
     fn history_item(&self, record: &ClipboardHistoryRecord) -> ClipboardHistoryItem {
-        let text_preview = record.text_path.as_ref().and_then(|path| {
-            let path = self.data_dir.join(CLIPBOARD_PAYLOAD_DIR).join(path);
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            std::fs::File::open(path)
-                .ok()?
-                .take(CLIPBOARD_HISTORY_PREVIEW_BYTES as u64)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        });
         ClipboardHistoryItem {
             event_id: record.event_id.clone(),
             source_node_id: record.source_node_id.clone(),
@@ -526,7 +590,7 @@ impl NodeRuntime {
             recorded_at_ms: record.recorded_at_ms,
             has_text: record.text_path.is_some(),
             has_image: record.image_path.is_some(),
-            text_preview,
+            text_preview: record.preview(&self.data_dir),
             size_bytes: (record.text_len as u64).saturating_add(record.image_len as u64),
         }
     }
@@ -534,9 +598,10 @@ impl NodeRuntime {
     pub fn clear_clipboard_history(&self) -> anyhow::Result<usize> {
         let _update_guard = self.clipboard_update.lock();
         let mut history = self.clipboard_history.lock();
-        let count = history.len();
-        persist_clipboard_history(&self.data_dir, &[])?;
-        history.clear();
+        let count = history.records.len();
+        if count > 0 {
+            self.replace_history(&mut history, Vec::new())?;
+        }
         Ok(count)
     }
 }
@@ -618,13 +683,22 @@ impl NodeRuntime {
                 }
             }
         }
-        let event: ClipboardEvent = snapshot.clone().into();
-        self.clipboard_changes.send_replace(Some(event.clone()));
-        let update = WireMessage::ClipboardUpdate { event };
+        self.clipboard_changes
+            .send_replace(Some(snapshot.event_id.clone()));
         match source {
             ClipboardSource::Peer(_) if self.is_android_profile() => {}
-            ClipboardSource::Peer(peer_id) => self.send_to_peers_except(Some(peer_id), update),
-            _ => self.send_to_peers_except(None, update),
+            ClipboardSource::Peer(peer_id) => self.send_to_peers_except(
+                Some(peer_id),
+                WireMessage::ClipboardSnapshot {
+                    snapshot: snapshot.clone(),
+                },
+            ),
+            _ => self.send_to_peers_except(
+                None,
+                WireMessage::ClipboardUpdate {
+                    event: snapshot.clone().into(),
+                },
+            ),
         }
         Some(snapshot)
     }
@@ -637,7 +711,7 @@ impl NodeRuntime {
     ) -> anyhow::Result<()> {
         let content_hash = crate::clipboard::payload_hash(snapshot.text.as_deref(), image);
         let mut history = self.clipboard_history.lock();
-        let duplicate_index = history.iter().position(|record| {
+        let duplicate_index = history.records.iter().position(|record| {
             record.event_id == snapshot.event_id || record.content_hash == content_hash
         });
         // 先写入替换用的载荷，再修改索引或删除旧记录。
@@ -650,21 +724,22 @@ impl NodeRuntime {
             recorded_at_ms,
             content_hash,
         )?;
-        let new_record = record.clone();
-        let mut next = history.clone();
+        let record = Arc::new(record);
+        let mut next = history.records.clone();
         if let Some(index) = duplicate_index {
             next.remove(index);
         }
-        next.insert(0, record);
+        next.insert(0, record.clone());
         let config = self.config.lock().clone();
         prune_clipboard_history_records(&mut next, &config, recorded_at_ms);
-        if let Err(error) = persist_clipboard_history(&self.data_dir, &next) {
-            // 旧索引不引用新载荷。
-            // 索引写入失败之后再删除它，同时保留旧条目。
-            remove_clipboard_record_payloads(&self.data_dir, &new_record);
+        if let Err(error) = self.replace_history(&mut history, next) {
+            for name in record.payload_names() {
+                remove_clipboard_temp_file(
+                    &clipboard_payload_dir(&self.data_dir).join(name.as_ref()),
+                );
+            }
             return Err(error);
         }
-        *history = next;
         Ok(())
     }
 

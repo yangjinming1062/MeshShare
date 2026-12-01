@@ -63,11 +63,7 @@ pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn remove_optional(path: PathBuf) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+    Ok(crate::fsutil::remove_file_if_exists(&path)?)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

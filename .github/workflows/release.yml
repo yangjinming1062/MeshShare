@@ -241,41 +241,7 @@ jobs:
             exit 1
           fi
           printf '{"version":"%s"}\n' "${GITHUB_REF_NAME#v}" > release-version.json
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-      - uses: android-actions/setup-android@v4
-        with:
-          packages: platform-tools
-      - name: Install Android SDK components
-        run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
-      - name: Select Android NDK
-        shell: bash
-        run: |
-          set -euo pipefail
-          ndk_home="$ANDROID_HOME/ndk/27.2.12479018"
-          compiler="$ndk_home/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang"
-          if [[ ! -x "$compiler" ]]; then
-            echo "::error::Android NDK 27.2.12479018 compiler is missing: $compiler"
-            exit 1
-          fi
-          echo "NDK_HOME=$ndk_home" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$ndk_home" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$ndk_home" >> "$GITHUB_ENV"
-          echo "$ndk_home/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - run: npm --prefix frontend ci
-      - name: Initialize Android project
-        run: npx --yes @tauri-apps/cli@2 android init --ci --skip-targets-install
-        working-directory: backend
+      - uses: ./.github/actions/setup-android
       - name: Prepare Android signing
         shell: bash
         run: |
@@ -295,13 +261,6 @@ jobs:
           } > backend/gen/android/app/android-signing.properties
           chmod 600 backend/gen/android/app/android-release.keystore backend/gen/android/app/android-signing.properties
       - run: python3 .github/scripts/prepare_android_project.py
-      - name: Configure Gradle repositories
-        shell: bash
-        run: |
-          set -euo pipefail
-          gradle_user_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
-          mkdir -p "$gradle_user_home/init.d"
-          cp .github/scripts/gradle-mirror.init.gradle "$gradle_user_home/init.d/"
       - name: Build signed Android APK
         run: npx --yes @tauri-apps/cli@2 android build --config ../release-version.json --apk --target aarch64
         working-directory: backend

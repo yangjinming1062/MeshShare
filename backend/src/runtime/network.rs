@@ -24,7 +24,7 @@ pub(crate) async fn fetch_node_info(
     base: &str,
 ) -> anyhow::Result<NodeInfo> {
     const MAX_INFO_BYTES: usize = 128 * 1024;
-    let mut response = client.get(format!("{base}/api/v1/info")).send().await?;
+    let response = client.get(format!("{base}/api/v1/info")).send().await?;
     anyhow::ensure!(
         response
             .remote_addr()
@@ -37,17 +37,7 @@ pub(crate) async fn fetch_node_info(
         "读取节点信息失败（HTTP {}）",
         response.status()
     );
-    anyhow::ensure!(
-        response
-            .content_length()
-            .is_none_or(|len| len <= MAX_INFO_BYTES as u64),
-        "节点信息过大"
-    );
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        anyhow::ensure!(chunk.len() <= MAX_INFO_BYTES - body.len(), "节点信息过大");
-        body.extend_from_slice(&chunk);
-    }
+    let body = crate::http::bounded_body(response, MAX_INFO_BYTES, |_, _| {}).await?;
     Ok(serde_json::from_slice(&body)?)
 }
 

@@ -27,23 +27,7 @@
   export let onHistoryMode: (value: ClipboardHistoryMode) => void = () => {};
   export let onHistoryValue: (value: number) => void = () => {};
   export let onRemoteFileAccess: (value: boolean) => void = () => {};
-  export let onAllowRemoteTerminal: (() => Promise<void>) | null = null;
   export let onClose: () => void = () => {};
-
-  let termPermissionBusy = false;
-  let termPermissionError = '';
-  async function allowRemoteTerminal() {
-    if (!onAllowRemoteTerminal || termPermissionBusy) return;
-    termPermissionBusy = true;
-    termPermissionError = '';
-    try {
-      await onAllowRemoteTerminal();
-    } catch (error) {
-      termPermissionError = error instanceof Error ? error.message : String(error);
-    } finally {
-      termPermissionBusy = false;
-    }
-  }
 
   $: headless = !!remote?.headless;
   $: subtitle = remote ? [headless ? 'Linux 无界面服务' : platformLabel(remote.platform), remote.address].filter(Boolean).join(' · ') : '';
@@ -162,18 +146,6 @@
     </div>
 
     {#if !remote}
-      {#if onAllowRemoteTerminal && node?.terminal && !node.terminal.host_fingerprint}
-        <div class="setting-block">
-          <div class="setting">
-            <div class="setting-copy">
-              <strong>远程终端授权</strong>
-              <span>允许后，局域网或 Tailscale 中已连接的原生设备可以用当前系统账号运行命令。</span>
-            </div>
-            <button type="button" class="btn btn-sm" disabled={termPermissionBusy} on:click={allowRemoteTerminal}>允许远程终端</button>
-          </div>
-          {#if termPermissionError}<span role="alert">{termPermissionError}</span>{/if}
-        </div>
-      {/if}
       <div class="setting-block">
         <div class="setting">
           <div class="setting-copy">

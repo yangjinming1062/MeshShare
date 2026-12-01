@@ -1,19 +1,20 @@
 use super::{validate_offer, AppState, MAX_WIRE_ERROR_LENGTH};
 use crate::model::{
-    AddressInfo, HardwareMetrics, NodeInfo, PeerInfo, TransferAction, TransferStatus, WireMessage,
-    METRICS_NETWORK_CAPABILITY, METRICS_SYSTEM_CAPABILITY,
+    AddressInfo, ClipboardSnapshot, HardwareMetrics, NodeInfo, PeerInfo, TransferAction,
+    TransferStatus, WireMessage, METRICS_NETWORK_CAPABILITY, METRICS_SYSTEM_CAPABILITY,
 };
 use crate::runtime::{is_allowed_peer_address, valid_history_delete_ids, NodeRuntime, PeerSession};
 use axum::{
     extract::{
         ws::{Message, WebSocket},
-        ConnectInfo, Query, State, WebSocketUpgrade,
+        ConnectInfo, State, WebSocketUpgrade,
     },
     http::{header, HeaderMap},
     response::IntoResponse,
 };
 use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::sync::broadcast;
 
 pub(super) const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_METRIC_GPU_COUNT: usize = 64;
@@ -35,15 +36,9 @@ async fn send_message(writer: &mut SplitSink<WebSocket, Message>, message: WireM
     )
 }
 
-#[derive(serde::Deserialize)]
-pub(super) struct WebsocketQuery {
-    clipboard_updates: Option<String>,
-}
-
 pub(super) async fn websocket(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
-    Query(query): Query<WebsocketQuery>,
     headers: HeaderMap,
     connect_info: Option<ConnectInfo<SocketAddr>>,
 ) -> impl IntoResponse {
@@ -55,7 +50,6 @@ pub(super) async fn websocket(
                 state.runtime,
                 connect_info.map(|info| info.0),
                 !headers.contains_key(header::ORIGIN),
-                query.clipboard_updates.as_deref() == Some("notice"),
             )
         })
 }
@@ -65,13 +59,11 @@ async fn handle_socket(
     runtime: Arc<NodeRuntime>,
     remote_address: Option<SocketAddr>,
     native_peer: bool,
-    clipboard_notices: bool,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let (outgoing_tx, mut outgoing_rx) = crate::runtime::peer_channel(64);
-    let mut events = runtime.subscribe();
+    let mut ui_events: Option<broadcast::Receiver<WireMessage>> = None;
     let mut clipboard_changes = runtime.subscribe_clipboard();
-    let mut host_changes = runtime.ssh.subscribe_host();
     let hello = WireMessage::Hello {
         node: runtime.node_info(),
     };
@@ -79,7 +71,6 @@ async fn handle_socket(
         return;
     }
     let mut peer_session = None;
-    let mut ui_client = false;
     let mut clipboard_resync = tokio::time::interval(Duration::from_secs(1));
     // 客户端必须尽快表明身份。未认证的连接一旦保留，
     // 接收任务与广播订阅就会一直挂着，
@@ -89,6 +80,7 @@ async fn handle_socket(
 
     loop {
         let peer_id = peer_session.as_ref().map(PeerSession::node_id);
+        let ui_client = ui_events.is_some();
         tokio::select! {
             _ = &mut handshake_deadline, if peer_id.is_none() && !ui_client => break,
             incoming = receiver.next() => {
@@ -100,7 +92,7 @@ async fn handle_socket(
                         match message {
                             WireMessage::Ping { at_ms } if peer_id.is_none() => {
                                 // UI 通道用 Ping 表明身份，并继续接收本地事件。
-                                ui_client = true;
+                                ui_events.get_or_insert_with(|| runtime.subscribe());
                                 if !send_message(&mut sender, WireMessage::Pong { at_ms }).await {
                                     break;
                                 }
@@ -129,18 +121,10 @@ async fn handle_socket(
                     Some(Err(_)) => break,
                 }
             }
-            _ = host_changes.changed(), if peer_id.is_some() || ui_client => {
-                if !send_message(&mut sender, WireMessage::Hello { node: runtime.node_info() }).await { break; }
-            }
             _ = clipboard_changes.changed(), if ui_client => {
-                let event = clipboard_changes.borrow_and_update().clone();
-                if let Some(event) = event {
-                    let message = if clipboard_notices {
-                        WireMessage::ClipboardChanged { event_id: event.event_id }
-                    } else {
-                        WireMessage::ClipboardUpdate { event }
-                    };
-                    if !send_message(&mut sender, message).await { break; }
+                let id = clipboard_changes.borrow_and_update().clone();
+                if let Some(event_id) = id {
+                    if !send_message(&mut sender, WireMessage::ClipboardChanged { event_id }).await { break; }
                 }
             }
             outbound = outgoing_rx.recv() => {
@@ -166,18 +150,20 @@ async fn handle_socket(
                     let _ = runtime.flush_history_deletions(peer_id);
                 }
             }
-            event = events.recv() => {
+            event = async {
+                match &mut ui_events {
+                    Some(events) => events.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 match event {
                     Ok(message) => {
-                        if peer_id.is_some() {
-                            continue;
-                        }
                         if !send_message(&mut sender, message).await {
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
@@ -281,12 +267,12 @@ pub(crate) async fn handle_wire_message(
         }
         WireMessage::ClipboardUpdate { event } => {
             let peer_id = current_peer?;
-            runtime.receive_clipboard(peer_id, event.into_snapshot(String::new()));
+            receive_clipboard(runtime, peer_id, event.into_snapshot(String::new())).await;
             Some(peer_id.to_string())
         }
         WireMessage::ClipboardSnapshot { snapshot } => {
             let peer_id = current_peer?;
-            runtime.receive_clipboard(peer_id, snapshot);
+            receive_clipboard(runtime, peer_id, snapshot).await;
             Some(peer_id.to_string())
         }
         WireMessage::TransferOffer { offer } => {
@@ -298,9 +284,7 @@ pub(crate) async fn handle_wire_message(
                 return Some(peer_id.to_string());
             }
             let transfer_id = offer.transfer_id.clone();
-            let added = runtime.add_transfer(offer);
-            if let Some(record) = runtime.transfer(&transfer_id) {
-                let progress = record.progress.clone();
+            if let Ok((progress, added)) = runtime.receive_offer(offer) {
                 let _ = runtime
                     .send_to_peer_with_retry(
                         peer_id,
@@ -387,6 +371,16 @@ pub(crate) async fn handle_wire_message(
     }
 }
 
+async fn receive_clipboard(runtime: &Arc<NodeRuntime>, peer_id: &str, snapshot: ClipboardSnapshot) {
+    let runtime = runtime.clone();
+    let peer_id = peer_id.to_owned();
+    if let Err(error) =
+        tokio::task::spawn_blocking(move || runtime.receive_clipboard(&peer_id, snapshot)).await
+    {
+        eprintln!("处理对端剪贴板失败：{error}");
+    }
+}
+
 async fn replay_active_offers(runtime: &Arc<NodeRuntime>, peer_id: &str) {
     for progress in runtime.transfers_snapshot() {
         let Some(offer) = progress.offer else {
@@ -462,9 +456,7 @@ fn valid_terminal_keys(node: &NodeInfo) -> bool {
         .capabilities
         .iter()
         .any(|cap| cap == crate::model::TERMINAL_SSH_CAPABILITY);
-    let Some(keys) = &node.terminal else {
-        return !offers_terminal;
-    };
+    let keys = &node.terminal;
     let valid_pin = |pin: &str| {
         pin.len() == 50
             && pin

@@ -9,7 +9,6 @@
 *.swo
 *~
 .#*
-.mimocode/
 .claude/
 .codex/
 .gemini/
@@ -28,7 +27,6 @@
 .env.test
 config.toml
 config.toml.local
-# 服务更新器的部署密钥与 known_hosts：仓库工作区保持干净，否则更新预检会因未跟踪文件拒绝推进。
 deploy/
 
 # ---------------------------------------------------------------------------
@@ -64,7 +62,6 @@ coverage/
 # ---------------------------------------------------------------------------
 # Build Output
 # ---------------------------------------------------------------------------
-# build/ —— client/scripts/write-build-stamp.cjs 写 install-stamp.json（commit/branch/dirty 构建戳）
 build/
 dist/
 dist-electron/

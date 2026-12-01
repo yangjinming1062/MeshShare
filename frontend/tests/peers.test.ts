@@ -16,6 +16,7 @@ function peer(overrides: Partial<PeerInfo> = {}): PeerInfo {
     mobile_addresses: [],
     metrics_stale: false,
     capabilities: [],
+    terminal: { client_fingerprint: 'client' },
     online: true,
     ...overrides,
   };

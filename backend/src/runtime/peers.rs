@@ -248,11 +248,7 @@ impl NodeRuntime {
         if let Some(previous) = peers.get(&peer.node_id) {
             #[cfg(not(target_os = "android"))]
             if previous.online != peer.online
-                || previous
-                    .terminal
-                    .as_ref()
-                    .map(|keys| &keys.client_fingerprint)
-                    != peer.terminal.as_ref().map(|keys| &keys.client_fingerprint)
+                || previous.terminal.client_fingerprint != peer.terminal.client_fingerprint
             {
                 if let Some(channel) = self.peer_channels.lock().get_mut(&peer.node_id) {
                     // 更换守卫会撤销旧指纹下的全部入站终端，即使下一条 Hello 又换回原指纹。
@@ -308,7 +304,7 @@ impl NodeRuntime {
     ) -> Option<CancellationToken> {
         let peers = self.peers.read();
         let peer = peers.get(node_id)?;
-        if !peer.online || peer.terminal.as_ref()?.client_fingerprint != fingerprint {
+        if !peer.online || peer.terminal.client_fingerprint != fingerprint {
             return None;
         }
         let channels = self.peer_channels.lock();
@@ -322,7 +318,7 @@ impl NodeRuntime {
         if !peer.online || !self.has_peer_channel(node_id) {
             return None;
         }
-        peer.terminal.clone()
+        Some(peer.terminal.clone())
     }
 
     pub fn peer_supports(&self, node_id: &str, capability: &str) -> bool {

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = include!("../protocol-version.json");
 pub(crate) const TARGET_HEADER: &str = "x-meshshare-target";
 pub const MAX_WIRE_ERROR_LENGTH: usize = 4_096;
 pub const CLIPBOARD_TEXT_LIMIT: usize = 16 * 1024 * 1024;
@@ -51,6 +51,16 @@ pub struct TerminalKeys {
     pub host_fingerprint: Option<String>,
 }
 
+#[cfg(test)]
+impl TerminalKeys {
+    pub(crate) fn test_client() -> Self {
+        Self {
+            client_fingerprint: format!("SHA256:{}", "A".repeat(43)),
+            host_fingerprint: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeInfo {
     pub node_id: String,
@@ -62,8 +72,13 @@ pub struct NodeInfo {
     pub addresses: Vec<AddressInfo>,
     pub mobile_addresses: Vec<AddressInfo>,
     pub capabilities: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal: Option<TerminalKeys>,
+    pub terminal: TerminalKeys,
+}
+
+impl NodeInfo {
+    pub(crate) fn matches_target(&self, node_id: &str) -> bool {
+        self.node_id == node_id && self.protocol_version == PROTOCOL_VERSION
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,8 +99,7 @@ pub struct PeerInfo {
     pub addresses: Vec<AddressInfo>,
     pub mobile_addresses: Vec<AddressInfo>,
     pub capabilities: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal: Option<TerminalKeys>,
+    pub terminal: TerminalKeys,
     pub online: bool,
     pub last_seen_ms: i64,
     pub endpoint: Option<String>,
@@ -327,6 +341,7 @@ pub struct ClipboardHistoryItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClipboardHistoryList {
+    pub revision: String,
     pub settings: ClipboardHistorySettings,
     pub items: Vec<ClipboardHistoryItem>,
 }
@@ -373,6 +388,24 @@ pub struct TransferOffer {
     pub created_at_ms: i64,
 }
 
+impl TransferOffer {
+    pub(crate) fn same_manifest(&self, other: &Self) -> bool {
+        self.source_node_id == other.source_node_id
+            && self.target_node_id == other.target_node_id
+            && self.total_bytes == other.total_bytes
+            && self.items.len() == other.items.len()
+            && self.items.iter().zip(&other.items).all(|(saved, item)| {
+                saved.item_id == item.item_id
+                    && saved.name == item.name
+                    && saved.relative_path == item.relative_path
+                    && saved.size == item.size
+                    && saved.directory == item.directory
+                    && saved.media_type == item.media_type
+                    && (item.sha256.is_empty() || saved.sha256.eq_ignore_ascii_case(&item.sha256))
+            })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferStatus {
@@ -384,6 +417,18 @@ pub enum TransferStatus {
     Completed,
     Failed,
     Cancelled,
+}
+
+impl TransferStatus {
+    pub(crate) fn accepts_upload(&self) -> bool {
+        matches!(self, Self::Accepted | Self::Uploading)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct TransferAttempt {
+    #[serde(default)]
+    pub retry_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

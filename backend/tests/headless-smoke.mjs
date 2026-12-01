@@ -44,7 +44,7 @@ test('installed headless service shares clipboard, accepts files and protects ac
     socket.addEventListener('message', e => { messages.push(JSON.parse(e.data)); });
     await once(socket, 'open', {signal: AbortSignal.timeout(5000)});
     const tell = (type, payload) => socket.send(JSON.stringify({type, payload}));
-    tell('Hello', {node: {...info, node_id: id, node_name: id, capabilities: ['clipboard.text'], terminal: null}});
+    tell('Hello', {node: {...info, node_id: id, node_name: id, capabilities: ['clipboard.text'], terminal: {client_fingerprint: info.terminal.client_fingerprint}}});
     await waitFor(async () => (await json('/api/v1/peers')).some(p => p.node_id === id));
     return {id, messages, tell};
   };
@@ -57,8 +57,9 @@ test('installed headless service shares clipboard, accepts files and protects ac
       clock: {physical_ms: now, logical: 0, node_id: sender.id}, ...payload};
     sender.tell('ClipboardUpdate', {event});
     sender.tell('ClipboardUpdate', {event});
-    await waitFor(() => receiver.messages.some(m => m.type === 'ClipboardUpdate' && m.payload.event.event_id === event.event_id));
-    const {items} = await json('/api/v1/clipboard/history');
+    await waitFor(() => receiver.messages.some(m => m.type === 'ClipboardSnapshot' && m.payload.snapshot.event_id === event.event_id && m.payload.snapshot.source_name === sender.id));
+    const {items, revision} = await json('/api/v1/clipboard/history');
+    assert.equal((await send('/api/v1/clipboard/history?known_revision=' + encodeURIComponent(revision))).status, 204);
     assert.equal(items.filter(i => i.event_id === event.event_id).length, 1);
     assert.deepEqual((await json('/api/v1/clipboard'))[Object.keys(payload)[0]], Object.values(payload)[0]);
   }

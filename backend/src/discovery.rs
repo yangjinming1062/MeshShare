@@ -297,7 +297,6 @@ async fn run_peer_session(
     let Some(_session) = runtime.attach_peer_session(peer, tx) else {
         return false;
     };
-    let mut host_changes = runtime.ssh.subscribe_host();
     let hello = WireMessage::Hello {
         node: runtime.node_info(),
     };
@@ -324,11 +323,6 @@ async fn run_peer_session(
                 let _ = runtime.flush_clipboard_resync(node_id);
                 let _ = runtime.flush_history_deletions(node_id);
                 continue;
-            }
-            _ = host_changes.changed() => {
-                let hello = WireMessage::Hello { node: runtime.node_info() };
-                let Ok(body) = serde_json::to_string(&hello) else { break };
-                Message::Text(body)
             }
             outbound = rx.recv() => {
                 let Some(message) = outbound else { break };

@@ -39,3 +39,15 @@ export function mergeTransferProgress(current: TransferProgress | undefined, nex
     completed_items: sameAttempt ? Math.max(current.completed_items, next.completed_items) : preferred.completed_items,
   };
 }
+
+
+/** 保留轮询期间收到的进度，也保留仍由当前页面推进的活动任务。 */
+export function reconcileTransfers(previous: TransferProgress[], incoming: TransferProgress[], keep: (item: TransferProgress) => boolean): TransferProgress[] {
+  const remaining = new Map(previous.map((item) => [item.transfer_id, item]));
+  const refreshed = incoming.map((item) => {
+    const current = remaining.get(item.transfer_id);
+    remaining.delete(item.transfer_id);
+    return mergeTransferProgress(current, item);
+  });
+  return [...refreshed, ...Array.from(remaining.values()).filter(keep)];
+}

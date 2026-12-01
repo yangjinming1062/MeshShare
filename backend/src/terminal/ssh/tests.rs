@@ -131,39 +131,10 @@ async fn wait_disconnected(session: &mut SessionIo) {
     .expect("revoking terminal access must close the stream");
 }
 
-#[test]
-fn legacy_default_stays_closed_until_the_local_choice_is_saved() {
-    let dir = std::env::temp_dir().join(format!("meshshare-ssh-default-{}", uuid::Uuid::new_v4()));
-    let start = || NodeRuntime::new(dir.clone(), 0, "test".into()).unwrap();
-    let path = dir.join("node.json");
-    assert!(start().ssh.host_fingerprint().is_some());
-    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    old.as_object_mut()
-        .unwrap()
-        .remove("terminal_access_migration")
-        .unwrap();
-    fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
-    assert!(!dir.join("terminal-access.json").exists());
-    let upgraded = start();
-    assert!(upgraded.ssh.host_fingerprint().is_none());
-    let tmp = crate::fsutil::temp_path(&path);
-    fs::create_dir(&tmp).unwrap();
-    assert!(upgraded.allow_remote_terminal().is_err());
-    assert!(upgraded.ssh.host_fingerprint().is_none());
-    fs::remove_dir(tmp).unwrap();
-    assert!(start().ssh.host_fingerprint().is_none());
-    upgraded.allow_remote_terminal().unwrap();
-    upgraded.allow_remote_terminal().unwrap();
-    assert!(start().ssh.host_fingerprint().is_some());
-    fs::remove_dir_all(dir).unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn desktop_and_android_can_open_terminals_on_first_hello_and_after_host_restart() {
     let dir = std::env::temp_dir().join(format!("meshshare-ssh-start-{}", uuid::Uuid::new_v4()));
     let host = NodeRuntime::new(dir.join("host"), 0, "test".into()).unwrap();
-    let policy_path = dir.join("host/terminal-access.json");
-    assert!(!policy_path.exists());
     let desktop = NodeRuntime::new(dir.join("desktop"), 0, "test".into()).unwrap();
     let phone = NodeRuntime::new_with_profile(
         dir.join("phone"),
@@ -225,44 +196,22 @@ async fn desktop_and_android_can_open_terminals_on_first_hello_and_after_host_re
     })
     .await
     .expect("shutdown must release the PTYs and the previous node channel");
-    let previous = host.node_info().terminal.unwrap();
+    let previous = host.node_info().terminal;
     drop(host);
 
-    // 新产生的策略还没有本机确认，与原来的无策略授权不匹配。
-    let policy = br#"{"policy":{"enabled":false}}"#;
-    fs::write(&policy_path, policy).unwrap();
     let restarted = NodeRuntime::new(dir.join("host"), 0, "test".into()).unwrap();
     assert_eq!(restarted.node_id(), host_id);
     assert_ne!(
         restarted.ssh.client_fingerprint(),
         previous.client_fingerprint
     );
-    assert!(restarted.ssh.host_fingerprint().is_none());
+    assert!(restarted.ssh.host_fingerprint().is_some());
     let (new_addr, restarted_task) = serve_host(&restarted, &dir).await;
     connect_nodes(&phone, &restarted, new_addr).await;
     connect_nodes(&restarted, &desktop, desktop_addr).await;
-    assert!(phone
-        .connect_terminal(host_id.clone(), 80, 25)
-        .await
-        .is_err());
-    assert_eq!(
-        http.get(format!("http://{new_addr}{ROUTE}"))
-            .header("Connection", "upgrade")
-            .header("Upgrade", UPGRADE)
-            .header("X-MeshShare-Terminal-Target", &host_id)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        reqwest::StatusCode::FORBIDDEN
-    );
     drop(open_shell(&restarted, &desktop).await);
-    restarted.allow_remote_terminal().unwrap();
-    wait_for_peer(&phone, &restarted, true).await;
-    wait_for_peer(&desktop, &restarted, true).await;
     assert_ne!(restarted.ssh.host_fingerprint(), previous.host_fingerprint);
     drop(open_shell(&phone, &restarted).await);
-    assert_eq!(fs::read(&policy_path).unwrap(), policy);
     for node in [&restarted, &desktop, &phone] {
         node.stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -276,14 +225,11 @@ async fn desktop_and_android_can_open_terminals_on_first_hello_and_after_host_re
         restored.ssh.host_fingerprint(),
         restarted.ssh.host_fingerprint()
     );
-    fs::write(policy_path, b"damaged or replaced policy").unwrap();
-    let restricted = NodeRuntime::new(dir.join("host"), 0, "test".into()).unwrap();
-    assert!(restricted.ssh.host_fingerprint().is_none());
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
-async fn legacy_nodes_share_the_node_protocol_and_browser_sockets_stay_ui_only() {
+async fn browser_sockets_cannot_register_as_native_nodes() {
     use crate::model::WireMessage;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{
@@ -295,20 +241,16 @@ async fn legacy_nodes_share_the_node_protocol_and_browser_sockets_stay_ui_only()
     let runtime = NodeRuntime::new(dir.clone(), 0, "test".into()).unwrap();
     let (address, server) = serve_host(&runtime, &dir).await;
     let url = format!("ws://{address}/api/v1/ws");
-    let mut old = runtime.node_info();
-    old.node_id = "previous-version".to_owned();
-    old.terminal = None;
-    old.capabilities
-        .retain(|cap| cap != crate::model::TERMINAL_SSH_CAPABILITY);
-    old.capabilities.push("terminal.ssh.v2".to_string());
-    let hello = Message::Text(serde_json::to_string(&WireMessage::Hello { node: old }).unwrap());
+    let mut node = runtime.node_info();
+    node.node_id = "native".into();
+    let hello = Message::Text(serde_json::to_string(&WireMessage::Hello { node }).unwrap());
     let mut request = url.as_str().into_client_request().unwrap();
     request
         .headers_mut()
         .insert("Origin", "http://localhost".parse().unwrap());
     let (mut browser, _) = connect_async(request).await.unwrap();
     browser.next().await.unwrap().unwrap();
-    browser.send(hello.clone()).await.unwrap();
+    browser.send(hello).await.unwrap();
     let closed = tokio::time::timeout(Duration::from_secs(2), browser.next())
         .await
         .unwrap();
@@ -316,32 +258,7 @@ async fn legacy_nodes_share_the_node_protocol_and_browser_sockets_stay_ui_only()
         closed,
         None | Some(Err(_) | Ok(Message::Close(_)))
     ));
-    assert!(!runtime.has_peer_channel("previous-version"));
-
-    let (mut legacy, _) = connect_async(url).await.unwrap();
-    legacy.next().await.unwrap().unwrap();
-    legacy.send(hello).await.unwrap();
-    let ping = WireMessage::Ping { at_ms: 42 };
-    legacy
-        .send(Message::Text(serde_json::to_string(&ping).unwrap()))
-        .await
-        .unwrap();
-    let pong = tokio::time::timeout(Duration::from_secs(2), legacy.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        serde_json::from_str(pong.to_text().unwrap()),
-        Ok(WireMessage::Pong { at_ms: 42 })
-    ));
-    assert!(runtime.has_peer_channel("previous-version"));
-    assert!(runtime.terminal_peer_keys("previous-version").is_none());
-    assert!(runtime
-        .connect_terminal("previous-version".to_owned(), 80, 25)
-        .await
-        .is_err());
-    legacy.close(None).await.unwrap();
+    assert!(!runtime.has_peer_channel("native"));
     server.abort();
     fs::remove_dir_all(dir).unwrap();
 }
@@ -364,7 +281,7 @@ async fn authentication_requires_both_keys_from_a_registered_node_channel() {
     let connect = || caller.connect_terminal(host.node_id(), 80, 25);
     assert!(connect().await.is_err());
     let mut peer = crate::server::peer_from_hello(caller.node_info(), &host, None).unwrap();
-    peer.terminal.as_mut().unwrap().client_fingerprint = host.ssh.client_fingerprint();
+    peer.terminal.client_fingerprint = host.ssh.client_fingerprint();
     let (tx, _rx) = crate::runtime::peer_channel(1);
     let _registered = host.attach_peer_session(peer, tx).unwrap();
     assert!(connect().await.is_err());
@@ -373,8 +290,6 @@ async fn authentication_requires_both_keys_from_a_registered_node_channel() {
         .get_mut(&caller.node_id())
         .unwrap()
         .terminal
-        .as_mut()
-        .unwrap()
         .client_fingerprint = caller.ssh.client_fingerprint();
     caller
         .peers
@@ -382,8 +297,6 @@ async fn authentication_requires_both_keys_from_a_registered_node_channel() {
         .get_mut(&host.node_id())
         .unwrap()
         .terminal
-        .as_mut()
-        .unwrap()
         .host_fingerprint = Some(caller.ssh.client_fingerprint());
     assert!(connect().await.is_err());
     assert!(!host.update_has_active_work());

@@ -308,7 +308,7 @@ pub(crate) async fn cli(command: &str) -> Result<()> {
     .send()
     .await?;
     let code = response.status();
-    let bytes = release::bounded_body(response, release::MAX_MANIFEST, |_, _| {}).await?;
+    let bytes = crate::http::bounded_body(response, release::MAX_MANIFEST, |_, _| {}).await?;
     let settings: serde_json::Value = serde_json::from_slice(&bytes)?;
     ensure!(code.is_success(), "{code}: {settings}");
     println!(

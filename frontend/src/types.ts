@@ -17,7 +17,7 @@ export type NodeInfo = {
   addresses: AddressInfo[];
   mobile_addresses: AddressInfo[];
   capabilities: string[];
-  terminal?: TerminalKeys;
+  terminal: TerminalKeys;
 };
 
 export type UpdateFrequency = 'daily' | 'weekly' | 'disabled';
@@ -32,6 +32,8 @@ export type UpdateStatus = {
   content_length: number | null;
   error: string | null;
 };
+
+export type AndroidReceiveStorage = { directory: string; public_download: boolean; can_request_access: boolean };
 
 export type ReceiveMode = 'confirm' | 'auto';
 
@@ -54,7 +56,7 @@ export type PeerInfo = {
   addresses: AddressInfo[];
   mobile_addresses: AddressInfo[];
   capabilities: string[];
-  terminal?: TerminalKeys;
+  terminal: TerminalKeys;
   online: boolean;
   endpoint?: string;
   metrics?: HardwareMetrics;
@@ -184,6 +186,7 @@ export type ClipboardHistoryItem = {
 };
 
 export type ClipboardHistoryResponse = {
+  revision: string;
   settings: ClipboardHistorySettings;
   items: ClipboardHistoryItem[];
 };
@@ -333,9 +336,7 @@ export type WireMessage =
   | { type: 'Hello'; payload: { node: NodeInfo } }
   | { type: 'Ping'; payload: { at_ms: number } }
   | { type: 'Pong'; payload: { at_ms: number } }
-  | { type: 'ClipboardUpdate'; payload: { event: unknown } }
   | { type: 'ClipboardChanged'; payload: { event_id: string } }
-  | { type: 'ClipboardSnapshot'; payload: { snapshot: ClipboardSnapshot } }
   | { type: 'TransferOffer'; payload: { offer: TransferOffer } }
   | { type: 'TransferAction'; payload: { transfer_id: string; action: 'accept' | 'reject' | 'cancel' | 'fail'; reason?: string | null; retry_count: number } }
   | { type: 'TransferProgress'; payload: { progress: TransferProgress } }

@@ -63,7 +63,7 @@ impl SshService {
         {
             return StatusCode::MISDIRECTED_REQUEST.into_response();
         }
-        let Some(key) = self.active_host_key() else {
+        let Some(key) = self.host_key.as_ref() else {
             return StatusCode::FORBIDDEN.into_response();
         };
         let connection = self.stopped.child_token();

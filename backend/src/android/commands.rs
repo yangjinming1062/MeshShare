@@ -1,50 +1,26 @@
 //! Android 专属命令：接收目录解析与「所有文件访问权限」授权入口。
 
 use super::storage::AndroidStoragePluginHandle;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
-const ANDROID_PUBLIC_DOWNLOAD_DIR: &str = "/storage/emulated/0/Download";
-
-/// 公共下载目录只有在授予「所有文件访问权限」后才可写，用一次真实写入判断。
-fn public_download_directory() -> Option<PathBuf> {
-    let directory = PathBuf::from(ANDROID_PUBLIC_DOWNLOAD_DIR).join("MeshShare");
-    std::fs::create_dir_all(&directory).ok()?;
-    // 使用独占的新文件，以免覆盖下载目录里已有的同名文件。
-    let probe = directory.join(format!(".meshshare-probe-{}", uuid::Uuid::new_v4()));
-    std::fs::File::create_new(&probe).ok()?;
-    let _ = std::fs::remove_file(probe);
-    Some(directory)
-}
-
-fn private_download_directory(app: &AppHandle) -> Result<PathBuf, String> {
-    let directory = app
-        .path()
-        .download_dir()
-        .map_err(|error| format!("无法取得 Android 应用存储目录：{error}"))?
-        .join("MeshShare");
-    std::fs::create_dir_all(&directory)
-        .map_err(|error| format!("无法创建 Android 接收目录：{error}"))?;
-    Ok(directory)
-}
-
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct AndroidReceiveStorage {
     directory: String,
     public_download: bool,
+    can_request_access: bool,
 }
 
 #[tauri::command]
-pub(crate) fn android_receive_storage(app: AppHandle) -> Result<AndroidReceiveStorage, String> {
-    let (directory, public_download) = match public_download_directory() {
-        Some(path) => (path, true),
-        None => (private_download_directory(&app)?, false),
-    };
-    Ok(AndroidReceiveStorage {
-        directory: directory.to_string_lossy().into_owned(),
-        public_download,
-    })
+pub(crate) async fn android_receive_storage(
+    app: AppHandle,
+) -> Result<AndroidReceiveStorage, String> {
+    app.state::<AndroidStoragePluginHandle>()
+        .0
+        .run_mobile_plugin_async("receiveStorage", ())
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

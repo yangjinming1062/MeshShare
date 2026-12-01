@@ -282,8 +282,5 @@ pub(super) fn persist_transfer_history(
     data_dir: &Path,
     store: &TransferHistoryStore,
 ) -> anyhow::Result<()> {
-    crate::fsutil::atomic_write(
-        &transfer_history_path(data_dir),
-        &serde_json::to_vec_pretty(store)?,
-    )
+    crate::fsutil::atomic_write_json(&transfer_history_path(data_dir), store)
 }

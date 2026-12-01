@@ -83,9 +83,12 @@ impl NodeRuntime {
 
     pub fn touch_mobile_session(&self, session_id: &str) -> Option<MobileSession> {
         let now = now_millis();
-        self.prune_expired_mobile_sessions_at(now);
         let mut sessions = self.mobile_sessions.write();
         let session = sessions.get_mut(session_id)?;
+        if now.saturating_sub(session.last_seen_ms) > MOBILE_SESSION_TTL_MS {
+            sessions.remove(session_id);
+            return None;
+        }
         session.last_seen_ms = now;
         Some(session.clone())
     }
@@ -186,7 +189,7 @@ impl NodeRuntime {
             .filter(|record| session_id.is_none_or(|id| id == record.session_id))
             .map(mobile_view)
             .collect::<Vec<_>>();
-        transfers.sort_by_key(|view| view.progress.transfer_id.clone());
+        transfers.sort_unstable_by(|a, b| a.progress.transfer_id.cmp(&b.progress.transfer_id));
         transfers
     }
 

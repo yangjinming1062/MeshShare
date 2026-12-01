@@ -1,11 +1,11 @@
 use crate::clock::{now_millis, LogicalClock};
 use crate::model::{
-    AddressInfo, ClipboardEvent, ClipboardHistoryDetail, ClipboardHistoryItem,
-    ClipboardHistoryList, ClipboardHistoryMode, ClipboardHistorySettings, ClipboardSession,
-    ClipboardSnapshot, ClipboardStatus, HardwareMetrics, MobileAccessInfo, MobileSession,
-    MobileTransferView, MonitorPosition, NodeInfo, PeerInfo, ReceiveMode, ReceiveSettings,
-    TransferHistoryEntry, TransferItem, TransferOffer, TransferProgress, TransferStatus,
-    WireMessage, CLIPBOARD_IMAGE_LIMIT, CLIPBOARD_TEXT_LIMIT, CLIPBOARD_VIEW_CAPABILITY,
+    AddressInfo, ClipboardHistoryDetail, ClipboardHistoryItem, ClipboardHistoryList,
+    ClipboardHistoryMode, ClipboardHistorySettings, ClipboardSession, ClipboardSnapshot,
+    ClipboardStatus, HardwareMetrics, MobileAccessInfo, MobileSession, MobileTransferView,
+    MonitorPosition, NodeInfo, PeerInfo, ReceiveMode, ReceiveSettings, TransferHistoryEntry,
+    TransferItem, TransferOffer, TransferProgress, TransferStatus, WireMessage,
+    CLIPBOARD_IMAGE_LIMIT, CLIPBOARD_TEXT_LIMIT, CLIPBOARD_VIEW_CAPABILITY,
     DEFAULT_CLIPBOARD_HISTORY_COUNT, DEFAULT_CLIPBOARD_HISTORY_DAYS, MAX_CLIPBOARD_HISTORY_COUNT,
     MAX_CLIPBOARD_HISTORY_DAYS, MAX_HISTORY_DELETE_BATCH, MAX_MOBILE_SESSIONS,
     MAX_TRANSFER_HISTORY_PATHS, MAX_TRANSFER_RECORDS, METRICS_GPU_CAPABILITY,
@@ -61,6 +61,13 @@ pub(crate) use network::{
 };
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OfferError {
+    Conflict,
+    Installing,
+    Full,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TransferRetryError {
     InstallingUpdate,
     NotRetryable,
@@ -112,11 +119,11 @@ pub struct NodeRuntime {
     pub clock: LogicalClock,
     clipboard: Mutex<ClipboardState>,
     clipboard_preview_worker: Arc<tokio::sync::Mutex<()>>,
-    clipboard_changes: watch::Sender<Option<ClipboardEvent>>,
+    clipboard_changes: watch::Sender<Option<String>>,
     #[cfg(not(target_os = "android"))]
     system_clipboard_ready: Condvar,
     clipboard_status: RwLock<ClipboardStatus>,
-    clipboard_history: Mutex<Vec<ClipboardHistoryRecord>>,
+    clipboard_history: Mutex<ClipboardHistory>,
     pub peers: RwLock<HashMap<String, PeerInfo>>,
     pub transfers: RwLock<HashMap<String, TransferRecord>>,
     pub mobile_sessions: RwLock<HashMap<String, MobileSession>>,
@@ -194,6 +201,7 @@ impl NodeProfile {
         match self {
             Self::Desktop | Self::Headless => {
                 let mut caps = vec![
+                    TERMINAL_SSH_CAPABILITY.to_owned(),
                     "transfer.file".to_string(),
                     "transfer.folder".to_string(),
                     "web.mobile".to_string(),
@@ -343,9 +351,7 @@ impl NodeRuntime {
                 }
             }
         }
-        let mut clipboard_history = load_clipboard_history(&data_dir)?;
-        prune_clipboard_history_records(&mut clipboard_history, &config, now_millis());
-        persist_clipboard_history(&data_dir, &clipboard_history)?;
+        let clipboard_history = restore_clipboard_history_index(&data_dir, &config)?;
         let clipboard = load_clipboard_current(&data_dir).or_else(|| {
             clipboard_history
                 .first()
@@ -355,18 +361,9 @@ impl NodeRuntime {
         if let Some(snapshot) = clipboard.as_ref() {
             clock.observe(&snapshot.clock);
         }
-        let host_ready = match profile {
-            NodeProfile::Headless => true,
-            #[cfg(all(feature = "gui", not(target_os = "android")))]
-            NodeProfile::Desktop => config.terminal_host_ready(&data_dir),
-            #[cfg(not(all(feature = "gui", not(target_os = "android"))))]
-            NodeProfile::Desktop => false,
-            NodeProfile::Android => false,
-        };
         let ssh = Arc::new(crate::terminal::ssh::SshService::new(
             config.node_id.clone(),
             profile,
-            host_ready,
         )?);
         let node = NodeInfo {
             node_id: config.node_id.clone(),
@@ -378,10 +375,10 @@ impl NodeRuntime {
             addresses: Vec::new(),
             mobile_addresses: Vec::new(),
             capabilities: profile.capabilities(),
-            terminal: Some(crate::model::TerminalKeys {
+            terminal: crate::model::TerminalKeys {
                 client_fingerprint: ssh.client_fingerprint(),
-                host_fingerprint: None,
-            }),
+                host_fingerprint: ssh.host_fingerprint(),
+            },
         };
         let (events, _) = broadcast::channel(256);
         let (clipboard_changes, _) = watch::channel(None);
@@ -414,7 +411,10 @@ impl NodeRuntime {
             } else {
                 ClipboardStatus::default()
             }),
-            clipboard_history: Mutex::new(clipboard_history),
+            clipboard_history: Mutex::new(ClipboardHistory {
+                records: clipboard_history,
+                revision: Uuid::new_v4(),
+            }),
             transfer_history: Mutex::new(load_transfer_history(&data_dir)),
             peers: RwLock::new(HashMap::new()),
             transfers: RwLock::new(HashMap::new()),
@@ -476,9 +476,6 @@ impl NodeRuntime {
     }
 
     pub fn supports_capability(&self, capability: &str) -> bool {
-        if capability == TERMINAL_SSH_CAPABILITY {
-            return self.ssh.host_fingerprint().is_some();
-        }
         self.node
             .read()
             .capabilities
@@ -487,12 +484,7 @@ impl NodeRuntime {
     }
 
     pub fn node_info(&self) -> NodeInfo {
-        let mut node = self.node.read().clone();
-        if let (Some(keys), Some(host)) = (&mut node.terminal, self.ssh.host_fingerprint()) {
-            keys.host_fingerprint = Some(host);
-            node.capabilities.push(TERMINAL_SSH_CAPABILITY.to_owned());
-        }
-        node
+        self.node.read().clone()
     }
 
     pub fn node_id(&self) -> String {
@@ -566,7 +558,7 @@ impl NodeRuntime {
         self.events.subscribe()
     }
 
-    pub(crate) fn subscribe_clipboard(&self) -> watch::Receiver<Option<ClipboardEvent>> {
+    pub(crate) fn subscribe_clipboard(&self) -> watch::Receiver<Option<String>> {
         self.clipboard_changes.subscribe()
     }
 

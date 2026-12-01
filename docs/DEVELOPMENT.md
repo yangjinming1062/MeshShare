@@ -65,6 +65,8 @@ cargo clippy --manifest-path backend/Cargo.toml --all-targets --all-features --l
 cargo test --manifest-path backend/Cargo.toml --all-features --locked
 ```
 
+CI 和发布任务通过[共享 Android 构建步骤](../.github/actions/setup-android/action.yml)安装工具链并初始化工程。
+
 [CI](../.github/workflows/ci.yml) 在推送到 `main` 时运行 Ubuntu 静态检查、桌面各平台的 Rust 测试、Linux-headless 版打包和 systemd 验收，以及 Android 调试 APK 构建。提交 Pull Request 前在本地运行相关检查。
 
 Linux-headless 版单独验证无桌面依赖的构建。
@@ -104,7 +106,7 @@ cargo test --manifest-path backend/Cargo.toml --no-default-features --features h
 | 连接 | 占用首选端口，验证局域网和跨物理网络的 Tailscale 自动发现备用端口。覆盖多网卡、全部端口占用、单向和双向端口可达及换网。保持 Tailscale 节点在线，让 MeshShare 重启到已进入探测退避的备用端口，验证下一轮发现能够重连。 |
 | 剪贴板与文件 | 文字、大 PNG、历史恢复、跨平台目录传输、断线重试和同名文件。限速时检查剪贴板最新内容、传输进度和网页会话是否都能正常更新。 |
 | 网页与远程管理 | 扫码、网页与宿主互传、从目标磁盘发给网页。在上传或目录读取期间切换管理目标，确认任务仍归正确节点。覆盖同名节点、断线重试、远程设置并发更改。 |
-| 终端 | 用桌面安装包、Android 真机连接目标，验证输入法、快捷键、真彩色、横竖屏或缩放。覆盖待确认状态、本机确认授权及其跨重启保留、断线后关闭会话和活动终端延后更新。 |
+| 终端 | 用桌面安装包、Android 真机连接目标，验证输入法、快捷键、真彩色、横竖屏或缩放。覆盖节点重启后重新连接、断线后关闭会话和活动终端延后更新。 |
 | 悬浮条与 Wayland | Windows、macOS、X11 检查全屏显隐、穿透、混合 DPI、多屏与断屏恢复。Windows 检查双击锁定、锁定后的单击穿透、双击露出区域解锁、解锁后拖动、右键菜单隐藏和从主窗口立即重新锁定。双击条外、透明圆角、遮挡区域或隐藏前的位置时不应切换锁定。覆盖开启点击穿透的置顶窗口遮挡、钩子安装失败或被系统移除后的恢复、界面线程短时阻塞及双击排队后重新锁定。Wayland 检查系统剪贴板集成，以及托盘恢复和手动隐藏。 |
 | Android 网络与存储 | Wi-Fi、普通 VPN、Tailscale 切换前后检查发现及传输，覆盖两种保存目录与手动剪贴板。使用 WebView 108 检查界面及终端，使用低于 108 的 WebView 检查更新提示。 |
 | 更新 | 用递增的签名版本验证桌面包、Linux-headless 版与 Android。覆盖活动任务延后安装、授权取消、错误签名拒绝、升级后数据保留及服务自启状态。 |

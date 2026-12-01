@@ -153,6 +153,10 @@ export function isActiveTransferStatus(status: TransferStatus): boolean {
   return status === 'waiting' || status === 'accepted' || status === 'uploading' || status === 'ready';
 }
 
+export function transferRatio(transfer: TransferProgress): number {
+  return transfer.total_bytes ? Math.max(0, Math.min(1, transfer.completed_bytes / transfer.total_bytes)) : 0;
+}
+
 export function prepareProgressRatio(prepare: TransferPrepare): number {
   if (!prepare.total_bytes) return 0;
   return Math.max(0, Math.min(1, prepare.hashed_bytes / prepare.total_bytes));

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mergeTransferProgress, newestFinishedTransfer } from '../src/transferProgress.ts';
+import { reconcileTransfers, mergeTransferProgress, newestFinishedTransfer } from '../src/transferProgress.ts';
 import type { TransferHistoryEntry, TransferOffer, TransferProgress } from '../src/types';
 
 const establishing: TransferProgress = {
@@ -64,4 +64,12 @@ test('the first loaded history is a baseline and a finished retry counts as new'
   assert.equal(newestFinishedTransfer([failed], [{ ...failed }]), undefined);
   assert.equal(newestFinishedTransfer([failed], [retried]), retried);
   assert.equal(newestFinishedTransfer([retried], [failed]), undefined);
+});
+
+test('refresh merges newer events and retains active page uploads absent from the node', () => {
+  const live = { ...establishing, status: 'uploading' as const, completed_bytes: 5 };
+  const page = { ...live, transfer_id: 'page' };
+  const finished = { ...live, transfer_id: 'done', status: 'completed' as const };
+  const rows = reconcileTransfers([live, page, finished], [establishing], item => item.status === 'uploading');
+  assert.deepEqual(rows.map(item => [item.transfer_id, item.completed_bytes]), [['id', 5], ['page', 5]]);
 });

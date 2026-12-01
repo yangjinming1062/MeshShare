@@ -30,7 +30,7 @@
   let wasOpen = false;
 
   $: label = targetLabel || '目标机器';
-  $: displayPath = currentPath || requestedPath;
+  $: displayPath = requestedPath || currentPath;
   $: canConfirm = mode !== 'view' && !loading && (mode === 'directory' ? !!currentPath && !loadError : selected.length > 0);
   $: if (open !== wasOpen) {
     wasOpen = open;
@@ -79,6 +79,7 @@
       const listing = await browseManagedPath(path, source, signal);
       if (signal.aborted) return;
       currentPath = listing.path;
+      requestedPath = listing.path;
       parent = listing.parent;
       entries = listing.entries;
       truncated = listing.truncated;

@@ -28,13 +28,13 @@ def configure_manifest(path: Path) -> None:
     application = root.find("application")
     if application is None:
         raise ValueError(f"Missing Android application in {path}")
+    application.attrib.pop(ANDROID + "requestLegacyExternalStorage", None)
 
     existing = {item.get(name) for item in root.findall("uses-permission")}
     for permission in PERMISSIONS:
         full_name = "android.permission." + permission
         if full_name not in existing:
             root.insert(0, ET.Element("uses-permission", {name: full_name}))
-    application.set(ANDROID + "requestLegacyExternalStorage", "true")
     if not any(item.get(name) == RECEIVER for item in application.findall("receiver")):
         ET.SubElement(application, "receiver", {name: RECEIVER, ANDROID + "exported": "false"})
     ET.indent(tree)

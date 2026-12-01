@@ -13,12 +13,40 @@ pub struct TransferRecord {
     pub source_paths: Vec<String>,
     /// 已提交条目的累计字节；进度展示在此基础上叠加当前条目的在途字节。
     pub committed_bytes: u64,
-    /// 当前条目已接收但尚未提交的字节，条目提交后清空。
-    pub upload_in_flight: Option<(String, u64)>,
+    item_indices: Arc<HashMap<String, usize>>,
     pub updated_at_ms: i64,
 }
 
 impl TransferRecord {
+    pub(super) fn new(
+        progress: TransferProgress,
+        accepted_destination: Option<PathBuf>,
+        peer_name: Option<String>,
+    ) -> Self {
+        let offer = progress.offer.as_ref().expect("节点传输需要清单");
+        let item_indices = offer
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.item_id.clone(), index))
+            .collect();
+        Self {
+            progress,
+            accepted_destination,
+            peer_name,
+            item_indices: Arc::new(item_indices),
+            received_items: HashSet::new(),
+            received_location: None,
+            source_paths: Vec::new(),
+            committed_bytes: 0,
+            updated_at_ms: now_millis(),
+        }
+    }
+
+    pub fn item(&self, id: &str) -> Option<&TransferItem> {
+        self.offer().items.get(*self.item_indices.get(id)?)
+    }
+
     pub fn offer(&self) -> &TransferOffer {
         self.progress
             .offer
@@ -28,11 +56,29 @@ impl TransferRecord {
 }
 
 impl NodeRuntime {
+    #[cfg(test)]
     pub fn add_transfer(&self, offer: impl Into<Arc<TransferOffer>>) -> bool {
-        let offer = offer.into();
-        let _update_gate = self.transfer_update_gate.lock();
+        matches!(self.receive_offer(offer.into()), Ok((_, true)))
+    }
+
+    pub(crate) fn receive_offer(
+        &self,
+        offer: Arc<TransferOffer>,
+    ) -> Result<(TransferProgress, bool), OfferError> {
+        let _gate = self.transfer_update_gate.lock();
+        if let Some(record) = self.transfers.read().get(&offer.transfer_id) {
+            if record.progress.direction.as_deref() == Some("receive")
+                && record.offer().same_manifest(&offer)
+            {
+                return Ok((record.progress.clone(), false));
+            }
+            return Err(OfferError::Conflict);
+        }
+        if self.transfer_id_reserved(&offer.transfer_id) {
+            return Err(OfferError::Conflict);
+        }
         if self.update_installing.load(Ordering::SeqCst) {
-            return false;
+            return Err(OfferError::Installing);
         }
         let mut progress = transfer_progress(offer.clone(), "receive");
         let accepted_destination = self.default_receive_directory();
@@ -41,29 +87,22 @@ impl NodeRuntime {
             progress.status = TransferStatus::Accepted;
         }
         let mut transfers = self.transfers.write();
-        if transfers.contains_key(&offer.transfer_id) {
-            return false;
-        }
         if !evict_terminal_transfer_if_needed(&mut transfers) {
-            return false;
+            return Err(OfferError::Full);
         }
         transfers.insert(
             offer.transfer_id.clone(),
-            TransferRecord {
-                progress: progress.clone(),
+            TransferRecord::new(
+                progress.clone(),
                 accepted_destination,
-                received_items: HashSet::new(),
-                received_location: None,
-                peer_name: Some(offer.source_name.clone()),
-                source_paths: Vec::new(),
-                committed_bytes: 0,
-                upload_in_flight: None,
-                updated_at_ms: now_millis(),
-            },
+                Some(offer.source_name.clone()),
+            ),
         );
         drop(transfers);
-        self.publish_event(WireMessage::TransferProgress { progress });
-        true
+        self.publish_event(WireMessage::TransferProgress {
+            progress: progress.clone(),
+        });
+        Ok((progress, true))
     }
 
     /// WebSocket 与 HTTP 确认在同一把锁内对照当前代次、状态和清单，避免晚到的消息重新打开终态。
@@ -81,13 +120,14 @@ impl NodeRuntime {
         let Some(record) = transfers.get_mut(&next.transfer_id) else {
             return false;
         };
-        if (record.offer().source_node_id != peer && record.offer().target_node_id != peer)
+        if record.progress.direction.as_deref() != Some("send")
+            || record.offer().target_node_id != peer
             || !valid_progress_transition(&record.progress, &next)
         {
             return false;
         }
         if let Some(id) = acknowledged_item {
-            if record.offer().target_node_id != peer
+            if record.item(id).is_none()
                 || !matches!(
                     next.status,
                     TransferStatus::Uploading | TransferStatus::Completed
@@ -99,7 +139,6 @@ impl NodeRuntime {
             }
             record.received_items.insert(id.to_string());
             record.committed_bytes = record.committed_bytes.max(next.completed_bytes);
-            record.upload_in_flight = None;
         }
         let was_terminal = is_terminal_transfer(&record.progress.status);
         next.offer = record.progress.offer.take();
@@ -146,24 +185,15 @@ impl NodeRuntime {
         item_id: &str,
         bytes: u64,
         digest: String,
+        generation: u32,
     ) -> Option<TransferProgress> {
         let mut transfers = self.transfers.write();
         let record = transfers.get_mut(transfer_id)?;
-        if matches!(
-            record.progress.status,
-            TransferStatus::Completed
-                | TransferStatus::Ready
-                | TransferStatus::Rejected
-                | TransferStatus::Failed
-                | TransferStatus::Cancelled
-        ) {
+        if record.progress.retry_count != generation || !record.progress.status.accepts_upload() {
             return None;
         }
+        let index = *record.item_indices.get(item_id)?;
         let offer = record.progress.offer.as_mut()?;
-        let index = offer
-            .items
-            .iter()
-            .position(|item| item.item_id == item_id)?;
         let item = &offer.items[index];
         if item.size != bytes {
             return None;
@@ -191,7 +221,7 @@ impl NodeRuntime {
                 });
             }
         }
-        record.upload_in_flight = None;
+
         record.updated_at_ms = now_millis();
         if record.progress.completed_items >= record.progress.total_items {
             record.progress.status = TransferStatus::Completed;
@@ -229,6 +259,7 @@ impl NodeRuntime {
         Some(record.progress.clone())
     }
 
+    #[cfg(test)]
     pub fn fail_transfer(
         &self,
         transfer_id: &str,
@@ -260,13 +291,22 @@ impl NodeRuntime {
         ) {
             return Some(record.progress.clone());
         }
+        Some(self.finish_transfer_record(record, message, status))
+    }
+
+    pub(super) fn finish_transfer_record(
+        &self,
+        record: &mut TransferRecord,
+        message: String,
+        status: TransferStatus,
+    ) -> TransferProgress {
         record.progress.status = status;
         record.progress.awaiting_offer_reply = false;
         record.progress.error = Some(message);
-        record.upload_in_flight = None;
+
         record.updated_at_ms = now_millis();
         self.record_terminal_transfer(record);
-        Some(record.progress.clone())
+        record.progress.clone()
     }
 
     pub fn retry_transfer(
@@ -301,7 +341,7 @@ impl NodeRuntime {
         record.progress.status = status;
         record.progress.awaiting_offer_reply = false;
         record.progress.error = None;
-        record.upload_in_flight = None;
+
         record.updated_at_ms = now_millis();
         self.remove_transfer_history_entry(transfer_id);
         Ok(record.progress.clone())
@@ -317,6 +357,7 @@ impl NodeRuntime {
         transfers.remove(transfer_id).map(|record| record.progress)
     }
 
+    #[cfg(test)]
     pub fn set_transfer_source_paths(&self, transfer_id: &str, paths: Vec<String>) {
         if let Some(record) = self.transfers.write().get_mut(transfer_id) {
             record.source_paths = paths;
@@ -333,7 +374,7 @@ impl NodeRuntime {
             .values()
             .map(|record| record.progress.clone())
             .collect::<Vec<_>>();
-        transfers.sort_by_key(|progress| progress.transfer_id.clone());
+        transfers.sort_unstable_by(|a, b| a.transfer_id.cmp(&b.transfer_id));
         transfers
     }
 
@@ -458,6 +499,18 @@ impl NodeRuntime {
         Some(record.progress.clone())
     }
 
+    /// 新建任务前，在接管锁内核对尚未进入传输表的准备任务及仍在收尾的上传。
+    pub(super) fn transfer_id_reserved(&self, id: &str) -> bool {
+        self.outgoing_prepares.lock().contains_key(id)
+            || self.staged_outgoing.lock().contains_key(id)
+            || self.outgoing_uploads.lock().contains(id)
+            || self
+                .transfer_locks
+                .lock()
+                .iter()
+                .any(|(transfer, _)| transfer == id)
+    }
+
     pub fn try_lock_transfer_item(&self, transfer_id: &str, item_id: &str) -> bool {
         self.transfer_locks
             .lock()
@@ -498,25 +551,25 @@ impl NodeRuntime {
         }
     }
 
-    pub fn transfer_upload_active(&self, transfer_id: &str) -> bool {
+    pub fn transfer_upload_active(&self, transfer_id: &str, generation: u32) -> bool {
         self.transfers
             .read()
             .get(transfer_id)
             .is_some_and(|record| {
-                matches!(
-                    record.progress.status,
-                    TransferStatus::Accepted | TransferStatus::Uploading
-                )
+                record.progress.retry_count == generation && record.progress.status.accepts_upload()
             })
     }
 
-    pub fn begin_transfer_upload(&self, transfer_id: &str) -> Option<TransferProgress> {
+    pub fn begin_transfer_upload(
+        &self,
+        transfer_id: &str,
+        expected: Option<u32>,
+    ) -> Option<TransferProgress> {
         let mut transfers = self.transfers.write();
         let record = transfers.get_mut(transfer_id)?;
-        if !matches!(
-            record.progress.status,
-            TransferStatus::Accepted | TransferStatus::Uploading
-        ) {
+        if expected.is_some_and(|n| n != record.progress.retry_count)
+            || !record.progress.status.accepts_upload()
+        {
             return None;
         }
         record.progress.status = TransferStatus::Uploading;
@@ -533,28 +586,17 @@ impl NodeRuntime {
         transfer_id: &str,
         item_id: &str,
         received_bytes: u64,
+        generation: u32,
     ) -> Option<TransferProgress> {
         let mut transfers = self.transfers.write();
         let record = transfers.get_mut(transfer_id)?;
-        if !matches!(
-            record.progress.status,
-            TransferStatus::Accepted | TransferStatus::Uploading
-        ) || record.received_items.contains(item_id)
+        if record.progress.retry_count != generation
+            || !record.progress.status.accepts_upload()
+            || record.received_items.contains(item_id)
         {
             return None;
         }
-        let item_size = record
-            .offer()
-            .items
-            .iter()
-            .find(|item| item.item_id == item_id)?
-            .size;
-        let received = received_bytes.min(item_size);
-        let received = match &record.upload_in_flight {
-            Some((current, bytes)) if current == item_id => (*bytes).max(received),
-            _ => received,
-        };
-        record.upload_in_flight = Some((item_id.to_string(), received));
+        let received = received_bytes.min(record.item(item_id)?.size);
         let displayed = record
             .committed_bytes
             .saturating_add(received)
@@ -567,15 +609,12 @@ impl NodeRuntime {
         })
     }
 
-    pub fn touch_transfer_activity(&self, transfer_id: &str) -> bool {
+    pub fn touch_transfer_activity(&self, transfer_id: &str, generation: u32) -> bool {
         let mut transfers = self.transfers.write();
         let Some(record) = transfers.get_mut(transfer_id) else {
             return false;
         };
-        if !matches!(
-            record.progress.status,
-            TransferStatus::Accepted | TransferStatus::Uploading
-        ) {
+        if record.progress.retry_count != generation || !record.progress.status.accepts_upload() {
             return false;
         }
         record.updated_at_ms = now_millis();

@@ -10,7 +10,6 @@ use anyhow::{anyhow, ensure, Result};
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
 #[cfg(not(target_os = "android"))]
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -31,14 +30,13 @@ pub(crate) struct SshService {
     node_id: String,
     client_key: Arc<PrivateKey>,
     host_key: Option<PrivateKey>,
-    host_ready: watch::Sender<bool>,
     stopped: CancellationToken,
     #[cfg(not(target_os = "android"))]
     sockets: Arc<Semaphore>,
 }
 
 impl SshService {
-    pub(crate) fn new(node_id: String, profile: NodeProfile, host_ready: bool) -> Result<Self> {
+    pub(crate) fn new(node_id: String, profile: NodeProfile) -> Result<Self> {
         let new_key = || PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519);
         Ok(Self {
             node_id,
@@ -48,7 +46,6 @@ impl SshService {
             } else {
                 Some(new_key()?)
             },
-            host_ready: watch::Sender::new(host_ready && !profile.is_android()),
             stopped: CancellationToken::new(),
             #[cfg(not(target_os = "android"))]
             sockets: Arc::new(Semaphore::new(16)),
@@ -63,25 +60,9 @@ impl SshService {
     }
 
     pub(crate) fn host_fingerprint(&self) -> Option<String> {
-        self.active_host_key()
+        self.host_key
+            .as_ref()
             .map(|key| key.public_key().fingerprint(HashAlg::Sha256).to_string())
-    }
-
-    fn active_host_key(&self) -> Option<&PrivateKey> {
-        self.host_key.as_ref().filter(|_| *self.host_ready.borrow())
-    }
-
-    pub(crate) fn subscribe_host(&self) -> watch::Receiver<bool> {
-        self.host_ready.subscribe()
-    }
-
-    #[cfg(all(feature = "gui", not(target_os = "android")))]
-    pub(crate) fn activate_host(&self) {
-        self.host_ready.send_if_modified(|ready| {
-            let changed = !*ready;
-            *ready = true;
-            changed
-        });
     }
 
     pub(crate) fn shutdown(&self) {

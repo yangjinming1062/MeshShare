@@ -54,7 +54,7 @@ impl Collector {
     fn new(node_id: &str, network_only: bool) -> Self {
         Self {
             node_id: node_id.to_owned(),
-            networks: Networks::new_with_refreshed_list(),
+            networks: Networks::new(),
             previous_network: None,
             desktop: (!network_only).then(DesktopCollector::new),
         }
@@ -62,7 +62,6 @@ impl Collector {
 
     fn sample(&mut self) -> HardwareMetrics {
         self.networks.refresh_list();
-        self.networks.refresh();
         let now = Instant::now();
         let (received, transmitted) = network_totals(&self.networks);
         let mut snapshot = HardwareMetrics {

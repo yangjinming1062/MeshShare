@@ -83,20 +83,6 @@ fn describe(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
 
-#[cfg(not(target_os = "android"))]
-#[tauri::command]
-pub(crate) async fn terminal_accept_migration(
-    main: MainTerminal,
-) -> Result<crate::model::NodeInfo, String> {
-    tokio::task::spawn_blocking(move || {
-        main.0.allow_remote_terminal()?;
-        Ok(main.0.node_info())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-    .map_err(describe)
-}
-
 #[tauri::command]
 pub(crate) async fn terminal_open(
     main: MainTerminal,

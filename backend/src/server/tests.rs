@@ -806,7 +806,7 @@ fn empty_digest_allowed_only_for_page_manifests() {
 }
 
 #[test]
-fn accepts_large_payloads_and_more_than_the_old_item_limit() {
+fn accepts_large_files_and_large_manifests() {
     let digest = "0".repeat(64);
     let large_item = TransferItem {
         item_id: "large".to_string(),
@@ -1057,7 +1057,7 @@ async fn oversized_remote_metrics_payload_is_ignored() {
         platform: "test".to_string(),
         addresses: Vec::new(),
         mobile_addresses: Vec::new(),
-        terminal: None,
+        terminal: crate::model::TerminalKeys::test_client(),
         capabilities: vec![METRICS_SYSTEM_CAPABILITY.to_string()],
         online: true,
         last_seen_ms: crate::clock::now_millis(),
@@ -1127,18 +1127,18 @@ fn terminal_hello_requires_consistent_host_and_client_keys() {
     assert!(validate_node_info(&info));
     info.capabilities.push(TERMINAL_SSH_CAPABILITY.to_owned());
     assert!(!validate_node_info(&info));
-    let pin = info.terminal.as_ref().unwrap().client_fingerprint.clone();
-    info.terminal.as_mut().unwrap().host_fingerprint = Some(pin);
+    let pin = info.terminal.client_fingerprint.clone();
+    info.terminal.host_fingerprint = Some(pin);
     assert!(validate_node_info(&info));
     info.platform = "android".to_owned();
     assert!(!validate_node_info(&info));
-    info.terminal.as_mut().unwrap().host_fingerprint = None;
+    info.terminal.host_fingerprint = None;
     info.capabilities
         .retain(|cap| cap != TERMINAL_SSH_CAPABILITY);
     info.node_id.push('\n');
     assert!(!validate_node_info(&info));
     info.node_id.pop();
-    info.terminal.as_mut().unwrap().client_fingerprint = "invalid".to_owned();
+    info.terminal.client_fingerprint = "invalid".to_owned();
     assert!(!validate_node_info(&info));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1160,7 +1160,7 @@ async fn invalid_hello_does_not_register_a_peer() {
                 port: 0,
                 addresses: Vec::new(),
                 mobile_addresses: Vec::new(),
-                terminal: None,
+                terminal: crate::model::TerminalKeys::test_client(),
                 capabilities: Vec::new(),
             },
         },
@@ -1190,7 +1190,7 @@ async fn duplicate_hello_does_not_replace_existing_peer_metadata() {
             port: 0,
             addresses: Vec::new(),
             mobile_addresses: Vec::new(),
-            terminal: None,
+            terminal: crate::model::TerminalKeys::test_client(),
             capabilities: Vec::new(),
         },
     };
@@ -1235,7 +1235,10 @@ async fn stale_transfer_progress_cannot_regress_a_terminal_state() {
     };
     runtime.add_transfer(offer);
     runtime
-        .mark_item_received("progress-order", "item", 0, "0".repeat(64))
+        .set_transfer_acceptance("progress-order", data_dir.clone())
+        .unwrap();
+    runtime
+        .mark_item_received("progress-order", "item", 0, "0".repeat(64), 0)
         .expect("complete transfer");
     handle_wire_message(
         WireMessage::TransferProgress {
@@ -1278,9 +1281,9 @@ async fn retry_progress_can_reopen_only_with_next_generation() {
         .expect("create runtime");
     let offer = TransferOffer {
         transfer_id: "retry-progress".to_string(),
-        source_node_id: "peer".to_string(),
+        source_node_id: runtime.node_id(),
         source_name: "peer".to_string(),
-        target_node_id: runtime.node_id(),
+        target_node_id: "peer".to_string(),
         items: vec![TransferItem {
             item_id: "item".to_string(),
             name: "empty.txt".to_string(),
@@ -1293,7 +1296,7 @@ async fn retry_progress_can_reopen_only_with_next_generation() {
         total_bytes: 0,
         created_at_ms: crate::clock::now_millis(),
     };
-    runtime.add_transfer(offer);
+    runtime.add_outgoing_transfer(offer);
     runtime
         .fail_transfer(
             "retry-progress",
@@ -1913,7 +1916,7 @@ fn cancelled_upload_guard_removes_incomplete_hard_link_commit() {
     std::fs::hard_link(&temp, &target).expect("link partial file");
 
     let mut guard = super::DesktopTempFileGuard::new(runtime.clone(), temp.clone());
-    guard.mark_linked(target.clone());
+    guard.linked_target = Some(target.clone());
     drop(guard);
 
     assert!(!temp.exists());
@@ -1921,8 +1924,8 @@ fn cancelled_upload_guard_removes_incomplete_hard_link_commit() {
     let _ = std::fs::remove_dir_all(data_dir);
 }
 
-#[tokio::test]
-async fn concurrent_android_style_commits_never_replace_target() {
+#[test]
+fn concurrent_file_commits_never_replace_target() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-android-commit-race-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&data_dir).expect("create data directory");
@@ -1932,34 +1935,29 @@ async fn concurrent_android_style_commits_never_replace_target() {
     std::fs::write(&first_temp, b"first payload").expect("write first temporary file");
     std::fs::write(&second_temp, b"second payload").expect("write second temporary file");
 
-    let first_target = target.clone();
-    let first_temp_for_task = first_temp.clone();
-    let first = tokio::spawn(async move {
-        super::commit_android_temp_file(&first_temp_for_task, &first_target).await
+    let start = std::sync::Barrier::new(2);
+    let commit = |path: &std::path::Path| {
+        start.wait();
+        super::commit_received_file(path, &target)
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| commit(&first_temp));
+        let second = commit(&second_temp);
+        (first.join().unwrap(), second)
     });
-    let second_target = target.clone();
-    let second_temp_for_task = second_temp.clone();
-    let second = tokio::spawn(async move {
-        super::commit_android_temp_file(&second_temp_for_task, &second_target).await
-    });
-    let (first_result, second_result) = tokio::join!(first, second);
-    let first_result = first_result.expect("first commit task");
-    let second_result = second_result.expect("second commit task");
-    let successes = [first_result.is_ok(), second_result.is_ok()]
-        .into_iter()
-        .filter(|success| *success)
-        .count();
-    assert_eq!(successes, 1, "at most one transfer may claim a target");
-    assert!(first_result.is_ok() ^ second_result.is_ok());
-    let content = std::fs::read(&target).expect("read committed target");
-    assert!(content == b"first payload" || content == b"second payload");
-    assert!(target.exists());
+    let (loser, expected) = match (first, second) {
+        (Ok(()), Err(error)) => (error, b"first payload".as_slice()),
+        (Err(error), Ok(())) => (error, b"second payload".as_slice()),
+        results => panic!("expected exactly one successful commit, got {results:?}"),
+    };
+    assert_eq!(loser.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&target).unwrap(), expected);
     assert!(!target.is_symlink());
 
     std::fs::write(&target, b"existing payload").expect("replace test target");
     let third_temp = data_dir.join("third.part");
     std::fs::write(&third_temp, b"must not replace").expect("write third temporary file");
-    let result = super::commit_android_temp_file(&third_temp, &target).await;
+    let result = super::commit_received_file(&third_temp, &target);
     assert_eq!(
         result
             .expect_err("existing destination must reject commit")
@@ -2022,7 +2020,7 @@ async fn multi_file_upload_preserves_relative_paths_and_completes_once() {
     };
     sender.add_outgoing_transfer(offer.clone());
     sender.mark_transfer_accepted("multi-upload", 0).unwrap();
-    sender.begin_transfer_upload("multi-upload").unwrap();
+    sender.begin_transfer_upload("multi-upload", None).unwrap();
     runtime.add_transfer(offer);
     runtime
         .set_transfer_acceptance("multi-upload", destination.clone())
@@ -2062,13 +2060,14 @@ async fn multi_file_upload_preserves_relative_paths_and_completes_once() {
         .await
         .unwrap();
     assert!(sender.apply_peer_progress(&runtime.node_id(), retry, None));
-    sender.begin_transfer_upload("multi-upload").unwrap();
+    sender.begin_transfer_upload("multi-upload", None).unwrap();
     assert!(runtime
         .confirm_received_item("multi-upload", "first", 0)
         .is_none());
 
     for (item_id, bytes) in [("first", first.as_slice()), ("second", second.as_slice())] {
         let progress: TransferProgress = put(item_id, bytes)
+            .query(&[("retry_count", 1)])
             .send()
             .await
             .unwrap()
@@ -2142,7 +2141,7 @@ async fn remote_metrics_update_is_not_rebroadcast() {
         platform: "test".to_string(),
         addresses: Vec::new(),
         mobile_addresses: Vec::new(),
-        terminal: None,
+        terminal: crate::model::TerminalKeys::test_client(),
         capabilities: vec![METRICS_SYSTEM_CAPABILITY.to_string()],
         online: true,
         last_seen_ms: crate::clock::now_millis(),
@@ -2197,7 +2196,7 @@ async fn forwarded_clipboard_events_keep_their_original_source() {
         platform: "test".to_string(),
         addresses: Vec::new(),
         mobile_addresses: Vec::new(),
-        terminal: None,
+        terminal: crate::model::TerminalKeys::test_client(),
         capabilities: Vec::new(),
         online: true,
         last_seen_ms: crate::clock::now_millis(),
@@ -2310,7 +2309,7 @@ async fn websocket_keeps_one_channel_for_normal_peer_messages() {
         port: 0,
         addresses: Vec::new(),
         mobile_addresses: Vec::new(),
-        terminal: None,
+        terminal: crate::model::TerminalKeys::test_client(),
         capabilities: vec![METRICS_SYSTEM_CAPABILITY.to_string()],
     };
     socket
@@ -2426,6 +2425,15 @@ async fn websocket_keeps_one_channel_for_normal_peer_messages() {
         received_pong,
         "connection should remain usable after clipboard update"
     );
+    let manifest = std::sync::Arc::new(test_offer(&runtime, "ui-only"));
+    runtime.publish_event(WireMessage::TransferOffer {
+        offer: manifest.clone(),
+    });
+    assert_eq!(
+        std::sync::Arc::strong_count(&manifest),
+        1,
+        "native sockets must not retain UI broadcasts"
+    );
     let _ = socket.close(None).await;
     runtime
         .stopping
@@ -2435,52 +2443,50 @@ async fn websocket_keeps_one_channel_for_normal_peer_messages() {
 }
 
 #[tokio::test]
-async fn clipboard_websocket_notices_are_opt_in() {
+async fn clipboard_ui_socket_receives_only_the_changed_event_id() {
     let data_dir = std::env::temp_dir().join(format!("meshshare-clipboard-ws-{}", Uuid::new_v4()));
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into()).unwrap();
     let app = super::router(runtime.clone(), data_dir.join("web"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    for query in ["", "?clipboard_updates=notice"] {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let (mut socket, _) = connect_async(format!("ws://{address}/api/v1/ws{query}"))
-                .await
-                .unwrap();
-            socket.next().await.unwrap().unwrap(); // Hello
-            socket
-                .send(tokio_tungstenite::tungstenite::Message::Text(
-                    serde_json::to_string(&WireMessage::Ping { at_ms: 1 }).unwrap(),
-                ))
-                .await
-                .unwrap();
-            let pong = socket.next().await.unwrap().unwrap().into_text().unwrap();
-            assert!(matches!(
-                serde_json::from_str::<WireMessage>(&pong).unwrap(),
-                WireMessage::Pong { .. }
-            ));
-            let snapshot = runtime
-                .create_local_clipboard_named(Some("clipboard".to_string()), None, "local".into())
-                .unwrap();
-            let body = socket.next().await.unwrap().unwrap().into_text().unwrap();
-            match (
-                query.is_empty(),
-                serde_json::from_str::<WireMessage>(&body).unwrap(),
-            ) {
-                (true, WireMessage::ClipboardUpdate { event }) => {
-                    assert_eq!(event.event_id, snapshot.event_id);
-                    assert_eq!(event.text.as_deref(), Some("clipboard"));
-                }
-                (false, WireMessage::ClipboardChanged { event_id }) => {
-                    assert_eq!(event_id, snapshot.event_id);
-                    assert!(!body.contains("\"text\""));
-                }
-                (_, message) => panic!("unexpected message: {message:?}"),
-            }
-        })
-        .await
-        .unwrap();
-    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (mut socket, _) = connect_async(format!("ws://{address}/api/v1/ws"))
+            .await
+            .unwrap();
+        socket.next().await.unwrap().unwrap(); // Hello
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&WireMessage::Ping { at_ms: 1 }).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let pong = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<WireMessage>(&pong).unwrap(),
+            WireMessage::Pong { .. }
+        ));
+        let snapshot = runtime
+            .create_local_clipboard_named(Some("clipboard".to_string()), None, "local".into())
+            .unwrap();
+        let body = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        let WireMessage::ClipboardChanged { event_id } = serde_json::from_str(&body).unwrap()
+        else {
+            panic!("expected a clipboard notice");
+        };
+        assert_eq!(event_id, snapshot.event_id);
+        assert!(!body.contains("\"text\""));
+        runtime.publish_event(WireMessage::TransferHistoryDeleted {
+            transfer_ids: vec!["done".into()],
+        });
+        let body = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(
+            matches!(serde_json::from_str::<WireMessage>(&body).unwrap(),
+            WireMessage::TransferHistoryDeleted { transfer_ids } if transfer_ids == ["done"])
+        );
+    })
+    .await
+    .unwrap();
     server_task.abort();
     let _ = std::fs::remove_dir_all(data_dir);
 }
@@ -2621,7 +2627,10 @@ async fn transfer_history_routes_list_and_clear_without_touching_active() {
         .expect("create runtime");
     runtime.add_transfer(test_offer(&runtime, "history-done"));
     runtime
-        .mark_item_received("history-done", "history-done-item", 0, "0".repeat(64))
+        .set_transfer_acceptance("history-done", data_dir.clone())
+        .unwrap();
+    runtime
+        .mark_item_received("history-done", "history-done-item", 0, "0".repeat(64), 0)
         .expect("complete transfer");
     runtime.add_outgoing_transfer(test_offer(&runtime, "active-one"));
     let app = super::router(runtime.clone(), static_root);
@@ -2707,7 +2716,10 @@ async fn transfer_history_deleted_message_requires_identified_peer() {
     offer.source_name = "A".to_string();
     runtime.add_transfer(offer);
     runtime
-        .mark_item_received("peer-history", "peer-history-item", 0, "0".repeat(64))
+        .set_transfer_acceptance("peer-history", data_dir.clone())
+        .unwrap();
+    runtime
+        .mark_item_received("peer-history", "peer-history-item", 0, "0".repeat(64), 0)
         .expect("complete transfer");
     assert_eq!(runtime.transfer_history_snapshot(None).len(), 1);
 
@@ -2884,6 +2896,85 @@ fn test_offer(runtime: &NodeRuntime, transfer_id: &str) -> TransferOffer {
         total_bytes: 0,
         created_at_ms: crate::clock::now_millis(),
     }
+}
+
+#[tokio::test]
+async fn mobile_proxy_preserves_receiver_capacity_errors_and_upload_attempts() {
+    let root = std::env::temp_dir().join(format!("meshshare-proxy-full-{}", Uuid::new_v4()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let receiver = NodeRuntime::new(root.join("receiver"), address.port(), "test".into()).unwrap();
+    for i in 0..crate::model::MAX_TRANSFER_RECORDS {
+        let mut offer = test_offer(&receiver, &i.to_string());
+        offer.items[0].sha256.clear();
+        assert!(receiver.add_transfer(offer));
+    }
+    let app = super::router(receiver.clone(), root.join("web"));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let gateway = NodeRuntime::new(root.join("gateway"), 0, "test".into()).unwrap();
+    let peer = incoming_peer_from_hello(receiver.node_info(), &gateway, Some(address)).unwrap();
+    gateway.set_peer(peer);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_address = listener.local_addr().unwrap();
+    let app = super::router(gateway, root.join("web"));
+    let proxy = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let offer = test_offer(&receiver, "one-more");
+    let client = crate::runtime::node_http_client().build().unwrap();
+    let proxied = format!(
+        "http://{gateway_address}/api/v1/mobile/peers/{}/api/v1/transfers",
+        receiver.node_id()
+    );
+    for url in [
+        format!("http://{address}/api/v1/transfers"),
+        proxied.clone(),
+    ] {
+        let response = client.post(url).json(&offer).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["error"],
+            "节点传输记录已满"
+        );
+    }
+    receiver.set_transfer_acceptance("0", root.clone()).unwrap();
+    receiver
+        .fail_transfer("0", "interrupted".into(), TransferStatus::Failed)
+        .unwrap();
+    receiver
+        .retry_transfer("0", TransferStatus::Accepted)
+        .unwrap();
+    let item = format!("{proxied}/0/items/0-item");
+    let late_upload = client.put(&item).query(&[("retry_count", 0)]).body("x");
+    let late_failure = client
+        .post(format!("{proxied}/0/fail"))
+        .query(&[("retry_count", 0)])
+        .json(&serde_json::json!({"error": "interrupted"}));
+    for request in [late_upload, late_failure] {
+        assert_eq!(
+            request.send().await.unwrap().status(),
+            reqwest::StatusCode::CONFLICT
+        );
+        assert_eq!(
+            receiver.transfer("0").unwrap().progress.status,
+            TransferStatus::Accepted
+        );
+    }
+    let current = client
+        .put(item)
+        .query(&[("retry_count", 1)])
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(current.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        current.json::<TransferProgress>().await.unwrap().status,
+        TransferStatus::Completed
+    );
+    server.abort();
+    proxy.abort();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -3173,4 +3264,79 @@ async fn managed_phone_transfer_uses_node_files_only_after_acceptance() {
     assert!(failed.progress.error.unwrap().contains("变化"));
     assert!(!failed.staged_directory.exists());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn pending_upload_cannot_commit_into_a_retried_transfer() {
+    use axum::body::{Body, Bytes};
+    use axum::extract::{Path, State};
+    let root = std::env::temp_dir().join(format!("meshshare-retry-upload-{}", Uuid::new_v4()));
+    let first = root.join("first");
+    let next = root.join("next");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&next).unwrap();
+    let runtime = NodeRuntime::new(root.clone(), 0, "test".into()).unwrap();
+    let mut offer = test_offer(&runtime, "retry");
+    let item = &mut offer.items[0];
+    item.size = 2;
+    item.sha256.clear();
+    let name = item.relative_path.clone();
+    let ids = (offer.transfer_id.clone(), item.item_id.clone());
+    offer.total_bytes = 2;
+    runtime.add_transfer(offer);
+    runtime
+        .set_transfer_acceptance("retry", first.clone())
+        .unwrap();
+    let state = super::AppState {
+        runtime: runtime.clone(),
+        control: crate::control::ControlPlane::runtime_only(runtime.clone()),
+    };
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let stream =
+        futures_util::stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(b"a")) })
+            .chain(futures_util::stream::once(async {
+                wait.await.unwrap();
+                Ok(Bytes::from_static(b"b"))
+            }));
+    let pending = tokio::spawn(super::upload_item(
+        Path(ids.clone()),
+        axum::extract::Query(super::TransferAttempt { retry_count: 0 }),
+        State(state.clone()),
+        Body::from_stream(stream),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime.transfer("retry").unwrap().progress.completed_bytes == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    runtime
+        .fail_transfer("retry", "interrupted".into(), TransferStatus::Failed)
+        .unwrap();
+    runtime
+        .retry_transfer("retry", TransferStatus::Waiting)
+        .unwrap();
+    runtime
+        .set_transfer_acceptance("retry", next.clone())
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(
+        pending.await.unwrap().unwrap_err().status,
+        axum::http::StatusCode::CONFLICT
+    );
+    assert_eq!(std::fs::read_dir(&first).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&next).unwrap().count(), 0);
+    let current = super::upload_item(
+        Path(ids),
+        axum::extract::Query(super::TransferAttempt { retry_count: 1 }),
+        State(state),
+        Body::from("ab"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(current.retry_count, 1);
+    assert_eq!(current.status, TransferStatus::Completed);
+    assert_eq!(std::fs::read(next.join(name)).unwrap(), b"ab");
+    std::fs::remove_dir_all(root).unwrap();
 }

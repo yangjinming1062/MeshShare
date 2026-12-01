@@ -1,4 +1,8 @@
 <script lang="ts">
+  import TransferProgressBar from './TransferProgressBar.svelte';
+  import TransferFailureRow from './TransferFailureRow.svelte';
+  import TransferPrepareRow from './TransferPrepareRow.svelte';
+  import TransferHistoryRow from './TransferHistoryRow.svelte';
   import { onDestroy, tick } from 'svelte';
   import TerminalWorkspace from './TerminalWorkspace.svelte';
   import { canOpenTerminal } from '../terminal';
@@ -16,19 +20,13 @@
     memoryPercent,
     peerSummary,
     platformLabel,
-    prepareProgressRatio,
-    prepareStatusText,
-    transferHistoryLocation,
-    transferHistoryPathText,
-    transferHistoryPeerText,
-    transferHistoryStatusText,
     transferItemKey,
     transferItemsLabel,
     transferStatusText,
-    isActiveTransferStatus,
+    isActiveTransferStatus, transferRatio,
   } from '../format';
   import { newestFinishedTransfer } from '../transferProgress';
-  import type { ClipboardSnapshot, HardwareMetrics, NodeInfo, PeerInfo, PhoneTransfer, TransferFailure, TransferHistoryEntry, TransferItem, TransferPrepare } from '../types';
+  import type { AndroidReceiveStorage, ClipboardSnapshot, HardwareMetrics, NodeInfo, PeerInfo, PhoneTransfer, TransferFailure, TransferHistoryEntry, TransferItem, TransferPrepare } from '../types';
 
   export let mode: 'web' | 'android' = 'web';
   export let node: NodeInfo | null = null;
@@ -49,9 +47,9 @@
   export let historyCount = 0;
   export let metrics: HardwareMetrics | null = null;
   export let canChooseDirectory = false;
-  export let receiveStorage: { directory: string; public_download: boolean } | null = null;
+  export let receiveStorage: AndroidReceiveStorage | null = null;
   export let onRequestReceiveStorage: () => void = () => {};
-  export let receiveDirectoryName = '';
+  export let receiveDirectoryName: string | undefined = undefined;
   export let actionBusyId = '';
   export let downloadingIds: string[] = [];
   export let startedDownloadKeys: string[] = [];
@@ -107,9 +105,7 @@
   ) : [];
   $: acceptLabel = mode === 'android'
     ? '接收'
-    : canChooseDirectory
-      ? (receiveDirectoryName ? '开始接收' : '选择目录并接收')
-      : '接收并下载';
+    : receiveDirectoryName !== undefined ? '开始接收' : '接收并下载';
   $: if (!transfersAutoOpened && activeTransfers.some((transfer) => transfer.status !== 'waiting')) {
     transfersOpen = true;
     transfersAutoOpened = true;
@@ -144,10 +140,6 @@
     highlightTimer = window.setTimeout(clearHistoryHighlight, 2400);
   }
 
-  function ratio(transfer: PhoneTransfer): number {
-    if (!transfer.total_bytes) return 0;
-    return Math.max(0, Math.min(1, transfer.completed_bytes / transfer.total_bytes));
-  }
 
   /** 浏览器页面把接入节点也列成目标，本机卡片用页面已取到的指标。 */
   function peerMetrics(peer: PeerInfo): HardwareMetrics | null {
@@ -177,7 +169,7 @@
 
   function transferState(transfer: PhoneTransfer): string {
     if (downloadingIds.includes(transfer.transfer_id)) return '正在保存';
-    if (transfer.status === 'ready' && mode === 'web' && !canChooseDirectory) {
+    if (transfer.status === 'ready' && mode === 'web' && receiveDirectoryName === undefined) {
       const inFlight = (transfer.offer?.items ?? []).some((item) => downloadStarted(transfer, item) && !downloaded(transfer, item));
       if (inFlight) return '正在下载';
     }
@@ -187,9 +179,9 @@
 
 {#snippet activeActions(transfer: PhoneTransfer, compact: boolean)}
   {#if mode === 'web' && transfer.status === 'ready'}
-    {#if canChooseDirectory}
+    {#if receiveDirectoryName !== undefined}
       <button type="button" class="btn btn-primary" class:btn-sm={compact} on:click={() => onSaveToDirectory(transfer)} disabled={downloadingIds.includes(transfer.transfer_id)}>
-        {receiveDirectoryName ? '保存到已选目录' : '选择目录并保存'}
+        保存到已选目录
       </button>
     {:else}
       {#each transfer.offer?.items ?? [] as item (item.item_id)}
@@ -297,18 +289,7 @@
         <div class="phone-card-head phone-subhead"><h3>失败任务</h3><span class="chip chip--danger">{failures.length}</span></div>
         <div class="phone-list">
           {#each failures as failure (failure.progress.transfer_id)}
-            <article class="transfer-card transfer-card--failure" class:history-fresh={highlightedHistory?.transfer_id === failure.progress.transfer_id} data-transfer-id={failure.progress.transfer_id}>
-              <span class="transfer-icon transfer-icon--failure" aria-hidden="true"><Icon name="close" size={14} /></span>
-              <div class="transfer-copy">
-                <strong>{failure.progress.offer?.source_name ?? '文件传输'}</strong>
-                <span>{transferItemsLabel(failure.progress)} · {formatTime(failure.failed_at_ms)}</span>
-              </div>
-              <div class="transfer-progress"><span title={failure.progress.error ?? '传输失败'}>{failure.progress.error ?? '传输失败'}</span></div>
-              <div class="transfer-actions">
-                {#if failure.retryable}<button type="button" class="btn btn-primary btn-sm" on:click={() => onRetryFailure(failure)}>重试</button>{/if}
-                <button type="button" class="btn btn-ghost btn-sm" on:click={() => onDismissFailure(failure)}>移除</button>
-              </div>
-            </article>
+            <TransferFailureRow {failure} mobile highlighted={highlightedHistory?.transfer_id === failure.progress.transfer_id} onRetry={onRetryFailure} onDismiss={onDismissFailure} />
           {/each}
         </div>
       </div>
@@ -316,31 +297,7 @@
     {#if transfersOpen}
       <div class="phone-list">
         {#each prepares as prepare (prepare.prepare_id)}
-          <article class="transfer-card">
-            <span class="transfer-icon" aria-hidden="true">
-              <Icon name="arrow-up" size={14} />
-            </span>
-            <div class="transfer-copy">
-              <strong>发送到 {prepare.target_name}</strong>
-              <span>{prepare.item_count} 个项目</span>
-            </div>
-            <div class="transfer-progress">
-              <div
-                class="progress"
-                role="progressbar"
-                aria-valuemin="0"
-                aria-valuemax="100"
-                aria-valuenow={Math.round(prepareProgressRatio(prepare) * 100)}
-                aria-label="准备进度"
-              >
-                <span class="progress-fill" style="--p:{prepareProgressRatio(prepare)}"></span>
-              </div>
-              <span>{prepareStatusText(prepare)}</span>
-            </div>
-            <div class="transfer-actions">
-              <button type="button" class="btn btn-ghost btn-sm" on:click={() => onCancelPrepare(prepare.prepare_id)}>取消</button>
-            </div>
-          </article>
+          <TransferPrepareRow {prepare} mobile onCancel={onCancelPrepare} />
         {/each}
         {#each activeTransfers as transfer (transfer.transfer_id)}
           <article class="transfer-card">
@@ -351,19 +308,7 @@
               <strong>{transferTitle(transfer)}</strong>
               <span title={transferItemsLabel(transfer)}>{transferItemsLabel(transfer)}</span>
             </div>
-            <div class="transfer-progress">
-              <div
-                class="progress"
-                role="progressbar"
-                aria-valuemin="0"
-                aria-valuemax="100"
-                aria-valuenow={Math.round(ratio(transfer) * 100)}
-                aria-label="传输进度"
-              >
-                <span class="progress-fill" style="--p:{ratio(transfer)}"></span>
-              </div>
-              <span>{transferState(transfer)}</span>
-            </div>
+            <TransferProgressBar ratio={transferRatio(transfer)} label="传输进度" status={transferState(transfer)} />
             <div class="transfer-actions">
               {@render activeActions(transfer, true)}
             </div>
@@ -397,28 +342,7 @@
       {#if historyEntries.length}
         <div class="phone-list">
           {#each historyEntries as entry (entry.transfer_id)}
-            {@const location = transferHistoryLocation(entry)}
-            <article class="transfer-card" class:history-fresh={highlightedHistory?.transfer_id === entry.transfer_id} data-transfer-id={entry.transfer_id}>
-              <span class="transfer-icon" aria-hidden="true">
-                <Icon name={entry.direction === 'receive' ? 'arrow-down' : 'arrow-up'} size={14} />
-              </span>
-              <div class="transfer-copy">
-                <strong title={entry.peer_node_id}>{transferHistoryPeerText(entry)}</strong>
-                <span title={transferHistoryPathText(entry)}>{transferHistoryPathText(entry)}</span>
-              </div>
-              <div class="transfer-progress">
-                <span>{transferHistoryStatusText(entry)}</span>
-                <span class="muted">{entry.completed_items}/{entry.total_items} 个项目 · {formatTime(entry.finished_at_ms)}</span>
-              </div>
-              {#if mode === 'android' && location}
-                <div class="transfer-actions">
-                  <button type="button" class="btn btn-ghost btn-sm transfer-location" on:click={() => onOpenLocation(entry)}>
-                    <Icon name="folder" size={14} />
-                    打开所在目录
-                  </button>
-                </div>
-              {/if}
-            </article>
+            <TransferHistoryRow {entry} mobile highlighted={highlightedHistory?.transfer_id === entry.transfer_id} onLocation={mode === 'android' ? onOpenLocation : null} />
           {/each}
         </div>
       {:else}
@@ -520,12 +444,12 @@
     {:else}
       <p class="phone-copy">
         {canChooseDirectory
-          ? '接收文件前可以选择存储目录，文件会流式写入且不会覆盖同名文件。'
+          ? '默认下载到浏览器的下载目录。可提前选择接收目录，文件将直接写入该目录。'
           : '浏览器会逐项下载到默认位置，可在最近下载中重试。使用 HTTP 时请连接受信任网络。'}
       </p>
       {#if canChooseDirectory}
         <div class="phone-actions">
-          <button type="button" class="btn" on:click={onChooseDirectory}>{receiveDirectoryName ? '更换接收目录：' + receiveDirectoryName : '选择接收目录'}</button>
+          <button type="button" class="btn" on:click={onChooseDirectory}>{receiveDirectoryName === undefined ? '选择接收目录' : '更换接收目录' + (receiveDirectoryName ? '：' + receiveDirectoryName : '')}</button>
         </div>
       {/if}
     {/if}
@@ -536,7 +460,7 @@
           {receiveStorage?.public_download ? 'Download/MeshShare' : receiveStorage ? '应用私有目录' : '—'}
         </strong>
       </div>
-      {#if receiveStorage && !receiveStorage.public_download}
+      {#if receiveStorage?.can_request_access}
         <div class="phone-actions">
           <button type="button" class="btn" on:click={onRequestReceiveStorage}>保存到手机下载目录</button>
         </div>

@@ -18,6 +18,7 @@ mod links;
 mod linux;
 #[cfg(all(feature = "headless", target_os = "linux"))]
 pub use headless::run_headless;
+mod http;
 mod listeners;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -254,7 +255,7 @@ fn start_workers(runtime: &Arc<NodeRuntime>) {
             {
                 break;
             }
-            cleanup_runtime.mobile_sessions_snapshot();
+            cleanup_runtime.prune_expired_mobile_sessions();
             for directory in cleanup_runtime.prune_mobile_transfers() {
                 if let Err(error) = tokio::fs::remove_dir_all(directory).await {
                     if error.kind() != std::io::ErrorKind::NotFound {

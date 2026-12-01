@@ -175,6 +175,7 @@ pub(crate) const MONITOR_HEIGHT: i32 = 50;
 pub(crate) const MONITOR_CORNER_RADIUS: u32 =
     include!("../../../frontend/src/monitorCornerRadius.json");
 
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn point_is_in_work_area(
     position: &MonitorPosition,
     area: &PhysicalRect<i32, u32>,
@@ -232,10 +233,10 @@ pub(crate) fn position_monitor_window(
     let first = monitors.first().context("未找到活动显示器")?;
     let saved = runtime.monitor_position().and_then(|position| {
         #[cfg(target_os = "macos")]
-        if let Some(scale) = position
-            .scale_factor
-            .filter(|scale| scale.is_finite() && *scale > 0.0)
         {
+            let scale = position
+                .scale_factor
+                .filter(|scale| scale.is_finite() && *scale > 0.0)?;
             let point = PhysicalPosition::new(position.x, position.y).to_logical::<f64>(scale);
             // AppKit 按窗口与屏幕的交集确定归属。只看左上角会选错跨屏窗口。
             let (monitor, _) = monitors
@@ -254,12 +255,12 @@ pub(crate) fn position_monitor_window(
                     })
                 })?;
             let physical = point.to_physical(monitor.scale_factor());
-            return Some((
+            Some((
                 Some(MonitorPosition::new(physical.x, physical.y)),
                 monitor.clone(),
-            ));
+            ))
         }
-        // 未记录缩放比例时，按坐标所在的显示器工作区匹配。
+        #[cfg(not(target_os = "macos"))]
         monitors
             .iter()
             .find(|monitor| point_is_in_work_area(&position, monitor.work_area()))
@@ -360,11 +361,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_restores_logical_position_across_mixed_scale_displays() {
-        let legacy: MonitorPosition = serde_json::from_str(r#"{"x":-1000,"y":80}"#).unwrap();
-        assert!(legacy.scale_factor.is_none());
         let saved = MonitorPosition {
+            x: -1000,
+            y: 80,
             scale_factor: Some(1.0),
-            ..legacy
         };
         let left = PhysicalRect {
             position: PhysicalPosition::new(-1920, 0),
