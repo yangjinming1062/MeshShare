@@ -5,8 +5,6 @@
   "windows": ["main", "monitor"],
   "permissions": [
     "core:default",
-    "core:window:allow-internal-toggle-maximize",
-    "core:window:allow-set-ignore-cursor-events",
     "core:window:allow-start-dragging",
     "dialog:default"
   ]

@@ -1,170 +1,192 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { afterUpdate, onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { formatPercent, formatRate, gpuMemoryPercent, gpuUtilization, isMetricsStale, memoryPercent } from '../format';
   import monitorCornerRadius from '../monitorCornerRadius.json';
-  import type { HardwareMetrics, MonitorCapabilities } from '../types';
+  import { snapshotRead } from '../snapshotRead';
+  import type { MonitorDevice, MonitorTarget } from '../types';
+  import Icon from './Icon.svelte';
+  import MonitorRow from './MonitorRow.svelte';
 
   type MonitorView = {
-    metrics: HardwareMetrics | null;
-    capabilities: MonitorCapabilities;
-    can_toggle_lock: boolean;
+    devices: { home: MonitorDevice; peers: MonitorDevice[] } | null;
+    locked: boolean;
+    double_click_ms: number | null;
+    can_persist_position: boolean;
   };
 
+  const monitor = getCurrentWindow();
   let view: MonitorView | null = null;
-  let pendingLock = false;
-  let pendingTimer: number | undefined;
-  let lockPulse = false;
-  let pulseTimer: number | undefined;
-  $: metrics = isMetricsStale(view?.metrics) ? null : view?.metrics ?? null;
+  let stopped = false;
+  let scroller: HTMLDivElement;
+  let fade = false;
+  let press: { x: number; y: number; lock: boolean; time: number } | null = null;
+  let dragged = false;
+  let clickTimer: number | undefined;
+  $: devices = view?.devices;
+  $: peerCount = devices?.peers.length ?? 0;
+  afterUpdate(updateScrollFade);
+
+  const viewRead = snapshotRead(async () => {
+    const next = await invoke<MonitorView>('monitor_view');
+    if (!stopped) view = next;
+  });
 
   onMount(() => {
-    let active = true;
-    let sampleTimer: number | undefined;
     let moveTimer: number | undefined;
-    let pendingPosition: { x: number; y: number } | null = null;
-    let positionWriteInFlight = false;
-    let unlistenMove: (() => void) | undefined;
-
-    async function sample() {
-      try {
-        const next = await invoke<MonitorView>('monitor_view');
-        if (active) view = next;
-      } catch {
-        if (active) view = null;
-      }
-      if (active) sampleTimer = window.setTimeout(sample, 1000);
-    }
-
-    async function savePosition() {
-      if (!active || !pendingPosition || positionWriteInFlight) return;
-      const position = pendingPosition;
-      pendingPosition = null;
-      positionWriteInFlight = true;
-      try {
-        await invoke('set_monitor_position', position);
-      } catch (error) {
-        console.error('保存悬浮监控条位置失败', error);
-      } finally {
-        positionWriteInFlight = false;
-        if (pendingPosition && moveTimer === undefined) void savePosition();
-      }
-    }
-
-    void getCurrentWindow().onMoved(({ payload }) => {
-      if (!active || !view?.capabilities.can_persist_position) return;
-      pendingPosition = { x: payload.x, y: payload.y };
+    const unlisteners: (() => void)[] = [];
+    const keep = (unlisten: () => void) => {
+      if (stopped) unlisten();
+      else unlisteners.push(unlisten);
+    };
+    const refresh = () => {
+      if (!stopped) void viewRead.refresh(true).catch((error) => console.error('读取悬浮条状态失败', error));
+    };
+    void monitor.listen('monitor-view-changed', refresh).then(keep)
+      .catch((error) => console.error('监听悬浮条状态失败', error)).finally(refresh);
+    void monitor.onMoved(({ payload }) => {
+      if (stopped || !view?.can_persist_position) return;
       window.clearTimeout(moveTimer);
       moveTimer = window.setTimeout(() => {
-        moveTimer = undefined;
-        void savePosition();
+        void invoke('set_monitor_position', { x: payload.x, y: payload.y })
+          .catch((error) => console.error('保存悬浮条位置失败', error));
       }, 200);
-    }).then((unlisten) => {
-      if (active) unlistenMove = unlisten;
-      else unlisten();
-    }).catch((error) => console.error('监听悬浮监控条移动失败', error));
-
-    void sample();
+    }).then(keep).catch((error) => console.error('监听悬浮条移动失败', error));
+    const observer = new ResizeObserver(updateScrollFade);
+    observer.observe(scroller);
     return () => {
-      active = false;
-      window.clearTimeout(sampleTimer);
+      stopped = true;
+      viewRead.reset();
+      observer.disconnect();
+      unlisteners.forEach((unlisten) => unlisten());
       window.clearTimeout(moveTimer);
-      unlistenMove?.();
+      window.clearTimeout(clickTimer);
     };
   });
 
-  /**
-   * 拖拽区域把双击当成最大化。这里拦下第二次按下，等松开后再锁定穿透，
-   * 免得抬起事件在锁定生效后落到下层窗口。
-   */
-  function beginLockToggle(event: MouseEvent) {
+  function updateScrollFade() {
+    if (scroller) fade = scroller.scrollHeight - scroller.scrollTop > scroller.clientHeight + 1;
+  }
+
+  function onMouseDown(event: MouseEvent) {
+    if (event.button !== 0 || view?.locked) return;
+    dragged = false;
+    const lock = event.detail === 2 && view?.double_click_ms != null;
+    if (lock) {
+      window.clearTimeout(clickTimer);
+      event.preventDefault();
+    }
+    press = { x: event.screenX, y: event.screenY, lock, time: event.timeStamp };
+  }
+
+  function onMouseMove(event: MouseEvent) {
+    if (!press || !(event.buttons & 1) || view?.locked) return;
+    if (Math.hypot(event.screenX - press.x, event.screenY - press.y) < 4) return;
+    press = null;
+    dragged = true;
+    window.clearTimeout(clickTimer);
+    void monitor.startDragging().catch((error) => console.warn('拖动悬浮条失败', error));
+  }
+
+  function onMouseUp(event: MouseEvent) {
     if (event.button !== 0) return;
-    window.clearTimeout(pendingTimer);
-    // 新的一次按下会撤销没有走完的双击，免得旧状态被下一次松开消费。
-    pendingLock = event.detail === 2 && Boolean(view?.can_toggle_lock);
-    if (!pendingLock) return;
-    event.preventDefault();
-    event.stopPropagation();
-    // 按住不放或窗口被移走时，不让旧的双击在下一次松开时生效。
-    pendingTimer = window.setTimeout(() => {
-      pendingLock = false;
-    }, 600);
-  }
-
-  function endLockToggle(event: MouseEvent) {
-    if (event.button !== 0 || !pendingLock) return;
-    pendingLock = false;
-    window.clearTimeout(pendingTimer);
-    void lockBar();
-  }
-
-  async function lockBar() {
-    try {
-      await invoke('set_monitor_locked', { locked: true });
-      lockPulse = true;
-      window.clearTimeout(pulseTimer);
-      pulseTimer = window.setTimeout(() => {
-        lockPulse = false;
-      }, 480);
-    } catch (error) {
-      console.warn('切换悬浮监控条锁定失败', error);
+    const current = press;
+    press = null;
+    // 在松开后开启穿透，避免释放事件落到下层窗口。
+    if (current?.lock && event.timeStamp - current.time <= 600) {
+      void invoke('set_monitor_locked', { locked: true })
+        .catch((error) => console.warn('锁定悬浮条失败', error));
     }
   }
 
-  async function openMenu(event: MouseEvent) {
-    event.preventDefault();
-    try {
-      await invoke('popup_monitor_menu');
-    } catch (error) {
-      console.warn('打开悬浮监控条菜单失败', error);
+  function openDevice(event: MouseEvent, target: MonitorTarget) {
+    if (view?.locked || (event.detail > 0 && dragged) || event.detail > 1) return;
+    window.clearTimeout(clickTimer);
+    const activate = () => {
+      void invoke('open_monitor_device', { target })
+        .catch((error) => console.warn('打开设备失败', error));
+    };
+    if (event.detail === 1 && view?.double_click_ms) {
+      clickTimer = window.setTimeout(activate, view.double_click_ms);
+    } else {
+      activate();
     }
+  }
+
+  function openMenu(event: MouseEvent) {
+    event.preventDefault();
+    window.clearTimeout(clickTimer);
+    void invoke('popup_monitor_menu').catch((error) => console.warn('打开悬浮条菜单失败', error));
   }
 </script>
 
+<svelte:window on:mousemove={onMouseMove} on:mouseup={onMouseUp} />
+
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <main
-  data-tauri-drag-region="deep"
-  class:lock-pulse={lockPulse}
+  aria-label="设备监控条"
   on:contextmenu={openMenu}
-  on:mousedown={beginLockToggle}
-  on:mouseup={endLockToggle}
-  style:border-radius={`${monitorCornerRadius}px`}
+  on:mousedown={onMouseDown}
+  style:border-radius={monitorCornerRadius + 'px'}
 >
-  <div><b>CPU</b><span>{formatPercent(metrics?.cpu_usage_percent)}</span></div>
-  <div><b>GPU</b><span>{formatPercent(gpuUtilization(metrics))}</span></div>
-  <div><b>↑</b><span>{formatRate(metrics?.network_up_bytes_per_sec)}</span></div>
-  <div><b>内存</b><span>{formatPercent(memoryPercent(metrics))}</span></div>
-  <div><b>显存</b><span>{formatPercent(gpuMemoryPercent(metrics))}</span></div>
-  <div><b>↓</b><span>{formatRate(metrics?.network_down_bytes_per_sec)}</span></div>
+  {#if devices}
+    <MonitorRow device={devices.home} onOpen={openDevice} />
+  {/if}
+  <div class="divider">
+    <span class="rule"></span>
+    {#if peerCount}<span class="count">其他设备 · {peerCount}</span>{/if}
+    <span class="rule rule--right"></span>
+    <span class="lock" class:locked={view?.locked} role="status" title={view?.locked ? '已锁定点击穿透' : '未锁定，可点击'}>
+      <Icon name={view?.locked ? 'lock' : 'lock-open'} size={10} stroke={2.2} />
+      {#if view?.locked}<span>锁定</span>{:else}<span class="sr-only">未锁定</span>{/if}
+    </span>
+  </div>
+  <div class="peer-wrap" class:fade>
+    <div class="peers" bind:this={scroller} on:scroll={updateScrollFade}>
+      {#each devices?.peers ?? [] as device (device.target.kind === 'home' ? 'home' : device.target.kind + device.target.id)}
+        <MonitorRow {device} onOpen={openDevice} />
+      {/each}
+    </div>
+  </div>
 </main>
 
 <style>
   main {
-    /* 切屏时实际视口可能暂时小于窗口的标称尺寸。 */
-    --unit: min(1px, calc(100vw / 220), calc(100vh / 50));
+    --font-data: "Cascadia Mono", "SF Mono", ui-monospace, Menlo, Consolas, "Liberation Mono", monospace;
     box-sizing: border-box;
     height: 100%;
-    display: grid;
-    grid-template-columns: repeat(3, max-content);
-    justify-content: space-between;
-    align-content: center;
-    column-gap: calc(6 * var(--unit));
-    row-gap: calc(2 * var(--unit));
-    padding: calc(6 * var(--unit)) calc(10 * var(--unit));
+    display: flex;
+    flex-direction: column;
+    padding: 6px;
     overflow: hidden;
-    color: #fff;
-    border: 1px solid #b9d0f53d;
-    background: rgba(13, 21, 38, .52);
-    box-shadow: inset 0 1px 0 #ffffff1f;
-    font-family: system-ui, sans-serif;
-    line-height: 1.5;
+    color: #f3f8ff;
+    border: 1px solid #b9d0f533;
+    background: linear-gradient(#172339d6, #0a111edb);
+    box-shadow: inset 0 1px 0 #ffffff1a, inset 0 -1px 0 #ffffff08;
+    font: 12px/1.6 "Segoe UI Variable Text", "Segoe UI", system-ui, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
     cursor: move;
-    transition: border-color .16s ease;
     user-select: none;
   }
-  main.lock-pulse { border-color: #b9d0f5b3; }
-  div { min-width: 0; display: flex; align-items: baseline; gap: calc(4 * var(--unit)); white-space: nowrap; }
-  b { color: #9db4d6; font-size: calc(10 * var(--unit)); font-weight: 700; letter-spacing: .06em; }
-  span { font-family: "Cascadia Mono", "SF Mono", ui-monospace, Menlo, Consolas, "Liberation Mono", monospace; font-size: calc(11 * var(--unit)); font-variant-numeric: tabular-nums; }
+  main > :global(.row) { flex: none; }
+  .divider { display: flex; flex: 0 0 18px; align-items: center; gap: 7px; padding: 0 2px; }
+  .rule { flex: 1; height: 1px; background: linear-gradient(90deg, transparent, #b9d0f538); }
+  .rule--right { background: linear-gradient(90deg, #b9d0f538, #b9d0f512); }
+  .count { white-space: nowrap; color: #9aafcd; font-size: 8px; letter-spacing: .06em; }
+  .lock { box-sizing: border-box; display: inline-flex; align-items: center; gap: 3px; height: 15px; padding: 0 4px; border: 1px solid transparent; border-radius: 999px; color: #8ba0ba; font-size: 8px; font-weight: 600; white-space: nowrap; }
+  .locked { color: #ffd79a; background: #f0b03c26; border-color: #f0b03c5c; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+  .peer-wrap { position: relative; flex: 1; min-height: 0; }
+  .peers { height: 100%; overflow: hidden auto; scrollbar-width: none; }
+  .peers::-webkit-scrollbar { display: none; }
+  .fade::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    height: 28px;
+    pointer-events: none;
+    background: linear-gradient(transparent, #0b121ff2);
+    border-radius: 0 0 6px 6px;
+  }
+  .peer-wrap:focus-within::after { display: none; }
 </style>

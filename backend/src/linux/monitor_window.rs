@@ -1,92 +1,158 @@
-use crate::desktop::monitor_window::{
-    clamp_position_to_work_area, point_is_in_work_area, MONITOR_HEIGHT, MONITOR_WIDTH,
+#[path = "monitor_draw.rs"]
+mod draw;
+
+use crate::desktop::monitor_window::open_device;
+use crate::model::MonitorPosition;
+use crate::monitor::{
+    devices::{MonitorDevice, MonitorDevices, MonitorTarget},
+    layout::{
+        point_is_in_work_area, MonitorPlacement, FRAME_INSET, HOME_HEIGHT, MONITOR_WIDTH,
+        ROW_HEIGHT,
+    },
 };
-use crate::model::{GpuMemoryKind, HardwareMetrics, MonitorPosition};
 use crate::{
     apply_monitor_locked, apply_monitor_visible, current_monitor_capabilities, NodeRuntime,
 };
-use gtk::{gdk, glib::Propagation, prelude::*, Orientation};
+use gtk::{gdk, glib::Propagation, prelude::*};
 use std::{cell::RefCell, sync::Arc};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalRect, PhysicalSize};
 
-const MONITOR_CSS: &[u8] = br#"
-window { background-color: rgba(13, 21, 38, 0.78); border-radius: 10px; border: 1px solid #53637a; }
-label { color: #ffffff; font: 10px monospace; }
-"#;
+struct Press {
+    point: (f64, f64),
+    target: Option<MonitorTarget>,
+}
 
 struct MonitorWindow {
     window: gtk::Window,
-    values: [gtk::Label; 6],
+    canvas: gtk::DrawingArea,
+    devices: Option<Arc<MonitorDevices>>,
+    icons: draw::Icons,
+    locked: bool,
+    offset: f64,
+    hovered: Option<usize>,
+    press: Option<Press>,
+    placement: Option<MonitorPlacement>,
+}
+
+impl MonitorWindow {
+    fn row_at(&self, (x, y): (f64, f64)) -> Option<(usize, &MonitorDevice)> {
+        let devices = self.devices.as_ref()?;
+        let inset = f64::from(FRAME_INSET);
+        if x < inset || x >= f64::from(self.canvas.allocated_width()) - inset || y < inset {
+            return None;
+        }
+        if y < inset + f64::from(HOME_HEIGHT) {
+            return Some((0, &devices.home));
+        }
+        let local_y = y - draw::PEER_TOP;
+        if local_y < 0.0 || local_y >= draw::peer_area_height(&self.canvas) {
+            return None;
+        }
+        let index = ((local_y + self.offset) / f64::from(ROW_HEIGHT)) as usize;
+        devices.peers.get(index).map(|device| (index + 1, device))
+    }
+
+    fn scroll(&mut self, offset: f64) {
+        let count = self.devices.as_ref().map_or(0, |view| view.peers.len());
+        let overflow = count as f64 * f64::from(ROW_HEIGHT) - draw::peer_area_height(&self.canvas);
+        let offset = offset.clamp(0.0, overflow.max(0.0));
+        if self.offset != offset {
+            self.offset = offset;
+            self.hovered = None;
+            self.canvas.queue_draw();
+        }
+    }
 }
 
 thread_local! {
     static MONITOR: RefCell<Option<MonitorWindow>> = const { RefCell::new(None) };
 }
 
+fn with_window<T>(operation: impl FnOnce(&mut MonitorWindow) -> T) -> Option<T> {
+    MONITOR.with_borrow_mut(|monitor| monitor.as_mut().map(operation))
+}
+
 pub(crate) fn get(_: &AppHandle) -> Option<gtk::Window> {
     MONITOR.with_borrow(|monitor| monitor.as_ref().map(|monitor| monitor.window.clone()))
 }
 
-pub(crate) fn ensure_window(app: &AppHandle) {
-    if get(app).is_some() || !app.state::<Arc<NodeRuntime>>().monitor_visible() {
-        return;
+pub(crate) fn ensure_window(app: &AppHandle, height: i32) -> bool {
+    let runtime = app.state::<Arc<NodeRuntime>>();
+    if get(app).is_some() || !runtime.monitor_visible() {
+        return false;
     }
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title("MeshShare · 硬件监控");
-    window.set_default_size(MONITOR_WIDTH, MONITOR_HEIGHT);
+    window.set_default_size(MONITOR_WIDTH, height);
     window.set_decorated(false);
     window.set_resizable(false);
     window.set_accept_focus(false);
     window.set_focus_on_map(false);
     window.set_skip_taskbar_hint(true);
     window.set_keep_above(current_monitor_capabilities(app).can_keep_above);
+    window.set_app_paintable(true);
     if let Some(visual) = WidgetExt::screen(&window).and_then(|screen| screen.rgba_visual()) {
         window.set_visual(Some(&visual));
     }
-    window.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
-
-    let style = gtk::CssProvider::new();
-    if let Err(error) = style.load_from_data(MONITOR_CSS) {
-        eprintln!("加载悬浮条样式失败：{error}");
-    }
-    window
-        .style_context()
-        .add_provider(&style, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-    let grid = gtk::Grid::builder()
-        .margin_start(10)
-        .margin_end(10)
-        .margin_top(6)
-        .margin_bottom(6)
-        .column_spacing(5)
-        .row_spacing(2)
-        .column_homogeneous(true)
-        .build();
-    let names = ["CPU", "GPU", "↑", "内存", "显存", "↓"];
-    let values = std::array::from_fn(|index| {
-        let cell = gtk::Box::new(Orientation::Horizontal, 3);
-        let name = gtk::Label::new(Some(names[index]));
-        let value = gtk::Label::new(Some("—"));
-        for label in [&name, &value] {
-            label
-                .style_context()
-                .add_provider(&style, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-            cell.add(label);
-        }
-        grid.attach(&cell, (index % 3) as i32, (index / 3) as i32, 1, 1);
-        value
+    let canvas = gtk::DrawingArea::new();
+    canvas.set_size_request(MONITOR_WIDTH, height);
+    canvas.connect_draw(|widget, context| {
+        MONITOR.with_borrow(|monitor| {
+            if let Some(window) = monitor.as_ref() {
+                let view = window.devices.as_deref().map(|devices| draw::Paint {
+                    devices,
+                    locked: window.locked,
+                    offset: window.offset,
+                    hovered: window.hovered,
+                });
+                if let Err(error) = draw::draw(widget, context, &window.icons, view) {
+                    eprintln!("绘制悬浮条失败：{error}");
+                }
+            }
+        });
+        Propagation::Proceed
     });
-    window.add(&grid);
-    install_events(&window, app);
+    canvas.connect_size_allocate(|_, _| {
+        with_window(|monitor| monitor.scroll(monitor.offset));
+    });
+    window.add(&canvas);
+    install_events(&window, &canvas, app);
     window.realize();
-    if current_monitor_capabilities(app).can_persist_position {
-        position_window(&window, &app.state::<Arc<NodeRuntime>>());
-    }
-    MONITOR.with_borrow_mut(|monitor| *monitor = Some(MonitorWindow { window, values }));
+    let placement = if current_monitor_capabilities(app).can_persist_position {
+        position_window(&window, &runtime, height)
+    } else {
+        None
+    };
+    MONITOR.with_borrow_mut(|monitor| {
+        *monitor = Some(MonitorWindow {
+            window,
+            canvas,
+            devices: None,
+            icons: draw::Icons::default(),
+            locked: false,
+            offset: 0.0,
+            hovered: None,
+            press: None,
+            placement,
+        });
+    });
+    true
 }
 
-fn install_events(window: &gtk::Window, app: &AppHandle) {
+fn install_events(window: &gtk::Window, canvas: &gtk::DrawingArea, app: &AppHandle) {
+    canvas.add_events(
+        gdk::EventMask::BUTTON_PRESS_MASK
+            | gdk::EventMask::BUTTON_RELEASE_MASK
+            | gdk::EventMask::POINTER_MOTION_MASK
+            | gdk::EventMask::LEAVE_NOTIFY_MASK
+            | gdk::EventMask::SCROLL_MASK
+            | gdk::EventMask::SMOOTH_SCROLL_MASK,
+    );
     let menu = gtk::Menu::new();
-    let lock = gtk::MenuItem::with_label("锁定悬浮条（忽略鼠标）");
+    let hide = gtk::MenuItem::with_label("隐藏悬浮条");
+    let handle = app.clone();
+    hide.connect_activate(move |_| hide_monitor(&handle));
+    let lock = gtk::MenuItem::with_label("锁定悬浮条");
     lock.set_sensitive(current_monitor_capabilities(app).can_click_through);
     let handle = app.clone();
     lock.connect_activate(move |_| {
@@ -95,21 +161,91 @@ fn install_events(window: &gtk::Window, app: &AppHandle) {
             eprintln!("{error}");
         }
     });
-    let hide = gtk::MenuItem::with_label("隐藏悬浮条");
-    let handle = app.clone();
-    hide.connect_activate(move |_| hide_monitor(&handle));
-    menu.append(&lock);
     menu.append(&hide);
+    menu.append(&lock);
     menu.show_all();
-    window.connect_button_press_event(move |window, event| {
-        match event.button() {
-            1 => {
-                let (x, y) = event.root();
-                window.begin_move_drag(1, x as i32, y as i32, event.time());
+
+    canvas.connect_button_press_event(move |_, event| {
+        match (event.button(), event.event_type()) {
+            (1, gdk::EventType::ButtonPress) => {
+                with_window(|monitor| {
+                    monitor.press = Some(Press {
+                        point: event.root(),
+                        target: monitor
+                            .row_at(event.position())
+                            .map(|(_, device)| device.target.clone()),
+                    });
+                });
             }
-            3 => menu.popup_at_pointer(Some(event)),
+            (3, gdk::EventType::ButtonPress) => menu.popup_at_pointer(Some(event)),
             _ => return Propagation::Proceed,
         }
+        Propagation::Stop
+    });
+    canvas.connect_motion_notify_event(|_, event| {
+        let drag = with_window(|monitor| {
+            let hover = monitor.row_at(event.position()).map(|(index, _)| index);
+            if monitor.hovered != hover {
+                monitor.hovered = hover;
+                monitor.canvas.queue_draw();
+            }
+            let press = monitor.press.as_ref()?;
+            let (x, y) = event.root();
+            if !event.state().contains(gdk::ModifierType::BUTTON1_MASK) {
+                monitor.press = None;
+                return None;
+            }
+            if (x - press.point.0).hypot(y - press.point.1) < 4.0 {
+                return None;
+            }
+            monitor.press = None;
+            Some((monitor.window.clone(), x as i32, y as i32))
+        })
+        .flatten();
+        if let Some((window, x, y)) = drag {
+            window.begin_move_drag(1, x, y, event.time());
+        }
+        Propagation::Proceed
+    });
+    canvas.connect_leave_notify_event(|_, _| {
+        with_window(|monitor| {
+            monitor.hovered = None;
+            monitor.canvas.queue_draw();
+        });
+        Propagation::Proceed
+    });
+    let handle = app.clone();
+    canvas.connect_button_release_event(move |_, event| {
+        if event.button() != 1 {
+            return Propagation::Proceed;
+        }
+        let target = with_window(|monitor| {
+            let target = monitor.press.take()?.target?;
+            monitor
+                .row_at(event.position())
+                .filter(|(_, device)| device.target == target)
+                .map(|_| target)
+        })
+        .flatten();
+        if let Some(target) = target {
+            if let Err(error) = open_device(&handle, target) {
+                eprintln!("打开悬浮条中的设备失败：{error}");
+            }
+        }
+        Propagation::Stop
+    });
+    canvas.connect_scroll_event(|canvas, event| {
+        let y = event.position().1 - draw::PEER_TOP;
+        if y < 0.0 || y >= draw::peer_area_height(canvas) {
+            return Propagation::Proceed;
+        }
+        let rows = match event.direction() {
+            gdk::ScrollDirection::Up => -1.0,
+            gdk::ScrollDirection::Down => 1.0,
+            gdk::ScrollDirection::Smooth => event.delta().1,
+            _ => 0.0,
+        };
+        with_window(|monitor| monitor.scroll(monitor.offset + rows * f64::from(ROW_HEIGHT)));
         Propagation::Stop
     });
     let handle = app.clone();
@@ -137,60 +273,26 @@ pub(crate) fn release_window(window: &gtk::Window, runtime: &NodeRuntime) {
     unsafe { window.destroy() };
 }
 
-pub(crate) fn refresh(window: &gtk::Window, runtime: &NodeRuntime) {
+pub(crate) fn refresh(
+    window: &gtk::Window,
+    runtime: &NodeRuntime,
+    devices: &Arc<MonitorDevices>,
+    locked: bool,
+) {
     save_position(window, runtime);
-    let metrics = runtime.local_metrics().filter(|metrics| {
-        crate::clock::now_millis().saturating_sub(metrics.sampled_at_ms) <= 5_000
-    });
-    let values = display_values(metrics.as_ref());
-    MONITOR.with_borrow(|monitor| {
-        if let Some(monitor) = monitor.as_ref() {
-            for (label, value) in monitor.values.iter().zip(values) {
-                label.set_text(&value);
-            }
+    with_window(|monitor| {
+        if monitor.locked != locked
+            || monitor
+                .devices
+                .as_ref()
+                .is_none_or(|previous| !Arc::ptr_eq(previous, devices))
+        {
+            monitor.locked = locked;
+            monitor.devices = Some(devices.clone());
+            monitor.scroll(monitor.offset);
+            monitor.canvas.queue_draw();
         }
     });
-}
-
-fn display_values(metrics: Option<&HardwareMetrics>) -> [String; 6] {
-    fn percent(value: Option<f64>) -> String {
-        value.map_or_else(|| "—".into(), |value| format!("{}%", value.round()))
-    }
-    fn ratio(used: Option<u64>, total: Option<u64>) -> Option<f64> {
-        Some(used? as f64 * 100.0 / total.filter(|total| *total > 0)? as f64)
-    }
-    fn rate(value: Option<u64>) -> String {
-        match value {
-            Some(value) if value >= 1024 * 1024 => {
-                format!("{:.1} MB/s", value as f64 / 1_048_576.0)
-            }
-            Some(value) if value >= 1024 => format!("{:.1} KB/s", value as f64 / 1024.0),
-            Some(value) => format!("{value} B/s"),
-            None => "—".into(),
-        }
-    }
-    let Some(metrics) = metrics else {
-        return std::array::from_fn(|_| "—".into());
-    };
-    let gpu = metrics
-        .gpus
-        .iter()
-        .filter_map(|gpu| gpu.utilization_percent.map(f64::from))
-        .reduce(f64::max);
-    let video_memory = metrics
-        .gpus
-        .iter()
-        .filter(|gpu| gpu.memory_kind == GpuMemoryKind::Dedicated)
-        .filter_map(|gpu| ratio(gpu.memory_used_bytes, gpu.memory_total_bytes))
-        .reduce(f64::max);
-    [
-        percent(metrics.cpu_usage_percent.map(f64::from)),
-        percent(gpu),
-        rate(metrics.network_up_bytes_per_sec),
-        percent(ratio(metrics.memory_used_bytes, metrics.memory_total_bytes)),
-        percent(video_memory),
-        rate(metrics.network_down_bytes_per_sec),
-    ]
 }
 
 fn work_area(monitor: &gdk::Monitor) -> PhysicalRect<i32, u32> {
@@ -205,7 +307,11 @@ fn work_area(monitor: &gdk::Monitor) -> PhysicalRect<i32, u32> {
     }
 }
 
-fn position_window(window: &gtk::Window, runtime: &NodeRuntime) {
+fn position_window(
+    window: &gtk::Window,
+    runtime: &NodeRuntime,
+    height: i32,
+) -> Option<MonitorPlacement> {
     let display = window.display();
     let saved = runtime.monitor_position();
     let target = (0..display.n_monitors())
@@ -216,34 +322,68 @@ fn position_window(window: &gtk::Window, runtime: &NodeRuntime) {
                 .is_some_and(|point| point_is_in_work_area(point, &work_area(monitor)))
         });
     let position = target.as_ref().and(saved);
-    let Some(target) = target
+    let target = target
         .or_else(|| display.primary_monitor())
-        .or_else(|| display.monitor(0))
-    else {
-        return;
-    };
+        .or_else(|| display.monitor(0))?;
     let scale = target.scale_factor();
-    let size = PhysicalSize::new(
-        (MONITOR_WIDTH * scale) as u32,
-        (MONITOR_HEIGHT * scale) as u32,
-    );
-    let position = clamp_position_to_work_area(position, &work_area(&target), size);
-    window.move_(position.x / scale, position.y / scale);
+    let size = PhysicalSize::new((MONITOR_WIDTH * scale) as u32, (height * scale) as u32);
+    let mut placement =
+        MonitorPlacement::restore(position, &work_area(&target), size, f64::from(scale));
+    placement.position = move_window(window, placement.position, scale);
+    Some(placement)
+}
+
+fn move_window(window: &gtk::Window, position: MonitorPosition, scale: i32) -> MonitorPosition {
+    // GTK 将坐标量化到逻辑像素，记录实际请求的位置。
+    let (x, y) = (position.x / scale, position.y / scale);
+    window.move_(x, y);
+    MonitorPosition::new(x * scale, y * scale)
+}
+
+pub(crate) fn resize(window: &gtk::Window, runtime: &NodeRuntime, height: i32) {
+    let display = window.display();
+    if display.backend().is_x11() {
+        save_position(window, runtime);
+        let (x, y) = window.position();
+        let (width, old_height) = window.size();
+        if let Some(target) = display.monitor_at_point(x + width / 2, y + old_height / 2) {
+            let scale = target.scale_factor();
+            let size = PhysicalSize::new((MONITOR_WIDTH * scale) as u32, (height * scale) as u32);
+            with_window(|monitor| {
+                if let Some(placement) = monitor.placement.as_mut() {
+                    let position =
+                        placement.position_for_size(&work_area(&target), size, f64::from(scale));
+                    placement.position = move_window(window, position, scale);
+                }
+            });
+        }
+    }
+    with_window(|monitor| monitor.canvas.set_size_request(MONITOR_WIDTH, height));
+    window.resize(MONITOR_WIDTH, height);
 }
 
 fn save_position(window: &gtk::Window, runtime: &NodeRuntime) {
     if !window.display().backend().is_x11() || !window.is_mapped() {
         return;
     }
-    let (x, y) = window.position();
-    let scale = window.scale_factor();
-    let position = MonitorPosition {
-        x: x * scale,
-        y: y * scale,
-    };
-    if runtime.monitor_position().as_ref() != Some(&position) {
-        if let Err(error) = runtime.set_monitor_position(position) {
+    with_window(|monitor| {
+        let Some(placement) = monitor.placement.as_mut() else {
+            return;
+        };
+        // X11 异步应用尺寸。等画布收到新尺寸再判断坐标是否由用户改变。
+        let height = monitor.canvas.allocated_height();
+        if height != monitor.canvas.height_request() {
+            return;
+        }
+        let (x, y) = window.position();
+        let scale = window.scale_factor();
+        placement.observe_move(
+            MonitorPosition::new(x * scale, y * scale),
+            (height * scale) as u32,
+            f64::from(scale),
+        );
+        if let Err(error) = placement.save(runtime) {
             eprintln!("保存悬浮条位置失败：{error:#}");
         }
-    }
+    });
 }

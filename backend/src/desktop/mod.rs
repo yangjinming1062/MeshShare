@@ -109,6 +109,7 @@ pub fn run() {
         .setup(|app| {
             let autostart_launch = autostart::launched_from_args(std::env::args());
             app.manage(monitor::Controller::default());
+            app.manage(monitor_window::PendingSelection::default());
             app.manage(MainWindowVisibility::default());
             #[cfg(target_os = "linux")]
             app.manage(MonitorCapabilities::for_backend(
@@ -139,9 +140,16 @@ pub fn run() {
             save_ca_certificate,
             crate::remote_file_access,
             crate::set_remote_file_access,
+            #[cfg(not(target_os = "linux"))]
             monitor_window::monitor_view,
+            #[cfg(not(target_os = "linux"))]
+            monitor_window::open_monitor_device,
+            monitor_window::take_monitor_selection,
+            #[cfg(not(target_os = "linux"))]
             monitor_window::popup_monitor_menu,
+            #[cfg(not(target_os = "linux"))]
             monitor_window::set_monitor_locked,
+            #[cfg(not(target_os = "linux"))]
             monitor_window::set_monitor_position,
             links::open_project_page,
             links::open_transfer_location,

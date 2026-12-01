@@ -10,7 +10,7 @@
   import { ApiError, NODE_PROTOCOL_VERSION, responseError, isTransportFailure, withPeerAddress, apiUrl, cancelOutgoingStaging, clearClipboardHistory, clearTransferHistory, completeMobileItem, createMobileSession, createMobileTransfer, sendManagedPathsToMobile, createOutgoingStaging, dismissMobileTransfer, dismissTransfer, getClipboard, isNewerClipboardSnapshot, getClipboardHistory, getClipboardHistoryDetail, getInfo, getMetrics, getMobileSessions, getMobileTransfers, getPeers, getSettings, getTransferHistory, getTransfers, initApi, mobileDownloadUrl, patchSettings, request, requestUpdateCheck, restartService, requestWithTimeout, outgoingPathsApi, restoreClipboardHistory, setApiTarget, startOutgoingStaging, websocketUrl, type ManagedRequestTarget, type RequestTarget } from './api';
   import { saveMobileResponse, type MobileDirectoryHandle } from './mobileSave';
   import { mergeTransferProgress, reconcileTransfers } from './transferProgress';
-  import type { AndroidReceiveStorage, AddressInfo, ClipboardHistoryDetail, ClipboardHistoryItem, ClipboardHistoryMode, ClipboardHistorySettings, ClipboardSnapshot, ClipboardStatus, HardwareMetrics, MobileSession, MobileTransferView, MonitorCapabilities, NodeInfo, NodeSettings, PeerInfo, PhoneTransfer, ReceiveMode, ReceiveSettings, TransferFailure, TransferHistoryEntry, TransferItem, TransferOffer, TransferPrepare, TransferProgress, UpdateFrequency, UpdateStatus, WireMessage } from './types';
+  import type { AndroidReceiveStorage, AddressInfo, ClipboardHistoryDetail, ClipboardHistoryItem, ClipboardHistoryMode, ClipboardHistorySettings, ClipboardSnapshot, ClipboardStatus, HardwareMetrics, MobileSession, MobileTransferView, MonitorCapabilities, MonitorTarget, NodeInfo, NodeSettings, PeerInfo, PhoneTransfer, ReceiveMode, ReceiveSettings, TransferFailure, TransferHistoryEntry, TransferItem, TransferOffer, TransferPrepare, TransferProgress, UpdateFrequency, UpdateStatus, WireMessage } from './types';
   import { clipboardHistoryRetentionLabel, isActiveTransferStatus, transferHistoryForSessionView, transferHistoryLocation, transferItemKey, updateFrequencyLabel, webSessionLabel } from './format';
   import type TerminalWorkspace from './components/TerminalWorkspace.svelte';
   import { canOpenTerminal } from './terminal';
@@ -48,6 +48,15 @@
   let androidReceiveStorage: AndroidReceiveStorage | null = null;
   let metrics: HardwareMetrics | null = null;
   let selectedMetricsPeer: PeerInfo | null = null;
+  let monitorSelectionRevision = 0;
+  let monitorSessionFocus: MutationObserver | null = null;
+  const monitorSelectionRead = snapshotRead(async () => {
+    if (!localBaseUrl || pageStopped) return;
+    const selection = await invoke<MonitorTarget | null>('take_monitor_selection');
+    if (selection && !pageStopped) void openMonitorSelection(selection).catch((error) => {
+      console.warn('打开悬浮条中的设备失败', error);
+    });
+  });
   let clipboardDraft = '';
   let clipboardDraftEdited = false;
   let clipboardDraftRevision = 0;
@@ -442,6 +451,9 @@
     window.addEventListener('focus', resumeNotice);
     let timer: number | undefined;
     const eventUnlisteners: (() => void)[] = [];
+    const readMonitorSelection = () => {
+      void monitorSelectionRead.refresh(true).catch((error) => console.warn('读取悬浮条设备选择失败', error));
+    };
     if (isDesktopWindow) {
       const saveUnlisten = (unlisten: () => void) => {
         if (pageStopped) unlisten();
@@ -452,6 +464,10 @@
       }).then(saveUnlisten).catch((error) => console.error('监听更新状态失败', error));
       void listen('monitor-lock-changed', () => void refreshLocalMonitorSettings())
         .then(saveUnlisten).catch((error) => console.error('监听悬浮条锁定状态失败', error));
+      void listen('monitor-device-selected', readMonitorSelection).then((unlisten) => {
+        saveUnlisten(unlisten);
+        readMonitorSelection();
+      }).catch((error) => console.error('监听悬浮条设备选择失败', error));
     }
     const start = async () => {
       if (pageStopped) return;
@@ -460,6 +476,7 @@
         localBaseUrl = base;
         if (!activeBaseUrl) activeBaseUrl = base;
         if (isDesktopWindow) {
+          readMonitorSelection();
           remoteFileAccess = await invoke<boolean>('remote_file_access').catch(() => remoteFileAccess);
         }
         if (isAndroidApp) void refreshAndroidReceiveStorage();
@@ -494,6 +511,8 @@
     void start();
     return () => {
       pageStopped = true;
+      monitorSelectionRead.reset();
+      cancelMonitorSessionFocus();
       resetSnapshotReads();
       document.removeEventListener('visibilitychange', resumeNotice);
       window.removeEventListener('focus', resumeNotice);
@@ -1658,6 +1677,7 @@
 
   function resetTargetUi(keepSettings = false) {
     targetGeneration += 1;
+    cancelMonitorSessionFocus();
     resetSnapshotReads();
     webHistorySettings = defaultHistory;
     resetTransferHistory();
@@ -1760,6 +1780,77 @@
     }
   }
 
+  function cancelMonitorSessionFocus() {
+    monitorSessionFocus?.disconnect();
+    monitorSessionFocus = null;
+  }
+
+  function focusMonitorSession(id: string) {
+    let modal = document.querySelector<HTMLDialogElement>('dialog[open]');
+    if (modal) {
+      // 主窗口隐藏时保留弹窗。等弹窗及其焦点恢复完成后再定位会话。
+      const observer = new MutationObserver(() => {
+        if (modal?.open && modal.isConnected) return;
+        modal = document.querySelector<HTMLDialogElement>('dialog[open]');
+        if (modal) return;
+        void tick().then(() => {
+          if (monitorSessionFocus !== observer) return;
+          cancelMonitorSessionFocus();
+          focusMonitorSession(id);
+        });
+      });
+      monitorSessionFocus = observer;
+      observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['open'] });
+      return;
+    }
+    const button = document.getElementById('mobile-session-' + id);
+    if (!button) {
+      showTransientNotice('网页会话已离开');
+      return;
+    }
+    button.focus({ preventScroll: true });
+    button.scrollIntoView({ block: 'nearest' });
+  }
+
+  async function openMonitorSelection(target: MonitorTarget) {
+    const revision = ++monitorSelectionRevision;
+    const isLatest = () => !pageStopped && revision === monitorSelectionRevision;
+    cancelMonitorSessionFocus();
+    terminalVisible = false;
+    metricsPeerOpen = false;
+    if (target.kind === 'home') {
+      await returnToLocal();
+      return;
+    }
+    if (target.kind === 'web') {
+      await returnToLocal();
+      if (!isLatest() || remoteTarget) return;
+      const generation = targetGeneration;
+      if (!mobileSessions.some((session) => session.session_id === target.id)) {
+        await nodeRead.refresh(true);
+      }
+      await desktopUi;
+      await tick();
+      if (!isLatest() || generation !== targetGeneration) return;
+      focusMonitorSession(target.id);
+      return;
+    }
+    if (remoteTarget?.node_id === target.id && node) return;
+    const generation = targetGeneration;
+    const peer = (await getPeers(localBaseUrl)).find((candidate) => candidate.node_id === target.id);
+    if (!isLatest() || generation !== targetGeneration) return;
+    if (!peer?.online) {
+      showTransientNotice('设备已离线');
+      return;
+    }
+    if (canOpenRemoteSettings(peer, localNodeId)
+      && await selectRemoteAddress(peer, undefined, isLatest)) return;
+    if (!isLatest() || generation !== targetGeneration) return;
+    await returnToLocal();
+    if (!isLatest() || remoteTarget) return;
+    selectMetricsPeer(peer);
+  }
+
   async function openRemotePeer(peer: PeerInfo) {
     if (isWeb) return;
     if (peer.node_id === localNodeId) {
@@ -1774,9 +1865,9 @@
     await selectRemoteAddress(peer);
   }
 
-  async function selectRemoteAddress(peer: PeerInfo, skipBase?: string): Promise<boolean> {
+  async function selectRemoteAddress(peer: PeerInfo, skipBase?: string, isRequested = () => true): Promise<boolean> {
     const generation = targetGeneration;
-    const isCurrent = () => !pageStopped && generation === targetGeneration;
+    const isCurrent = () => !pageStopped && generation === targetGeneration && isRequested();
     const candidates = targetCandidates(peer).filter((url) => url !== skipBase);
     try {
       const target = await withPeerAddress(peer.node_id, candidates, async (base) => base, isCurrent);

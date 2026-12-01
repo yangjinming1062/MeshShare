@@ -413,9 +413,7 @@ impl NodeRuntime {
             .values()
             .cloned()
             .map(|mut peer| {
-                peer.metrics_stale = peer.metrics_received_at_ms.is_some_and(|received_at| {
-                    now.saturating_sub(received_at) > crate::model::METRICS_STALE_AFTER_MS
-                });
+                peer.metrics_stale = peer.metrics_are_stale(now);
                 peer
             })
             .collect::<Vec<_>>();

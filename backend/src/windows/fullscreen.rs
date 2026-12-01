@@ -76,14 +76,16 @@ pub(crate) fn on_screen_position(window: &WebviewWindow) -> Result<Option<Monito
         .map(|placement| placement.position()))
 }
 
-pub(crate) fn place_hidden(
+pub(crate) fn place_monitor(
     window: &WebviewWindow,
     position: MonitorPosition,
     size: PhysicalSize<u32>,
+    hide: bool,
 ) -> Result<MonitorPosition> {
     let hwnd = window.hwnd()?.0 as HWND;
     let (width, height) = (i32::try_from(size.width)?, i32::try_from(size.height)?);
-    // 切屏后系统可能同时改变窗口尺寸。恢复时保持隐藏，等待新位置的全屏采样。
+    // 离屏恢复时保持隐藏，等待新位置的全屏采样。
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER | if hide { SWP_HIDEWINDOW } else { 0 };
     let placed = unsafe {
         SetWindowPos(
             hwnd,
@@ -92,7 +94,7 @@ pub(crate) fn place_hidden(
             position.y,
             width,
             height,
-            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
+            flags,
         )
     };
     anyhow::ensure!(placed != 0, std::io::Error::last_os_error());

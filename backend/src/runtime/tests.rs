@@ -1793,6 +1793,85 @@ fn disconnect_removes_peer_and_channel_state() {
     let _ = std::fs::remove_dir_all(path);
 }
 
+#[cfg(all(feature = "gui", not(target_os = "android")))]
+#[test]
+fn monitor_removes_disconnected_nodes_and_recovers_metrics_on_reconnect() {
+    use crate::model::{GpuMemoryKind, GpuMetrics};
+    use crate::monitor::devices::{MonitorDevices, MonitorRowState, MonitorTarget};
+
+    let path = temp_data_dir();
+    let runtime = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into()).unwrap();
+    let peer = test_peer("peer", Vec::new());
+    let (tx, _rx) = peer_channel(1);
+    let connected = runtime.attach_peer_session(peer.clone(), tx).unwrap();
+    let target = MonitorTarget::Peer {
+        id: peer.node_id.clone(),
+    };
+    let sample = HardwareMetrics {
+        node_id: peer.node_id.clone(),
+        cpu_usage_percent: Some(0.0),
+        memory_used_bytes: Some(1),
+        memory_total_bytes: Some(2),
+        network_down_bytes_per_sec: Some(2048),
+        gpus: vec![GpuMetrics {
+            name: "unified".into(),
+            utilization_percent: Some(90.0),
+            memory_used_bytes: Some(1),
+            memory_total_bytes: Some(1),
+            memory_kind: GpuMemoryKind::Unified,
+            unavailable_reason: None,
+        }],
+        ..Default::default()
+    };
+    assert!(runtime.update_peer_metrics(&peer.node_id, sample.clone()));
+    assert_eq!(
+        MonitorDevices::read(&runtime).find(&target).unwrap().state,
+        MonitorRowState::Online
+    );
+    runtime
+        .peers
+        .write()
+        .get_mut(&peer.node_id)
+        .unwrap()
+        .metrics_received_at_ms = Some(crate::clock::now_millis() - 6000);
+    let stale = MonitorDevices::read(&runtime);
+    let row = stale.find(&target).unwrap();
+    assert_eq!(row.state, MonitorRowState::Stale);
+    assert_eq!(
+        row.metrics.percentages,
+        [Some(0.0), Some(90.0), Some(50.0), None]
+    );
+    assert_eq!(row.metrics.download, Some(2048));
+
+    runtime.peers.write().get_mut(&peer.node_id).unwrap().online = false;
+    assert!(MonitorDevices::read(&runtime).find(&target).is_none());
+    drop(connected);
+    assert!(runtime.peers_snapshot().is_empty());
+    let session = runtime.create_mobile_session("网页设备".into()).unwrap();
+    let disconnected = MonitorDevices::read(&runtime);
+    assert!(disconnected.find(&target).is_none());
+    assert_eq!(
+        disconnected
+            .find(&MonitorTarget::Web {
+                id: session.session_id
+            })
+            .unwrap()
+            .state,
+        MonitorRowState::Web,
+    );
+
+    let (tx, _rx) = peer_channel(1);
+    let _reconnected = runtime.attach_peer_session(peer, tx).unwrap();
+    assert!(runtime.update_peer_metrics(&sample.node_id, sample.clone()));
+    let recovered = MonitorDevices::read(&runtime);
+    assert_eq!(recovered.peers.len(), 2);
+    assert_eq!(
+        recovered.find(&target).unwrap().state,
+        MonitorRowState::Online
+    );
+    let _ = std::fs::remove_dir_all(path);
+}
+
 #[test]
 fn duplicate_discovery_keeps_one_dialer_and_updates_its_candidates() {
     let path = temp_data_dir();

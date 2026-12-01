@@ -49,6 +49,20 @@ export type MobileSession = {
   created_at_ms: number;
 };
 
+export type MonitorTarget = { kind: 'home' } | { kind: 'peer' | 'web'; id: string };
+
+export type MonitorDevice = {
+  target: MonitorTarget;
+  name: string;
+  platform: string;
+  state: 'home' | 'online' | 'stale' | 'web';
+  metrics: {
+    percentages: [number | null, number | null, number | null, number | null];
+    download: number | null;
+    upload: number | null;
+  };
+};
+
 export type PeerInfo = {
   node_id: string;
   node_name: string;

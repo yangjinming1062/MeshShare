@@ -1,38 +1,105 @@
+#[cfg(target_os = "macos")]
+use crate::monitor::layout::monitor_height;
+#[cfg(target_os = "windows")]
+use crate::monitor::layout::point_is_in_work_area;
+#[cfg(not(target_os = "linux"))]
+use crate::monitor::layout::{MonitorPlacement, MONITOR_WIDTH};
 #[cfg(target_os = "windows")]
 use crate::windows;
 use crate::{
     current_monitor_capabilities, effective_monitor_locked,
-    model::{HardwareMetrics, MonitorPosition},
-    MonitorCapabilities, NodeRuntime,
+    monitor::{devices::MonitorTarget, Controller},
+    NodeRuntime,
 };
 #[cfg(not(target_os = "linux"))]
-use anyhow::Context;
+use crate::{model::MonitorPosition, monitor::devices::MonitorDevices};
+#[cfg(not(target_os = "linux"))]
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use std::sync::Arc;
-use tauri::{
-    menu::{Menu, MenuItem},
-    AppHandle, Emitter, Manager, PhysicalRect, PhysicalSize, State,
-};
-#[cfg(target_os = "macos")]
-use tauri::{LogicalPosition, PhysicalPosition};
 #[cfg(not(target_os = "linux"))]
-use tauri::{LogicalSize, WebviewWindow};
+use tauri::menu::{Menu, MenuItem};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+#[cfg(target_os = "macos")]
+use tauri::{LogicalPosition, PhysicalPosition, PhysicalRect};
+#[cfg(not(target_os = "linux"))]
+use tauri::{LogicalSize, Monitor, PhysicalSize};
 
+#[cfg(not(target_os = "linux"))]
 #[derive(serde::Serialize)]
 pub(super) struct MonitorView {
-    metrics: Option<HardwareMetrics>,
-    capabilities: MonitorCapabilities,
-    can_toggle_lock: bool,
+    devices: Option<Arc<MonitorDevices>>,
+    can_persist_position: bool,
+    locked: bool,
+    double_click_ms: Option<u32>,
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+pub(super) fn monitor_view(
+    app: AppHandle,
+    state: State<'_, Arc<NodeRuntime>>,
+    controller: State<'_, Controller>,
+) -> MonitorView {
+    MonitorView {
+        devices: controller.devices(),
+        can_persist_position: current_monitor_capabilities(&app).can_persist_position,
+        locked: effective_monitor_locked(&app, &state),
+        // 单击等待系统双击时间，双击锁定时不会顺带打开主窗口。
+        #[cfg(target_os = "windows")]
+        double_click_ms: Some(unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime()
+        }),
+        #[cfg(not(target_os = "windows"))]
+        double_click_ms: None,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PendingSelection(Mutex<Option<MonitorTarget>>);
+
+pub(crate) fn open_device(app: &AppHandle, target: MonitorTarget) -> Result<(), String> {
+    let runtime = app.state::<Arc<NodeRuntime>>();
+    if !runtime.monitor_visible() || effective_monitor_locked(app, &runtime) {
+        return Ok(());
+    }
+    let devices = app.state::<Controller>().devices();
+    if devices
+        .as_ref()
+        .and_then(|devices| devices.find(&target))
+        .is_none()
+    {
+        return Err("设备已离开悬浮条列表".into());
+    }
+    // 托盘唤出的窗口可能仍在创建。先保存选择，主页面挂载后主动读取。
+    *app.state::<PendingSelection>().0.lock() = Some(target);
+    super::tray::set_main_window_visible(app, true);
+    if let Err(error) = app.emit_to("main", "monitor-device-selected", ()) {
+        eprintln!("通知主窗口切换设备失败：{error}");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+pub(super) fn open_monitor_device(
+    window: WebviewWindow,
+    target: MonitorTarget,
+) -> Result<(), String> {
+    if window.label() != "monitor" {
+        return Err("设备选择仅由悬浮条发起".into());
+    }
+    open_device(window.app_handle(), target)
 }
 
 #[tauri::command]
-pub(super) fn monitor_view(app: AppHandle, state: State<'_, Arc<NodeRuntime>>) -> MonitorView {
-    let capabilities = current_monitor_capabilities(&app);
-    MonitorView {
-        metrics: state.local_metrics(),
-        capabilities,
-        // 只有能在锁定后双击解锁的桌面才提供双击锁定，免得悬浮条变成单向交互。
-        can_toggle_lock: cfg!(target_os = "windows") && capabilities.can_click_through,
-    }
+pub(super) fn take_monitor_selection(
+    window: WebviewWindow,
+    pending: State<'_, PendingSelection>,
+) -> Option<MonitorTarget> {
+    (window.label() == "main")
+        .then(|| pending.0.lock().take())
+        .flatten()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -41,22 +108,13 @@ pub(crate) fn get(app: &AppHandle) -> Option<WebviewWindow> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn initialize(window: &WebviewWindow, runtime: &NodeRuntime) {
-    #[cfg(not(target_os = "windows"))]
-    if let Err(error) = window.set_size(LogicalSize::new(MONITOR_WIDTH, MONITOR_HEIGHT)) {
-        eprintln!("设置监控条尺寸失败：{error}");
-    }
-    if let Err(error) = position_monitor_window(window, runtime) {
-        eprintln!("设置悬浮条初始位置失败：{error:#}");
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn release_window(window: &WebviewWindow, runtime: &NodeRuntime) -> anyhow::Result<()> {
-    if current_monitor_capabilities(window.app_handle()).can_persist_position
-        && window.is_visible().unwrap_or(false)
-    {
-        if let Err(error) = save_visible_position(window, runtime) {
+pub(crate) fn release_window(
+    window: &WebviewWindow,
+    runtime: &NodeRuntime,
+    placement: Option<MonitorPlacement>,
+) -> anyhow::Result<()> {
+    if let Some(mut placement) = placement.filter(|_| window.is_visible().unwrap_or(false)) {
+        if let Err(error) = save_window_position(window, runtime, &mut placement, None) {
             eprintln!("保存悬浮条位置失败：{error:#}");
         }
     }
@@ -64,11 +122,24 @@ pub(crate) fn release_window(window: &WebviewWindow, runtime: &NodeRuntime) -> a
 }
 
 #[cfg(not(target_os = "linux"))]
-fn save_visible_position(window: &WebviewWindow, runtime: &NodeRuntime) -> anyhow::Result<()> {
-    if let Some(position) = current_position(window)? {
-        if runtime.monitor_position().as_ref() != Some(&position) {
-            runtime.set_monitor_position(position)?;
+pub(crate) fn save_window_position(
+    window: &WebviewWindow,
+    runtime: &NodeRuntime,
+    placement: &mut MonitorPlacement,
+    event_position: Option<(i32, i32)>,
+) -> Result<()> {
+    // WebView 会延迟提交移动事件，只接收与当前屏幕坐标一致的事件。
+    if let Some(position) = current_position(window)?
+        .filter(|point| event_position.is_none_or(|event| event == (point.x, point.y)))
+    {
+        if position != placement.position {
+            placement.observe_move(
+                position,
+                window.outer_size()?.height,
+                window.scale_factor()?,
+            );
         }
+        placement.save(runtime)?;
     }
     Ok(())
 }
@@ -91,6 +162,7 @@ fn current_position(window: &WebviewWindow) -> anyhow::Result<Option<MonitorPosi
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 #[tauri::command]
 pub(super) fn popup_monitor_menu(
     app: AppHandle,
@@ -104,35 +176,32 @@ pub(super) fn popup_monitor_menu(
     };
     let hide = MenuItem::with_id(&app, "monitor-hide-now", "隐藏悬浮条", true, None::<&str>)
         .map_err(|error| error.to_string())?;
-    // 能双击锁定的桌面不再重复提供锁定菜单项。
-    #[cfg(not(target_os = "windows"))]
-    let menu = {
-        let lock = MenuItem::with_id(&app, "monitor-lock-now", "锁定悬浮条", true, None::<&str>)
-            .map_err(|error| error.to_string())?;
-        Menu::with_items(&app, &[&lock, &hide]).map_err(|error| error.to_string())?
-    };
-    #[cfg(target_os = "windows")]
-    let menu = Menu::with_items(&app, &[&hide]).map_err(|error| error.to_string())?;
+    let lock = MenuItem::with_id(
+        &app,
+        "monitor-lock-now",
+        "锁定悬浮条",
+        current_monitor_capabilities(&app).can_click_through,
+        None::<&str>,
+    )
+    .map_err(|error| error.to_string())?;
+    let menu = Menu::with_items(&app, &[&hide, &lock]).map_err(|error| error.to_string())?;
     window
         .popup_menu(&menu)
         .map_err(|error| format!("无法打开悬浮条菜单：{error}"))
 }
 
 /// 悬浮条双击手势使用；写入状态与窗口应用走同一入口。
+#[cfg(not(target_os = "linux"))]
 #[tauri::command]
 pub(super) fn set_monitor_locked(
     app: AppHandle,
     state: State<'_, Arc<NodeRuntime>>,
     locked: bool,
 ) -> Result<(), String> {
-    crate::apply_monitor_locked(&app, &state, locked)?;
-    // 主窗口的按钮与提示跟随同一次状态变化刷新。
-    if let Err(error) = app.emit_to("main", "monitor-lock-changed", ()) {
-        eprintln!("通知主窗口刷新悬浮条设置失败：{error}");
-    }
-    Ok(())
+    crate::apply_monitor_locked(&app, &state, locked)
 }
 
+#[cfg(not(target_os = "linux"))]
 #[tauri::command]
 pub(super) fn set_monitor_position(
     app: AppHandle,
@@ -143,68 +212,15 @@ pub(super) fn set_monitor_position(
     if !current_monitor_capabilities(&app).can_persist_position {
         return Err("当前桌面环境不支持保存悬浮条全局坐标".to_string());
     }
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    let position = {
-        let window = app
-            .get_webview_window("monitor")
-            .ok_or_else(|| "悬浮条窗口不存在".to_string())?;
-        let current = current_position(&window).map_err(|error| error.to_string())?;
-        // WebView 会延迟提交移动事件。只保存当前仍在屏幕上的实际位置。
-        let Some(position) = current.filter(|point| (point.x, point.y) == (x, y)) else {
-            return Ok(());
-        };
-        position
-    };
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let position = MonitorPosition::new(x, y);
-    if state.monitor_position().as_ref() == Some(&position) {
-        return Ok(());
-    }
-    state
-        .set_monitor_position(position)
+    let window = get(&app).ok_or_else(|| "悬浮条窗口不存在".to_string())?;
+    app.state::<Controller>()
+        .save_moved_position(&window, &state, (x, y))
         .map_err(|error| error.to_string())
 }
-
-const MONITOR_MARGIN_PX: i32 = 16;
-
-pub(crate) const MONITOR_WIDTH: i32 = 220;
-
-pub(crate) const MONITOR_HEIGHT: i32 = 50;
 
 #[cfg(target_os = "windows")]
 pub(crate) const MONITOR_CORNER_RADIUS: u32 =
     include!("../../../frontend/src/monitorCornerRadius.json");
-
-#[cfg(any(test, not(target_os = "macos")))]
-pub(crate) fn point_is_in_work_area(
-    position: &MonitorPosition,
-    area: &PhysicalRect<i32, u32>,
-) -> bool {
-    let left = i64::from(area.position.x);
-    let top = i64::from(area.position.y);
-    let right = left + i64::from(area.size.width);
-    let bottom = top + i64::from(area.size.height);
-    let x = i64::from(position.x);
-    let y = i64::from(position.y);
-    x >= left && x < right && y >= top && y < bottom
-}
-
-pub(crate) fn clamp_position_to_work_area(
-    position: Option<MonitorPosition>,
-    area: &PhysicalRect<i32, u32>,
-    size: PhysicalSize<u32>,
-) -> MonitorPosition {
-    let margin = i64::from(MONITOR_MARGIN_PX);
-    let (x, y) = (i64::from(area.position.x), i64::from(area.position.y));
-    let left = x + margin;
-    let top = y + margin;
-    let right = (x + i64::from(area.size.width) - i64::from(size.width) - margin).max(left);
-    let bottom = (y + i64::from(area.size.height) - i64::from(size.height) - margin).max(top);
-    let (x, y) = position
-        .map(|position| (i64::from(position.x), i64::from(position.y)))
-        .unwrap_or((right, bottom));
-    MonitorPosition::new(x.clamp(left, right) as i32, y.clamp(top, bottom) as i32)
-}
 
 #[cfg(target_os = "macos")]
 fn macos_monitor_overlap(
@@ -216,8 +232,8 @@ fn macos_monitor_overlap(
     let size = bounds.size.to_logical::<f64>(scale);
     let width =
         (point.x + f64::from(MONITOR_WIDTH)).min(origin.x + size.width) - point.x.max(origin.x);
-    let height =
-        (point.y + f64::from(MONITOR_HEIGHT)).min(origin.y + size.height) - point.y.max(origin.y);
+    let height = (point.y + f64::from(monitor_height(0))).min(origin.y + size.height)
+        - point.y.max(origin.y);
     width.max(0.0) * height.max(0.0)
 }
 
@@ -225,10 +241,8 @@ fn macos_monitor_overlap(
 pub(crate) fn position_monitor_window(
     window: &tauri::WebviewWindow,
     runtime: &NodeRuntime,
-) -> anyhow::Result<()> {
-    if !current_monitor_capabilities(window.app_handle()).can_persist_position {
-        return Ok(());
-    }
+    height: i32,
+) -> Result<MonitorPlacement> {
     let monitors = window.available_monitors()?;
     let first = monitors.first().context("未找到活动显示器")?;
     let saved = runtime.monitor_position().and_then(|position| {
@@ -274,91 +288,84 @@ pub(crate) fn position_monitor_window(
             .unwrap_or_else(|| first.clone());
         (None, monitor)
     });
+    let scale = monitor.scale_factor();
+    let size = monitor_size(&monitor, height)?;
+    let mut placement = MonitorPlacement::restore(position, monitor.work_area(), size, scale);
+    placement.position = place(window, placement.position, size, scale, true)?;
+    Ok(placement)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn monitor_size(monitor: &Monitor, height: i32) -> Result<PhysicalSize<u32>> {
     let area = monitor.work_area();
     anyhow::ensure!(
         area.size.width > 0 && area.size.height > 0,
         "显示器工作区尚未就绪"
     );
-    let size = LogicalSize::new(MONITOR_WIDTH, MONITOR_HEIGHT).to_physical(monitor.scale_factor());
-    let position = clamp_position_to_work_area(position, area, size);
-    #[cfg(target_os = "windows")]
-    let position = windows::fullscreen::place_hidden(window, position, size)?;
-    #[cfg(target_os = "macos")]
-    let position = {
-        let scale = monitor.scale_factor();
-        // 物理坐标会被 Tao 按新窗口当前屏幕的比例换算。
-        let logical = PhysicalPosition::new(position.x, position.y).to_logical::<f64>(scale);
-        window.set_position(logical)?;
-        MonitorPosition {
-            scale_factor: Some(scale),
-            ..position
-        }
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let physical = tauri::PhysicalPosition::new(position.x, position.y);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    window.set_position(physical)?;
-    if runtime.monitor_position().as_ref() != Some(&position) {
-        if let Err(error) = runtime.set_monitor_position(position) {
-            eprintln!("保存悬浮条位置失败：{error}");
-        }
+    let size = LogicalSize::new(MONITOR_WIDTH, height).to_physical::<u32>(monitor.scale_factor());
+    Ok(PhysicalSize::new(
+        size.width.min(area.size.width),
+        size.height.min(area.size.height),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn resize(
+    window: &WebviewWindow,
+    runtime: &NodeRuntime,
+    placement: &mut MonitorPlacement,
+    height: i32,
+) -> Result<()> {
+    let monitor = window.current_monitor()?.context("悬浮条尚未关联显示器")?;
+    let size = monitor_size(&monitor, height)?;
+    let previous = window.outer_size()?;
+    if size == previous {
+        return Ok(());
+    }
+    let scale = monitor.scale_factor();
+    if let Some(position) = current_position(window)? {
+        placement.observe_move(position, previous.height, scale);
+    }
+    let position = placement.position_for_size(monitor.work_area(), size, scale);
+    placement.position = place(window, position, size, scale, false)?;
+    if let Err(error) = placement.save(runtime) {
+        eprintln!("保存悬浮条位置失败：{error:#}");
     }
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(not(target_os = "linux"))]
+fn place(
+    window: &WebviewWindow,
+    position: MonitorPosition,
+    size: PhysicalSize<u32>,
+    scale: f64,
+    hide: bool,
+) -> Result<MonitorPosition> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = scale;
+        windows::fullscreen::place_monitor(window, position, size, hide)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = hide;
+        window.set_size(size.to_logical::<f64>(scale))?;
+        // 物理坐标会被 Tao 按新窗口当前屏幕的比例换算。
+        let logical = PhysicalPosition::new(position.x, position.y).to_logical::<f64>(scale);
+        window.set_position(logical)?;
+        Ok(MonitorPosition {
+            scale_factor: Some(scale),
+            ..position
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use tauri::{LogicalSize, PhysicalPosition};
-    #[test]
-    fn monitor_position_is_clamped_inside_work_area() {
-        let work_area = PhysicalRect {
-            position: PhysicalPosition::new(0, 0),
-            size: PhysicalSize::new(1920, 1080),
-        };
-        let size = PhysicalSize::new(440, 42);
-        assert_eq!(
-            clamp_position_to_work_area(Some(MonitorPosition::new(-500, -500)), &work_area, size,),
-            MonitorPosition::new(16, 16)
-        );
-        assert_eq!(
-            clamp_position_to_work_area(Some(MonitorPosition::new(4000, 4000)), &work_area, size,),
-            MonitorPosition::new(1464, 1022)
-        );
-    }
+    use crate::monitor::layout::point_is_in_work_area;
 
-    #[test]
-    fn monitor_position_preserves_a_negative_display_and_falls_back_at_destination_scale() {
-        let secondary = PhysicalRect {
-            position: PhysicalPosition::new(-1920, -160),
-            size: PhysicalSize::new(1920, 1040),
-        };
-        let primary = PhysicalRect {
-            position: PhysicalPosition::new(0, 0),
-            size: PhysicalSize::new(5120, 2100),
-        };
-        let saved = MonitorPosition::new(-800, -50);
-        let parked = MonitorPosition::new(-32000, -32000);
-        let logical_size = LogicalSize::new(MONITOR_WIDTH, MONITOR_HEIGHT);
-        assert!(point_is_in_work_area(&saved, &secondary));
-        assert!(!point_is_in_work_area(&saved, &primary));
-        assert!(!point_is_in_work_area(&parked, &secondary));
-        assert!(!point_is_in_work_area(&parked, &primary));
-        assert_eq!(
-            clamp_position_to_work_area(
-                Some(saved.clone()),
-                &secondary,
-                logical_size.to_physical(1.5),
-            ),
-            saved,
-        );
-        assert_eq!(
-            clamp_position_to_work_area(None, &primary, logical_size.to_physical(1.25)),
-            MonitorPosition::new(4829, 2021),
-        );
-    }
-
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_restores_logical_position_across_mixed_scale_displays() {
         let saved = MonitorPosition {
@@ -382,15 +389,15 @@ mod tests {
         };
         assert!(point_is_in_work_area(&saved, &left));
         let point = PhysicalPosition::new(saved.x, saved.y).to_logical(saved.scale_factor.unwrap());
-        assert_eq!(macos_monitor_overlap(point, left, 1.0), 11_000.0);
+        assert_eq!(macos_monitor_overlap(point, left, 1.0), 26_520.0);
         assert_eq!(macos_monitor_overlap(point, primary, 2.0), 0.0);
         let point = LogicalPosition::new(1700.0, 100.0);
         assert_eq!(macos_monitor_overlap(point, primary, 2.0), 0.0);
-        assert_eq!(macos_monitor_overlap(point, right, 1.0), 11_000.0);
+        assert_eq!(macos_monitor_overlap(point, right, 1.0), 26_520.0);
         // 左上角在主屏，窗口主体仍在右侧副屏。
         let point = LogicalPosition::new(1380.0, 100.0);
-        assert_eq!(macos_monitor_overlap(point, primary, 2.0), 3_000.0);
-        assert_eq!(macos_monitor_overlap(point, right, 1.0), 8_000.0);
+        assert_eq!(macos_monitor_overlap(point, primary, 2.0), 4_680.0);
+        assert_eq!(macos_monitor_overlap(point, right, 1.0), 21_840.0);
         let stored = serde_json::to_vec(&saved).unwrap();
         assert_eq!(
             serde_json::from_slice::<MonitorPosition>(&stored).unwrap(),

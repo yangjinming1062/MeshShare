@@ -129,7 +129,13 @@
     {:else if terminalSlot}
       <span class="device-action-spacer" aria-hidden="true"></span>
     {/if}
-    <button type="button" class="btn btn-send btn-sm" title="发送文件" on:click={onSend}>
+    <button
+      type="button"
+      id={session ? 'mobile-session-' + session.session_id : undefined}
+      class="btn btn-send btn-sm"
+      title="发送文件"
+      on:click={onSend}
+    >
       <Icon name="send" size={13} />
       发送文件
     </button>
@@ -143,3 +149,7 @@
     <div class="drop-hint" aria-hidden="true">松开即可发送</div>
   {/if}
 </li>
+
+<style>
+  .btn-send[id]:focus { outline: 2px solid var(--accent, #6b9bff); outline-offset: 1px; }
+</style>

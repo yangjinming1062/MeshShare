@@ -109,6 +109,13 @@ pub struct PeerInfo {
     pub metrics_stale: bool,
 }
 
+impl PeerInfo {
+    pub(crate) fn metrics_are_stale(&self, now: i64) -> bool {
+        self.metrics_received_at_ms
+            .is_some_and(|received_at| now.saturating_sub(received_at) > METRICS_STALE_AFTER_MS)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GpuMemoryKind {

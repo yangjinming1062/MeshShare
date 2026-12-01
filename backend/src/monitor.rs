@@ -17,15 +17,19 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-#[cfg(target_os = "windows")]
 use tauri::Emitter;
 use tauri::{AppHandle, Manager};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 const FAILURE_GRACE: Duration = Duration::from_secs(2);
 
+#[path = "monitor/devices.rs"]
+pub(crate) mod devices;
 #[path = "monitor/geometry.rs"]
 mod geometry;
+#[path = "monitor/layout.rs"]
+pub(crate) mod layout;
+use devices::MonitorDevices;
 pub(crate) use geometry::{visible_fullscreen, Rect, Target, Window};
 
 struct FullscreenState {
@@ -88,6 +92,10 @@ struct Presentation {
     applied: Option<(bool, bool)>,
     detection_error: Option<String>,
     window_error: Option<String>,
+    height: Option<i32>,
+    devices: Option<Arc<MonitorDevices>>,
+    #[cfg(not(target_os = "linux"))]
+    placement: Option<layout::MonitorPlacement>,
     #[cfg(target_os = "windows")]
     unlock: monitor_unlock::Listener,
     #[cfg(target_os = "windows")]
@@ -97,12 +105,36 @@ struct Presentation {
 #[derive(Default)]
 pub(crate) struct Controller(Mutex<Presentation>);
 
+impl Controller {
+    pub(crate) fn devices(&self) -> Option<Arc<MonitorDevices>> {
+        self.0.lock().devices.clone()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn save_moved_position(
+        &self,
+        window: &tauri::WebviewWindow,
+        runtime: &NodeRuntime,
+        position: (i32, i32),
+    ) -> Result<()> {
+        if let Some(placement) = self.0.lock().placement.as_mut() {
+            monitor_window::save_window_position(window, runtime, placement, Some(position))?;
+        }
+        Ok(())
+    }
+}
+
 impl Presentation {
     fn reset_placement(&mut self) {
         #[cfg(target_os = "windows")]
         self.stop_unlock();
         self.applied = None;
         self.target = None;
+        self.height = None;
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.placement = None;
+        }
         self.fullscreen = FullscreenState::default();
     }
 
@@ -206,12 +238,15 @@ fn reconcile(app: &AppHandle, reapply: bool) {
     #[cfg(not(target_os = "windows"))]
     let visible = node.monitor_visible();
     if !visible {
+        #[cfg(not(target_os = "linux"))]
+        let placement = state.placement.take();
         state.reset_placement();
+        state.devices = None;
         if let Some(window) = monitor_window::get(app) {
             #[cfg(target_os = "linux")]
             monitor_window::release_window(&window, &node);
             #[cfg(not(target_os = "linux"))]
-            if let Err(error) = monitor_window::release_window(&window, &node) {
+            if let Err(error) = monitor_window::release_window(&window, &node, placement) {
                 let _ = window.hide();
                 eprintln!("释放悬浮条窗口失败：{error:#}");
             }
@@ -230,7 +265,9 @@ fn reconcile(app: &AppHandle, reapply: bool) {
     let desired = state.fullscreen.presentation(visible, locked);
     #[cfg(target_os = "linux")]
     if desired.0 {
-        monitor_window::refresh(&window, &node);
+        if let Some(devices) = &state.devices {
+            monitor_window::refresh(&window, &node, devices, locked);
+        }
     }
     if reapply {
         state.applied = None;
@@ -244,6 +281,10 @@ fn reconcile(app: &AppHandle, reapply: bool) {
         );
         if result.is_ok() {
             state.applied = Some(desired);
+            #[cfg(not(target_os = "linux"))]
+            if desired.0 {
+                notify_view_changed(app);
+            }
         }
         log_change(
             &mut state.window_error,
@@ -274,9 +315,6 @@ fn unlock_if_current(app: &AppHandle, revision: u64) -> Result<()> {
         && node.unlock_monitor_if_current(revision)?
     {
         refresh(app).map_err(anyhow::Error::msg)?;
-        if let Err(error) = app.emit_to("main", "monitor-lock-changed", ()) {
-            eprintln!("通知主窗口刷新悬浮条设置失败：{error}");
-        }
     }
     Ok(())
 }
@@ -288,7 +326,17 @@ pub(crate) fn refresh(app: &AppHandle) -> Result<(), String> {
     app.run_on_main_thread(move || reconcile(&handle, reapply))
         .map_err(|error| error.to_string())?;
     crate::sync_tray_labels(app);
+    if let Err(error) = app.emit_to("main", "monitor-lock-changed", ()) {
+        eprintln!("通知主窗口刷新悬浮条设置失败：{error}");
+    }
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn notify_view_changed(app: &AppHandle) {
+    if let Err(error) = app.emit_to("monitor", "monitor-view-changed", ()) {
+        eprintln!("通知悬浮条刷新失败：{error}");
+    }
 }
 
 /// 每轮只允许一个主线程回调在途，主线程忙时不积累过期采样或显隐命令。
@@ -315,46 +363,86 @@ fn on_main<T: Send + 'static>(
     }
 }
 
-fn capture(app: &AppHandle, restore_position: bool) -> Result<Option<Target>> {
+fn prepare_sample(app: &AppHandle, devices: Arc<MonitorDevices>) -> Result<Option<Target>> {
     let Some(window) = monitor_window::get(app) else {
         return Ok(None);
     };
+    let controller = app.state::<Controller>();
+    let height = layout::monitor_height(devices.peers.len());
+    let mut state = controller.0.lock();
     #[cfg(target_os = "windows")]
-    if restore_position && platform::needs_repositioning(&window)? {
-        let controller = app
-            .try_state::<Controller>()
-            .context("悬浮条控制器不存在")?;
-        let node = app
-            .try_state::<Arc<NodeRuntime>>()
-            .context("本机节点不存在")?;
+    if platform::needs_repositioning(&window)? {
+        let node = app.state::<Arc<NodeRuntime>>();
         // 重新定位后，即使仍是同一块屏幕，也要重新检测后再显示。
-        controller.0.lock().reset_placement();
-        monitor_window::position_monitor_window(&window, &node).context("恢复悬浮条位置")?;
+        state.reset_placement();
+        state.placement = Some(
+            monitor_window::position_monitor_window(&window, &node, height)
+                .context("恢复悬浮条位置")?,
+        );
+        state.height = Some(height);
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = restore_position;
+    if state.height != Some(height) {
+        let node = app.state::<Arc<NodeRuntime>>();
+        #[cfg(target_os = "linux")]
+        monitor_window::resize(&window, &node, height);
+        #[cfg(not(target_os = "linux"))]
+        if let Some(placement) = state.placement.as_mut() {
+            monitor_window::resize(&window, &node, placement, height)?;
+        } else {
+            state.placement = Some(monitor_window::position_monitor_window(
+                &window, &node, height,
+            )?);
+        }
+        state.height = Some(height);
+    }
+    let changed = state.devices.as_deref() != Some(devices.as_ref());
+    if changed {
+        state.devices = Some(devices);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let notify = changed && state.applied.is_some_and(|(visible, _)| visible);
+    drop(state);
+    #[cfg(not(target_os = "linux"))]
+    if notify {
+        notify_view_changed(app);
+    }
     platform::capture(&window)
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_window(app: &AppHandle, runtime: &NodeRuntime) -> Result<()> {
-    on_main(app, runtime, monitor_window::ensure_window)
+fn ensure_window(app: &AppHandle, runtime: &NodeRuntime, height: i32) -> Result<()> {
+    on_main(app, runtime, move |app| {
+        if monitor_window::ensure_window(app, height) {
+            let controller = app.state::<Controller>();
+            let mut state = controller.0.lock();
+            state.reset_placement();
+            state.height = Some(height);
+        }
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn ensure_window(app: &AppHandle, runtime: &NodeRuntime) -> Result<()> {
+fn ensure_window(app: &AppHandle, runtime: &NodeRuntime, height: i32) -> Result<()> {
     if monitor_window::get(app).is_some() {
         return Ok(());
     }
     // 从检测线程创建窗口，让主线程继续处理原生 WebView 的初始化消息。
     crate::desktop::create_window(app, "monitor")?;
-    on_main(app, runtime, |app| {
+    on_main(app, runtime, move |app| {
         let node = app.state::<Arc<NodeRuntime>>();
         if !node.monitor_visible() {
             reconcile(app, false);
         } else if let Some(window) = monitor_window::get(app) {
-            app.state::<Controller>().0.lock().reset_placement();
-            monitor_window::initialize(&window, &node);
+            let controller = app.state::<Controller>();
+            let mut state = controller.0.lock();
+            state.reset_placement();
+            match monitor_window::position_monitor_window(&window, &node, height) {
+                Ok(placement) => {
+                    state.placement = Some(placement);
+                    state.height = Some(height);
+                }
+                Err(error) => eprintln!("设置悬浮条初始尺寸和位置失败：{error:#}"),
+            }
         }
     })
 }
@@ -371,7 +459,9 @@ pub(crate) fn start(app: AppHandle, runtime: Arc<NodeRuntime>) -> Result<()> {
                     std::thread::sleep(SAMPLE_INTERVAL);
                     continue;
                 }
-                let creation = ensure_window(&app, &runtime);
+                let devices = Arc::new(MonitorDevices::read(&runtime));
+                let creation =
+                    ensure_window(&app, &runtime, layout::monitor_height(devices.peers.len()));
                 let failed = creation.is_err();
                 log_change(
                     &mut creation_error,
@@ -382,15 +472,16 @@ pub(crate) fn start(app: AppHandle, runtime: Arc<NodeRuntime>) -> Result<()> {
                     std::thread::sleep(SAMPLE_INTERVAL);
                     continue;
                 }
-                let captured = match on_main(&app, &runtime, |app| capture(app, true)) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        if !runtime.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-                            eprintln!("悬浮条检测任务停止：{error:#}");
+                let captured =
+                    match on_main(&app, &runtime, move |app| prepare_sample(app, devices)) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            if !runtime.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                                eprintln!("悬浮条检测任务停止：{error:#}");
+                            }
+                            break;
                         }
-                        break;
-                    }
-                };
+                    };
                 let target = captured.as_ref().ok().copied().flatten();
                 let result = captured
                     .and_then(|target| match target {
@@ -403,7 +494,8 @@ pub(crate) fn start(app: AppHandle, runtime: Arc<NodeRuntime>) -> Result<()> {
                         return;
                     };
                     // 拖到另一屏或改变显示布局时，不能应用旧屏幕的检测结果。
-                    let current = capture(app, false).ok().flatten();
+                    let current = monitor_window::get(app)
+                        .and_then(|window| platform::capture(&window).ok().flatten());
                     let mut state = controller.0.lock();
                     if !state.observe_sample(target, current, result, Instant::now()) {
                         return;
