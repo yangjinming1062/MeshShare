@@ -15,6 +15,8 @@
 
 从目标桌面的磁盘发送文件前，需在目标电脑本机开启「远程文件访问」。接收目录可手动输入目标设备上的绝对路径，开启远程文件访问后也可直接浏览。目录读取失败时，可以点击「重试」。地址被其他节点使用时，远程操作会暂停，找到原节点后恢复。
 
+Android App 和浏览器临时加入页的「在线设备」每行显示一台设备及其 CPU、GPU、内存和显存使用率。点按行主体可查看完整地址、端口和网速，一次展开一台。行末的纸飞机按钮直接打开文件选择器。网页宽屏还可通过行内的「文件夹」选择目录发送。
+
 ## Linux-headless 版
 
 下载 `meshshare-headless_版本_amd64.deb`。安装包在 Ubuntu 22.04 amd64 上构建，需要 systemd 249 或更高版本，其他依赖由包管理器检查。[GitHub Releases](https://github.com/yangjinming1062/MeshShare/releases/latest)
@@ -40,7 +42,7 @@ sudo apt install ./meshshare-headless_*_amd64.deb
 
 ## 桌面终端
 
-桌面可从页头打开本机终端。桌面和 Android App 可从在线设备的终端按钮连接桌面或 Linux-headless 版。桌面和 Linux-headless 节点接受同一局域网或 Tailscale 中已连接的原生设备，命令以目标系统账户执行。
+桌面可从页头打开本机终端。连接桌面或 Linux-headless 版时，桌面可直接点按在线设备的终端按钮，Android App 可在设备详情中点按「打开终端」。桌面和 Linux-headless 节点接受同一局域网或 Tailscale 中已连接的原生设备，命令以目标系统账户执行。
 
 以标签上的「本机」或目标节点名确认命令执行位置。每个标签从目标账户的主目录打开独立 shell，Windows 使用 Windows PowerShell。Android 支持软键盘及 Ctrl+C、Tab、Esc 快捷键，返回设备列表后可从页首回到终端。关闭标签会结束该会话，断线后可查看已显示的输出，重新连接时会打开新 shell。
 

@@ -408,7 +408,6 @@ html[data-shell="web"] .clip-history-clear { min-height: 44px; }
   --phone-fs-xs: 11px;
   --phone-fs-sm: 12px;
   --phone-fs-md: 14px;
-  --phone-fs-metric: 15px;
   --phone-fs-lg: 16px;
   --phone-fs-xl: 20px;
 }
@@ -460,21 +459,37 @@ html[data-shell="android"] {
 .inbox-actions .btn-primary { flex: 1; }
 .inbox-more { font-size: 12px; line-height: 1.45; }
 
-.device-card { position: relative; display: grid; gap: 8px; padding: 10px 12px 10px 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); }
-.device-card::before { content: ""; position: absolute; left: 0; top: 12px; bottom: 12px; width: 2px; border-radius: 2px; background: var(--line-strong); transition: background 160ms var(--ease), box-shadow 160ms var(--ease); }
-.device-card:hover::before, .device-card:active::before, .device-card:focus-within::before { background: var(--primary); }
-.device-card[data-link="active"]::before { background: var(--positive); box-shadow: 0 0 0 3px var(--positive-glow); animation: link-pulse 1.8s var(--ease) infinite; }
-.device-card-id { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
-.device-card-id .device-identity { flex: 1 1 156px; }
-.device-metrics-lines { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; min-width: 0; }
-.metric-item { display: grid; gap: 2px; min-width: 0; }
-.metric-label { color: var(--muted); font-size: var(--phone-fs-xs); font-weight: 600; }
-.metric-item b { color: var(--ink); font-family: var(--font-data); font-size: var(--phone-fs-metric); font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.metric-item--wide { grid-column: 1 / -1; }
-.metric-item--wide .metric-label { font-size: var(--phone-fs-sm); }
-.metric-net { display: flex; flex-wrap: wrap; gap: 2px 10px; }
-.device-card .device-actions { margin-left: auto; flex: 0 0 auto; }
-.phone-folder { display: none; }
+.phone-devices {
+  --phone-device-gap: 6px;
+  --phone-device-caret-size: 10px;
+  --phone-device-send-size: 44px;
+  --phone-device-folder-width: 80px;
+  --phone-device-folder-space: 0px;
+  gap: 0;
+  min-width: 0;
+  padding-bottom: 6px;
+}
+.phone-devices .phone-card-head { margin-bottom: 7px; }
+.phone-devices h2 { line-height: 1.25; }
+.phone-device-metrics { display: grid; grid-template-columns: repeat(4, 24px); gap: 4px; text-align: center; }
+.phone-device-metrics > :nth-child(1) { --phone-device-metric-color: var(--primary); }
+.phone-device-metrics > :nth-child(2) { --phone-device-metric-color: #7b46d6; }
+.phone-device-metrics > :nth-child(3) { --phone-device-metric-color: #0b7d61; }
+.phone-device-metrics > :nth-child(4) { --phone-device-metric-color: #a4610a; }
+.phone-device-legend {
+  justify-self: end;
+  margin: 0 calc(var(--phone-device-send-size) + var(--phone-device-caret-size) + 2 * var(--phone-device-gap) + var(--phone-device-folder-space)) 3px 0;
+  font-size: 9.5px;
+  line-height: 12px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  white-space: nowrap;
+}
+.phone-device-legend > span { color: var(--phone-device-metric-color); }
+.phone-device-list { min-width: 0; margin: 0; padding: 0; list-style: none; }
+.phone-device-empty { padding: 14px 6px 10px; text-align: center; }
+.phone-device-empty strong { display: block; color: var(--ink-2); font-size: 12.5px; font-weight: 650; }
+.phone-device-empty p { margin-top: 3px; color: var(--muted); font-size: 11.5px; line-height: 1.6; }
 
 .transfer-card { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 8px 10px; padding: 10px; border-radius: var(--r-sm); background: var(--surface-2); }
 .transfer-card .transfer-progress { grid-column: 1 / -1; }
@@ -497,7 +512,10 @@ html[data-shell="android"] {
 }
 
 @media (min-width: 1080px) {
-  .phone-folder { display: inline-flex; }
+  .phone-devices--web {
+    --phone-device-folder-display: flex;
+    --phone-device-folder-space: calc(var(--phone-device-folder-width) + var(--phone-device-gap));
+  }
 }
 
 .phone-shell .btn { height: auto; min-height: 44px; padding: 0 16px; font-size: var(--phone-fs-md); border-radius: 12px; }

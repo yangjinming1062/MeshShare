@@ -1,4 +1,4 @@
-import type { ClipboardHistoryItem, ClipboardHistorySettings, DiskMetrics, HardwareMetrics, LoadAverage, PeerInfo, TransferHistoryEntry, TransferPrepare, TransferProgress, TransferStatus, UpdateFrequency, UpdateStatus } from './types';
+import type { ClipboardHistoryItem, ClipboardHistorySettings, DiskMetrics, HardwareMetrics, LoadAverage, TransferHistoryEntry, TransferPrepare, TransferProgress, TransferStatus, UpdateFrequency, UpdateStatus } from './types';
 
 const METRICS_STALE_AFTER_MS = 5_000;
 
@@ -90,16 +90,6 @@ export function gpuMemoryPercent(value: HardwareMetrics | null | undefined): num
 
 export function isMetricsStale(value: HardwareMetrics | null | undefined): boolean {
   return value != null && Date.now() - value.sampled_at_ms > METRICS_STALE_AFTER_MS;
-}
-
-export function peerSummary(peer: PeerInfo): string {
-  if (peer.metrics_stale) return '指标已过期';
-  const value = peer.metrics;
-  if (!value) return '指标采集中';
-  return 'CPU ' + formatPercent(value.cpu_usage_percent)
-    + ' · 内存 ' + formatPercent(memoryPercent(value))
-    + ' · ↓ ' + formatRate(value.network_down_bytes_per_sec)
-    + ' ↑ ' + formatRate(value.network_up_bytes_per_sec);
 }
 
 export function formatTime(value: number | undefined): string {

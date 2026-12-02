@@ -9,16 +9,12 @@
   import AndroidUpdatePanel from './AndroidUpdatePanel.svelte';
   import ClipboardImage from './ClipboardImage.svelte';
   import { clipboardPreviewPath } from '../api';
-  import DeviceIdentity from './DeviceIdentity.svelte';
   import Icon from './Icon.svelte';
+  import MobileDeviceRow, { mobileDeviceMetricLabels } from './MobileDeviceRow.svelte';
   import {
-    formatPercent,
     formatRate,
     formatSize,
     formatTime,
-    gpuUtilization,
-    memoryPercent,
-    peerSummary,
     platformLabel,
     transferItemKey,
     transferItemsLabel,
@@ -70,9 +66,11 @@
   export let onChooseDirectory: () => void = () => {};
   export let onOpenHistory: () => void = () => {};
 
+  const pageOrigin = typeof window === 'undefined' ? undefined : window.location.origin;
   let terminalWorkspace: TerminalWorkspace;
   let terminalVisible = false;
   let terminalCount = 0;
+  let expandedPeerId: string | null = null;
   let transfersOpen = false;
   let transfersAutoOpened = false;
   let transferLog: HTMLElement | null = null;
@@ -80,6 +78,8 @@
   let highlightedHistory: TransferHistoryEntry | null = null;
   let highlightTimer: number | undefined;
 
+  $: accessNodeId = mode === 'web' ? node?.node_id : undefined;
+  $: if (expandedPeerId !== null && !peers.some((peer) => peer.node_id === expandedPeerId)) expandedPeerId = null;
   $: pending = transfers
     .filter((transfer) => transfer.status === 'waiting' && transfer.direction !== 'send')
     .sort((left, right) => (left.offer?.created_at_ms ?? 0) - (right.offer?.created_at_ms ?? 0));
@@ -138,16 +138,6 @@
       ?.querySelector<HTMLElement>('[data-transfer-id="' + CSS.escape(entry.transfer_id) + '"]')
       ?.scrollIntoView({ block: 'nearest' });
     highlightTimer = window.setTimeout(clearHistoryHighlight, 2400);
-  }
-
-
-  /** 浏览器页面把接入节点也列成目标，本机卡片用页面已取到的指标。 */
-  function peerMetrics(peer: PeerInfo): HardwareMetrics | null {
-    return peer.metrics ?? (peer.node_id === node?.node_id ? metrics : null);
-  }
-
-  function gpuValue(peer: PeerInfo): number | undefined {
-    return gpuUtilization(peerMetrics(peer));
   }
 
   function downloaded(transfer: PhoneTransfer, item: TransferItem): boolean {
@@ -351,57 +341,39 @@
     {/if}
   </section>
 
-  <section class="phone-card">
+  <section class="phone-card phone-devices" class:phone-devices--web={mode === 'web'} aria-labelledby="phone-devices-heading">
     <div class="phone-card-head">
-      <h2>在线设备</h2>
+      <h2 id="phone-devices-heading">在线设备</h2>
       <span class="chip">{peers.length}</span>
     </div>
-    <ul class="phone-list" role="list">
-      {#each peers as peer (peer.node_id)}
-        <li class="device-card" data-link={linkPeers.has(peer.node_id) ? 'active' : undefined}>
-          <div class="device-card-id">
-            <div class="device-identity"><DeviceIdentity {peer} name={peer.node_name} /></div>
-            <div class="device-actions">
-              {#if mode === 'android' && canOpenTerminal(peer)}
-                <button type="button" class="btn-icon" aria-label={'打开 ' + peer.node_name + ' 的终端'} on:click={() => terminalWorkspace.openSession({ peerId: peer.node_id, name: peer.node_name })}><Icon name="terminal" size={18} /></button>
-              {/if}
-              <button type="button" class="btn btn-primary" on:click={() => onSendFile(peer)}>
-                <Icon name="send" size={14} />
-                发送文件
-              </button>
-              {#if mode === 'web'}
-                <button type="button" class="btn phone-folder" aria-label={'向 ' + peer.node_name + ' 发送文件夹'} on:click={() => onSendFolder(peer)}>
-                  <Icon name="folder" size={14} />
-                  文件夹
-                </button>
-              {/if}
-            </div>
-          </div>
-          <div class="device-metrics-lines" title={peer.node_id === node?.node_id ? '本机节点' : peerSummary(peer)}>
-            {#if peer.metrics_stale}
-              <div class="metric-item metric-item--wide"><span class="metric-label">指标已过期</span></div>
-            {:else if peerMetrics(peer)}
-              <div class="metric-item"><span class="metric-label">CPU</span><b>{formatPercent(peerMetrics(peer)?.cpu_usage_percent)}</b></div>
-              <div class="metric-item"><span class="metric-label">内存</span><b>{formatPercent(memoryPercent(peerMetrics(peer)))}</b></div>
-              <div class="metric-item metric-item--net">
-                <span class="metric-label">网络</span>
-                <span class="metric-net">
-                  <b>↓ {formatRate(peerMetrics(peer)?.network_down_bytes_per_sec)}</b>
-                  <b>↑ {formatRate(peerMetrics(peer)?.network_up_bytes_per_sec)}</b>
-                </span>
-              </div>
-              {#if gpuValue(peer) !== undefined}
-                <div class="metric-item"><span class="metric-label">GPU</span><b>{formatPercent(gpuValue(peer))}</b></div>
-              {/if}
-            {:else}
-              <div class="metric-item metric-item--wide"><span class="metric-label">指标采集中</span></div>
-            {/if}
-          </div>
-        </li>
-      {:else}
-        <li class="empty">暂时没有可发送的目标。启动另一台 MeshShare，或让更多设备通过「浏览器访问」加入。</li>
-      {/each}
-    </ul>
+    {#if peers.length}
+      <div class="phone-device-metrics phone-device-legend" aria-hidden="true">
+        {#each mobileDeviceMetricLabels as label (label)}<span>{label}</span>{/each}
+      </div>
+      <ul class="phone-device-list" role="list">
+        {#each peers as peer (peer.node_id)}
+          {@const access = peer.node_id === accessNodeId}
+          <MobileDeviceRow
+            {peer}
+            {access}
+            accessOrigin={access ? pageOrigin : undefined}
+            metrics={peer.metrics ?? (access ? metrics : null)}
+            transferring={linkPeers.has(peer.node_id)}
+            expanded={expandedPeerId === peer.node_id}
+            onToggle={() => (expandedPeerId = expandedPeerId === peer.node_id ? null : peer.node_id)}
+            onSend={() => onSendFile(peer)}
+            onSendFolder={mode === 'web' ? () => onSendFolder(peer) : null}
+            onTerminal={mode === 'android' && canOpenTerminal(peer)
+              ? () => terminalWorkspace.openSession({ peerId: peer.node_id, name: peer.node_name }) : null}
+          />
+        {/each}
+      </ul>
+    {:else}
+      <div class="phone-device-empty">
+        <strong>还没有其它设备</strong>
+        <p>在另一台设备打开 MeshShare，或从桌面版打开「浏览器访问」加入。</p>
+      </div>
+    {/if}
   </section>
 
   <section class="phone-card">
