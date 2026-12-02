@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { formatMemory, formatPercent, formatRate, gpuUtilization, isMetricsStale, memoryPercent } from '../format';
+  import { formatMemory, formatPercent, formatRate, isMetricsStale } from '../format';
+  import { summarizeHardware } from '../hardwareMetrics';
   import type { HardwareMetrics } from '../types';
+  import HardwareBars from './HardwareBars.svelte';
 
   export let remote = false;
   export let showMonitorControls = true;
@@ -13,37 +15,22 @@
   export let onToggleVisible: () => void = () => {};
 
   $: stale = isMetricsStale(metrics);
-  $: displayMetrics = stale ? null : metrics;
-  $: gpus = displayMetrics?.gpus ?? [];
-  $: shownGpus = gpus.slice(0, 2);
-  $: moreGpus = Math.max(0, gpus.length - shownGpus.length);
-  $: cpuPercent = displayMetrics?.cpu_usage_percent;
-  $: memoryUsedPercent = memoryPercent(displayMetrics);
-  $: gpuUsedPercent = gpuUtilization(displayMetrics);
-  $: cpuBar = bar(cpuPercent);
-  $: memoryBar = bar(memoryUsedPercent);
-  $: gpuBar = bar(gpuUsedPercent);
-  $: memoryCaption = stale
+  $: gpus = metrics?.gpus ?? [];
+  $: ({ percentages, vramGpu } = summarizeHardware(metrics));
+  $: gpuCaption = gpus.length > 1
+    ? gpus.length + ' 个 GPU'
+    : gpus[0]?.name ?? (metrics ? '未检测到可读指标' : '—');
+  $: memoryCaption = metrics?.memory_used_bytes == null && metrics?.memory_total_bytes == null
     ? '—'
     : formatMemory(metrics?.memory_used_bytes) + ' / ' + formatMemory(metrics?.memory_total_bytes);
-  $: singleGpu = gpus.length === 1 ? gpus[0] : null;
-  $: gpuCaption = stale
-    ? '—'
-    : singleGpu
-      ? (singleGpu.memory_used_bytes != null && singleGpu.memory_total_bytes != null
-        ? formatMemory(singleGpu.memory_used_bytes) + ' / ' + formatMemory(singleGpu.memory_total_bytes) + ' 显存'
-        : '显存不可读')
-      : gpus.length > 1
-        ? gpus.length + ' 个 GPU'
-        : '未检测到可读指标';
-
-  function bar(value: number | undefined): number | undefined {
-    if (value === undefined) return undefined;
-    return Math.max(0, Math.min(1, value / 100));
-  }
+  $: vramCaption = vramGpu
+    ? formatMemory(vramGpu.memory_used_bytes) + ' / ' + formatMemory(vramGpu.memory_total_bytes)
+    : gpus.length > 0 && gpus.every((gpu) => gpu.memory_kind === 'unified')
+      ? '统一内存'
+      : metrics ? '显存不可读' : '—';
 </script>
 
-<section class="surface area-hardware">
+<section class="surface area-hardware" data-stale={stale || undefined}>
   <div class="surface-head">
     <div class="surface-title">
       <h2>{remote ? '目标硬件' : '本机硬件'}</h2>
@@ -70,48 +57,60 @@
     {/if}
   </div>
   <div class="surface-body">
-    {#if stale}
-      <p class="metrics-note">指标已过期，等待最新快照。</p>
+    {#if stale || !metrics}
+      <p class="hw-note" class:hw-note--warning={stale}>{stale ? '指标已过期，等待最新快照。' : '指标采集中。'}</p>
     {/if}
-    <div class="hw-grid">
-        <div class="hw-tile">
-          <span class="hw-label">CPU</span>
-          <strong class="hw-value">{formatPercent(cpuPercent)}</strong>
-          {#if cpuBar !== undefined}<span class="hw-meter" aria-hidden="true"><span style="--p:{cpuBar}"></span></span>{/if}
-          <span class="hw-caption">系统总使用率</span>
-        </div>
-        <div class="hw-tile">
-          <span class="hw-label">内存</span>
-          <strong class="hw-value">{formatPercent(memoryUsedPercent)}</strong>
-          {#if memoryBar !== undefined}<span class="hw-meter" aria-hidden="true"><span style="--p:{memoryBar}"></span></span>{/if}
-          <span class="hw-caption">{memoryCaption}</span>
-        </div>
-        <div class="hw-tile">
-          <span class="hw-label">GPU</span>
-          <strong class="hw-value">{formatPercent(gpuUsedPercent)}</strong>
-          {#if gpuBar !== undefined}<span class="hw-meter" aria-hidden="true"><span style="--p:{gpuBar}"></span></span>{/if}
-          <span class="hw-caption">{gpuCaption}</span>
-        </div>
-        <div class="hw-tile">
-          <span class="hw-label">网络</span>
-          <strong class="hw-value">↓ {formatRate(displayMetrics?.network_down_bytes_per_sec)}</strong>
-          <span class="hw-caption">↑ {formatRate(displayMetrics?.network_up_bytes_per_sec)}</span>
-          <span class="hw-caption">实时速率</span>
-        </div>
+    <HardwareBars
+      {percentages}
+      captions={['系统总使用率', gpuCaption, memoryCaption, vramCaption]}
+      layout="panel"
+      {stale}
+    />
+    <div class="hw-network">
+      <span>网络</span>
+      <span class="hw-network-down"><span aria-hidden="true">↓</span><span class="sr-only">下载</span> {formatRate(metrics?.network_down_bytes_per_sec)}</span>
+      <span class="hw-network-up"><span aria-hidden="true">↑</span><span class="sr-only">上传</span> {formatRate(metrics?.network_up_bytes_per_sec)}</span>
     </div>
     {#if gpus.length > 1}
       <div class="hw-gpus">
-        {#each shownGpus as gpu, index (gpu.name + index)}
+        {#each gpus.slice(0, 2) as gpu, index (gpu.name + index)}
           <div class="hw-gpu" title={gpu.unavailable_reason}>
             <strong title={gpu.name}>{gpu.name}</strong>
             <span>{formatPercent(gpu.utilization_percent)}</span>
             <span>{formatMemory(gpu.memory_used_bytes)} / {formatMemory(gpu.memory_total_bytes)}</span>
           </div>
         {/each}
-        {#if moreGpus}
-          <span class="hw-more">还有 {moreGpus} 个 GPU</span>
+        {#if gpus.length > 2}
+          <span class="hw-more">还有 {gpus.length - 2} 个 GPU</span>
         {/if}
       </div>
     {/if}
   </div>
 </section>
+
+<style>
+  .area-hardware {
+    --hardware-column-gap: 6px;
+    --hardware-item-gap: 3px;
+    --hardware-label-height: 14px;
+    --hardware-track-width: 14px;
+    --hardware-track-height: 40px;
+    --hardware-track-radius: 3px;
+    --hardware-value-color: var(--ink);
+    --hardware-value-font: 650 14px/1.2 var(--font-data);
+  }
+  .area-hardware :global(.hardware-bars .caption) {
+    display: -webkit-box;
+    align-self: stretch;
+    min-height: 28px;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    color: var(--muted);
+    font-size: 10.5px;
+    line-height: 14px;
+  }
+</style>

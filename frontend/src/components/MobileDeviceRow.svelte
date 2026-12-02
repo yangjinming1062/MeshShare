@@ -1,12 +1,11 @@
-<script module lang="ts">
-  export const mobileDeviceMetricLabels = ['CPU', 'GPU', '内存', '显存'] as const;
-</script>
-
 <script lang="ts">
   import { devicePlatform } from '../devicePlatform';
-  import { formatPercent, formatRate, gpuMemoryPercent, gpuUtilization, memoryPercent } from '../format';
+  import { formatRate } from '../format';
+  import { describeHardwarePercentages } from '../hardwareDisplay';
+  import { summarizeHardware } from '../hardwareMetrics';
   import { HEADLESS_CAPABILITY, peerTargetBase } from '../peers';
   import type { HardwareMetrics, PeerInfo } from '../types';
+  import HardwareBars from './HardwareBars.svelte';
   import Icon from './Icon.svelte';
 
   export let peer: PeerInfo;
@@ -32,19 +31,14 @@
   $: connection = [system, access ? '接入节点' : '', endpoint?.host || address || '—'].filter(Boolean).join(' · ');
   $: metricsStatus = peer.metrics_stale ? '指标已过期' : metrics ? '' : '指标采集中';
   $: subtitle = metricsStatus || (headless ? '无界面服务' : address || '在线');
-  $: percentages = [
-    metrics?.cpu_usage_percent,
-    gpuUtilization(metrics),
-    memoryPercent(metrics),
-    gpuMemoryPercent(metrics),
-  ].map((value) => value != null && Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : null);
+  $: ({ percentages } = summarizeHardware(metrics));
   $: description = [
     system,
     access ? '接入节点' : '',
     address,
     transferring ? '正在收发' : '',
     metricsStatus,
-    ...percentages.map((value, index) => mobileDeviceMetricLabels[index] + ' ' + (value === null ? '不可读' : formatPercent(value))),
+    ...describeHardwarePercentages(percentages),
   ].filter(Boolean).join('，');
 
   function readEndpoint(value: string | null | undefined): { address: string; host: string } | null {
@@ -77,16 +71,7 @@
       <span class="name" title={peer.node_name}>{peer.node_name}</span>
       <span class="subtitle">{access ? '接入 · ' : ''}{subtitle}</span>
     </span>
-    <span class="phone-device-metrics metrics" aria-hidden="true">
-      {#each percentages as value, index (mobileDeviceMetricLabels[index])}
-        <span class="metric" class:unavailable={value === null} class:hot={value !== null && value >= 85}>
-          <span class="track">
-            {#if value !== null}<span class="fill" style:height={value + '%'}></span>{/if}
-          </span>
-          <span class="value">{formatPercent(value)}</span>
-        </span>
-      {/each}
-    </span>
+    <HardwareBars {percentages} showLabels={false} stale={peer.metrics_stale} />
     <span class="caret" aria-hidden="true"><Icon name="chevron" size={10} /></span>
   </button>
   <div class="actions">
@@ -151,7 +136,7 @@
   .summary:active { background: var(--primary-soft); }
   .rail { height: 26px; border-radius: 2px; background: #d8dfe9; }
   .access .rail { background: linear-gradient(#4f7dff, var(--primary)); box-shadow: 0 0 0 3px rgba(47, 95, 224, .1); }
-  .stale .rail { background: #d98a1a; box-shadow: none; }
+  .stale .rail { background: var(--metric-warning); box-shadow: none; }
   .transferring .rail { background: var(--positive); box-shadow: 0 0 0 3px rgba(15, 157, 120, .16); animation: link-pulse 1.8s var(--ease) infinite; }
   .platform { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 9px; background: var(--surface-2); color: #475467; }
   .access .platform { background: #e6edff; color: var(--primary); }
@@ -163,15 +148,6 @@
   .subtitle { color: #697586; font-size: var(--phone-fs-xs); line-height: 14px; font-variant-numeric: tabular-nums; }
   .stale .subtitle { color: var(--warning-ink); font-weight: 600; }
 
-  .stale .metrics { opacity: .48; }
-  .metric { display: grid; justify-items: center; gap: 2px; }
-  .track { position: relative; width: 9px; height: 20px; overflow: hidden; border-radius: 2px; background: #eef1f6; }
-  .fill { position: absolute; inset: auto 0 0; min-height: 2px; border-radius: 2px; background: var(--phone-device-metric-color); }
-  .unavailable .track { background: transparent; box-shadow: inset 0 -1px 0 #cfd7e3; }
-  .hot .track { outline: 1px solid #d98a1a; outline-offset: -1px; }
-  .value { color: #667085; font: 10px/12px var(--font-data); letter-spacing: -.02em; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .hot .value { color: var(--warning-ink); font-weight: 650; }
-  .unavailable .value { color: #98a2b3; }
   .caret { display: grid; place-items: center; color: #98a2b3; transition: transform 160ms var(--ease); }
   .summary[aria-expanded='true'] .caret { transform: rotate(180deg); }
 
@@ -238,7 +214,7 @@
     .platform { grid-area: platform; }
     .identity { grid-area: identity; }
     .caret { grid-area: caret; }
-    .metrics { grid-area: metrics; justify-self: end; }
+    .summary > :global(.hardware-bars) { grid-area: metrics; justify-self: end; }
     .name { white-space: normal; overflow-wrap: anywhere; }
   }
 

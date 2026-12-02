@@ -10,7 +10,8 @@ const HOME: f64 = HOME_HEIGHT as f64;
 const ROW: f64 = ROW_HEIGHT as f64;
 const DIVIDER: f64 = DIVIDER_HEIGHT as f64;
 const RADIUS: i32 = include!("../../../frontend/src/monitorCornerRadius.json");
-const LABELS: [&str; 4] = ["CPU", "GPU", "内存", "显存"];
+const LABELS: [&str; 4] = include!("../../../frontend/src/hardwareMetricLabels.json");
+const LOAD_WARNING_PERCENT: f64 = include!("../../../frontend/src/hardwareLoadWarningPercent.json");
 const COLORS: [u32; 4] = [0x6b9bff, 0xb18cff, 0x35d0b0, 0xf5b64a];
 
 pub(super) const PEER_TOP: f64 = INSET + HOME + DIVIDER;
@@ -288,7 +289,7 @@ impl Painter<'_> {
                 let height = (24.0 * value / 100.0).max(2.0);
                 let y = top + 24.0 - height;
                 self.fill([x + 5.0, y, 10.0, height], 2.0, COLORS[index], alpha)?;
-                if value >= 85.0 {
+                if value >= LOAD_WARNING_PERCENT {
                     self.fill([x + 6.0, y, 8.0, 2.0], 1.0, 0xffffff, alpha)?;
                 }
             }

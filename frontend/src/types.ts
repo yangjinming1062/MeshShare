@@ -51,13 +51,20 @@ export type MobileSession = {
 
 export type MonitorTarget = { kind: 'home' } | { kind: 'peer' | 'web'; id: string };
 
+export type HardwarePercentages = readonly [
+  cpu: number | null,
+  gpu: number | null,
+  memory: number | null,
+  vram: number | null,
+];
+
 export type MonitorDevice = {
   target: MonitorTarget;
   name: string;
   platform: string;
   state: 'home' | 'online' | 'stale' | 'web';
   metrics: {
-    percentages: [number | null, number | null, number | null, number | null];
+    percentages: HardwarePercentages;
     download: number | null;
     upload: number | null;
   };

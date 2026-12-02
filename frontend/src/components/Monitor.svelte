@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { afterUpdate, onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import monitorCornerRadius from '../monitorCornerRadius.json';
@@ -25,7 +25,8 @@
   let clickTimer: number | undefined;
   $: devices = view?.devices;
   $: peerCount = devices?.peers.length ?? 0;
-  afterUpdate(updateScrollFade);
+  $: if (peerCount) void tick().then(updateScrollFade);
+  else fade = false;
 
   const viewRead = snapshotRead(async () => {
     const next = await invoke<MonitorView>('monitor_view');
@@ -65,7 +66,7 @@
   });
 
   function updateScrollFade() {
-    if (scroller) fade = scroller.scrollHeight - scroller.scrollTop > scroller.clientHeight + 1;
+    if (!stopped && scroller) fade = scroller.scrollHeight - scroller.scrollTop > scroller.clientHeight + 1;
   }
 
   function onMouseDown(event: MouseEvent) {

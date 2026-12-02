@@ -45,7 +45,7 @@
       </div>
     </div>
     <div class="surface-body">
-      <ul class="device-list" class:device-list--with-settings={hasSettingsActions} role="list">
+      <ul class="device-list" role="list">
         {#each peers as peer (peer.node_id)}
           <DeviceRow
             kind="peer"

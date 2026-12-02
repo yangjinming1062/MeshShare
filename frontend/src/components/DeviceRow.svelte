@@ -1,8 +1,10 @@
 <script lang="ts">
   import DeviceIdentity from './DeviceIdentity.svelte';
+  import HardwareBars, { compactNetworkRates } from './HardwareBars.svelte';
   import Icon from './Icon.svelte';
-  import Meter from './Meter.svelte';
-  import { formatConnectedSince, formatPercent, formatRate, formatRateCompact, gpuMemoryPercent, gpuUtilization, memoryPercent } from '../format';
+  import { formatConnectedSince, formatRate } from '../format';
+  import { describeHardwarePercentages } from '../hardwareDisplay';
+  import { summarizeHardware } from '../hardwareMetrics';
   import { peerManagementAddress } from '../peers';
   import type { MobileSession, PeerInfo } from '../types';
 
@@ -34,19 +36,16 @@
   $: metricsDescriptionId = peerKey ? 'device-metrics-' + peerKey : undefined;
   $: metrics = kind === 'mobile' ? null : (peer?.metrics ?? null);
   $: stale = kind === 'peer' && !!peer?.metrics_stale;
-  $: displayMetrics = stale ? null : metrics;
-  $: cpu = displayMetrics?.cpu_usage_percent;
-  $: gpu = gpuUtilization(displayMetrics);
-  $: upload = displayMetrics?.network_up_bytes_per_sec;
-  $: memory = memoryPercent(displayMetrics);
-  $: vram = gpuMemoryPercent(displayMetrics);
-  $: download = displayMetrics?.network_down_bytes_per_sec;
-  $: metricsSummary = displayMetrics
+  $: ({ percentages } = summarizeHardware(metrics));
+  $: upload = metrics?.network_up_bytes_per_sec;
+  $: download = metrics?.network_down_bytes_per_sec;
+  $: metricsSummary = metrics
     ? [
-        `CPU ${formatPercent(cpu)}`, `GPU ${formatPercent(gpu)}`, `上传 ${formatRate(upload)}`,
-        `内存 ${formatPercent(memory)}`, `显存 ${formatPercent(vram)}`, `下载 ${formatRate(download)}`,
+        ...(stale ? ['指标已过期'] : []),
+        ...describeHardwarePercentages(percentages),
+        `上传 ${formatRate(upload)}`, `下载 ${formatRate(download)}`,
       ].join(' · ')
-    : stale ? '指标已过期' : '指标采集中';
+    : '指标采集中';
   $: openable = kind === 'peer' && (isHome || !!peer?.addresses.length);
 
   function isInsideRow(event: DragEvent): boolean {
@@ -67,6 +66,7 @@
 <li
   class="device-row"
   class:dragging
+  class:device-row--stale={stale}
   data-link={linkActive ? 'active' : undefined}
   on:dragenter|preventDefault={handleDragEnter}
   on:dragover|preventDefault={() => onDragOver()}
@@ -83,7 +83,7 @@
     title={isHome ? '返回本机' : openable ? '进入 ' + name : name}
     on:click|stopPropagation={onOpen}
   >
-    <DeviceIdentity {name} {peer} {browserSource} {isHome} {preferredAddress} descriptionId={identityDescriptionId} />
+    <DeviceIdentity {name} {peer} {browserSource} {isHome} {preferredAddress} metricsStale={stale} descriptionId={identityDescriptionId} />
   </button>
   {#if kind === 'mobile'}
     <div class="device-metrics device-metrics--mobile">
@@ -99,17 +99,9 @@
       title={metricsSummary}
       on:click={onDetails}
     >
-      {#if displayMetrics}
-        <Meter label="CPU" value={formatPercent(cpu)} percent={cpu} />
-        <Meter label="GPU" value={formatPercent(gpu)} percent={gpu} />
-        <Meter label="↑" value={formatRateCompact(upload)} />
-        <Meter label="内存" value={formatPercent(memory)} percent={memory} />
-        <Meter label="显存" value={formatPercent(vram)} percent={vram} />
-        <Meter label="↓" value={formatRateCompact(download)} />
-        <span id={metricsDescriptionId} hidden>{metricsSummary}</span>
-      {:else}
-        <span id={metricsDescriptionId} class="device-metrics-empty" data-stale={stale}>{metricsSummary}</span>
-      {/if}
+      <HardwareBars {percentages} {stale} />
+      {@render compactNetworkRates({ upload, download, stale, placeholder: metrics ? '' : '采集中' })}
+      <span id={metricsDescriptionId} hidden>{metricsSummary}</span>
     </button>
   {/if}
   <div class="device-actions">

@@ -9,8 +9,9 @@
   import AndroidUpdatePanel from './AndroidUpdatePanel.svelte';
   import ClipboardImage from './ClipboardImage.svelte';
   import { clipboardPreviewPath } from '../api';
+  import HardwareBars from './HardwareBars.svelte';
   import Icon from './Icon.svelte';
-  import MobileDeviceRow, { mobileDeviceMetricLabels } from './MobileDeviceRow.svelte';
+  import MobileDeviceRow from './MobileDeviceRow.svelte';
   import {
     formatRate,
     formatSize,
@@ -347,8 +348,8 @@
       <span class="chip">{peers.length}</span>
     </div>
     {#if peers.length}
-      <div class="phone-device-metrics phone-device-legend" aria-hidden="true">
-        {#each mobileDeviceMetricLabels as label (label)}<span>{label}</span>{/each}
+      <div class="phone-device-legend">
+        <HardwareBars />
       </div>
       <ul class="phone-device-list" role="list">
         {#each peers as peer (peer.node_id)}

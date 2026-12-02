@@ -71,21 +71,8 @@ export function diskUsedPercent(value: DiskMetrics | null | undefined): number |
 
 export function memoryPercent(value: Pick<HardwareMetrics, 'memory_used_bytes' | 'memory_total_bytes'> | null | undefined): number | undefined {
   if (value?.memory_used_bytes == null || value.memory_total_bytes == null) return undefined;
-  if (value.memory_total_bytes <= 0) return undefined;
+  if (value.memory_total_bytes <= 0 || !Number.isFinite(value.memory_total_bytes) || !Number.isFinite(value.memory_used_bytes)) return undefined;
   return value.memory_used_bytes / value.memory_total_bytes * 100;
-}
-
-export function gpuUtilization(value: HardwareMetrics | null | undefined): number | undefined {
-  const values = (value?.gpus ?? []).map((gpu) => gpu.utilization_percent).filter((item): item is number => item != null);
-  return values.length ? Math.max(...values) : undefined;
-}
-
-export function gpuMemoryPercent(value: HardwareMetrics | null | undefined): number | undefined {
-  const values = (value?.gpus ?? [])
-    .filter((gpu) => gpu.memory_kind === 'dedicated')
-    .map(memoryPercent)
-    .filter((item): item is number => item != null);
-  return values.length ? Math.max(...values) : undefined;
 }
 
 export function isMetricsStale(value: HardwareMetrics | null | undefined): boolean {

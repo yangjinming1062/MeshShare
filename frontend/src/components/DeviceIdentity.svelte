@@ -9,6 +9,7 @@
   export let browserSource: string | undefined = undefined;
   export let isHome = false;
   export let preferredAddress = '';
+  export let metricsStale = false;
   export let descriptionId: string | undefined = undefined;
 
   $: browser = browserSource !== undefined;
@@ -22,7 +23,10 @@
 
 <span class="device-icon" aria-hidden="true"><Icon name={platform.icon} size={18} /></span>
 <span class="device-id">
-  <strong title={name}>{name}</strong>
+  <span class="device-name">
+    <strong title={name}>{name}</strong>
+    {#if metricsStale}<span class="device-metrics-stale" aria-hidden="true">过期</span>{/if}
+  </span>
   <span id={descriptionId} class="device-meta" class:device-meta--preferred={!!preferredAddress} title={meta}>
     <span class="device-platform">{platformText}</span>
     {#if address}<span class="device-address">{preferredAddress ? address : '· ' + address}</span>{/if}
