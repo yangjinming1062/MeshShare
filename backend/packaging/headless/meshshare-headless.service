@@ -13,7 +13,7 @@ RuntimeDirectory=meshshare-headless
 RuntimeDirectoryMode=0755
 WorkingDirectory=/var/lib/meshshare-headless
 Environment=HOME=/var/lib/meshshare-headless
-Environment=SHELL=/bin/sh
+Environment=SHELL=/bin/bash
 NoNewPrivileges=yes
 UMask=0077
 Restart=on-failure

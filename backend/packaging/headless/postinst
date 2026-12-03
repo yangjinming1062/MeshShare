@@ -5,7 +5,7 @@ set -eu
 account=meshshare-headless
 if ! getent passwd "$account" >/dev/null; then
     adduser --system --group --no-create-home --home /var/lib/meshshare-headless \
-        --shell /bin/sh "$account"
+        --shell /bin/bash "$account"
 fi
 # An unrelated login with this name must not become a remote shell.
 if [ "$(id -u "$account")" = 0 ] || [ "$(id -gn "$account")" != "$account" ] ||

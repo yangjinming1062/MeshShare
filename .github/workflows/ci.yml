@@ -98,20 +98,32 @@ jobs:
             pid=$(systemctl show --property=MainPID --value meshshare-headless.service)
             sudo nsenter --target "$pid" --net --setgid "$(id -g)" --setuid "$(id -u)" -- "$@"
           }
-          check_running_version() {
+          check_running_node() {
+            local expected_shell=$1 pid
             timeout 30 sh -c 'until test -r /run/meshshare-headless/port; do sleep 0.2; done'
             in_node_network meshshare-headless status | jq -e --arg version "$MESHSHARE_VERSION" '.version == $version'
+            pid=$(systemctl show --property=MainPID --value meshshare-headless.service)
+            sudo grep -zFx "SHELL=$expected_shell" "/proc/$pid/environ" >/dev/null
           }
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist/headless/*.deb
           systemctl is-enabled meshshare-headless.service
           systemctl is-active meshshare-headless.service
-          check_running_version
+          test "$(getent passwd meshshare-headless | cut -d: -f7)" = /bin/bash
+          check_running_node /bin/bash
           in_node_network "$(command -v node)" --test backend/tests/headless-smoke.mjs
           sudo systemctl disable meshshare-headless.service
+          # Recreate the installed unit and account from a release that used /bin/sh.
+          sudo usermod --shell /bin/sh meshshare-headless
+          unit_path=$(systemctl show --property=FragmentPath --value meshshare-headless.service)
+          sudo sed -i 's|^Environment=SHELL=/bin/bash$|Environment=SHELL=/bin/sh|' "$unit_path"
+          sudo systemctl daemon-reload
+          sudo systemctl restart meshshare-headless.service
+          check_running_node /bin/sh
           sudo dpkg -i dist/headless/*.deb
           test "$(systemctl is-enabled meshshare-headless.service)" = disabled
           systemctl is-active meshshare-headless.service
-          check_running_version
+          test "$(getent passwd meshshare-headless | cut -d: -f7)" = /bin/sh
+          check_running_node /bin/bash
           sudo dpkg --remove meshshare-headless
           sudo test -s /var/lib/meshshare-headless/node.json
           sudo dpkg -i dist/headless/*.deb
