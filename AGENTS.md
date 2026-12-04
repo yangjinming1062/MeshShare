@@ -5,9 +5,9 @@
 | 要解决的问题 | 文档 |
 | --- | --- |
 | 项目有什么用，如何安装并连接？ | [项目首页](README.md) |
-| 用户如何操作，各平台有哪些限制？ | [使用指南](docs/DESIGN.md) |
+| 项目服务哪些使用场景，有什么目标和取舍？ | [产品设计](docs/DESIGN.md) |
 | 谁拥有状态，数据如何流动，哪里需要授权？ | [架构](docs/ARCHITECTURE.md) |
-| 客户端如何调用接口、解释事件和恢复传输？ | [节点协议](docs/PROTOCOL.md) |
+| 协议与恢复约定是什么，接口定义在哪里？ | [节点协议](docs/PROTOCOL.md) |
 | 如何启动、检查、发布和验收？ | [开发指南](docs/DEVELOPMENT.md) |
 | 代码入口与模块约束在哪里？ | [Rust/Tauri 节点](backend/README.md) · [Svelte 客户端](frontend/README.md) |
 
