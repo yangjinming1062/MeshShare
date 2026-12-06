@@ -35,7 +35,6 @@
   data-state={device.state}
   aria-label={home ? '返回本机 ' + device.name : '查看 ' + device.name}
   aria-describedby={metricsId}
-  title={device.name + ' · ' + description}
   on:click={(event) => onOpen(event, device.target)}
 >
   <span id={metricsId} hidden>{description}</span>
