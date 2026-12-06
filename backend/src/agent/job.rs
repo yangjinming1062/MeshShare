@@ -358,26 +358,29 @@ impl ProcessGroup {
 
         let mut child_exit = signal(SignalKind::child())?;
         loop {
-            // 先观察退出，清理进程组之后才回收组长，避免进程组号被重用。
-            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.0 as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-                )
+            let exited = {
+                // 先观察退出，清理进程组之后才回收组长，避免进程组号被重用。
+                let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+                let result = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        self.0 as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                    )
+                };
+                if result == 0 {
+                    unsafe { info.si_pid() == self.0 }
+                } else {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
             };
-            if result == 0 {
-                if unsafe { info.si_pid() } == self.0 {
-                    return Ok(());
-                }
-            } else {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
+            if exited {
+                return Ok(());
             }
             if child_exit.recv().await.is_none() {
                 return Err(io::Error::other("任务进程退出信号监听已停止"));

@@ -93,6 +93,7 @@ jobs:
           cargo test --manifest-path backend/Cargo.toml --no-default-features --features headless --locked
           cargo build --manifest-path backend/Cargo.toml --release --no-default-features --features headless --locked --bins
       - name: Install, manage and reinstall on systemd
+        id: headless_systemd
         shell: bash
         run: |
           backend/packaging/headless/build-deb.sh "$MESHSHARE_VERSION" backend/target/release/meshshare-headless dist/headless
@@ -147,8 +148,13 @@ jobs:
           test "$(systemctl is-enabled meshshare-headless.service)" = disabled
           test "$(systemctl is-active meshshare-headless.service)" = inactive
       - name: Show service errors
-        if: failure()
-        run: sudo journalctl -b -u 'meshshare-headless*' --no-pager -n 100
+        if: failure() && steps.headless_systemd.outcome == 'failure'
+        continue-on-error: true
+        run: |
+          sudo journalctl -b --no-pager -n 100 \
+            -u meshshare-headless.service \
+            -u meshshare-headless-control.socket \
+            -u 'meshshare-headless-control@*.service'
 
   android:
     name: Android APK build
