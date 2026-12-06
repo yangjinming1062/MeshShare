@@ -42,7 +42,7 @@ npm --prefix backend run tauri -- android dev
 version=0.0.0
 npm --prefix frontend run build
 MESHSHARE_VERSION="$version" cargo build --manifest-path backend/Cargo.toml \
-  --locked --release --no-default-features --features headless --bin meshshare-headless
+  --locked --release --no-default-features --features headless --bins
 backend/packaging/headless/build-deb.sh "$version" backend/target/release/meshshare-headless dist/headless
 ```
 
@@ -59,6 +59,8 @@ backend/packaging/headless/build-deb.sh "$version" backend/target/release/meshsh
 | 无桌面依赖的构建和测试、Android APK | 分别见 CI 的 `headless`、`android` 任务 |
 
 在受影响的平台用安装包验证安装、首次运行、升级和卸载。连接与传输改动覆盖跨设备、断线恢复和授权，系统集成改动覆盖对应的托盘、悬浮条、终端或 Android 权限。
+
+验收 Agent 接入时，检查 CLI 和 Skill 随安装包安装、升级和卸载，发现链接能读取包内文件并保留已有同名技能。启动两个节点授权一个临时项目，连跑两版源码，检查增量上传、任务退出码、日志、产物和撤销授权后的访问结果。图形场景用能产生截图的桌面任务验收。[操作入口](AGENT.md)
 
 在一次性 Linux 环境按 CI 的 `headless` 任务隔离更新源，再进行 systemd 安装、重装和服务检查。冒烟测试会写入样例数据。[冒烟测试](../backend/tests/headless-smoke.mjs)
 

@@ -1,3 +1,5 @@
+#[cfg(all(feature = "node-cli", not(target_os = "android")))]
+mod agent;
 #[cfg(all(feature = "gui", any(target_os = "android", test)))]
 mod android;
 #[cfg(feature = "gui")]
@@ -33,6 +35,11 @@ mod terminal;
 mod updater;
 #[cfg(target_os = "windows")]
 mod windows;
+
+#[cfg(all(feature = "node-cli", windows))]
+pub use agent::run_windows_job_child;
+#[cfg(all(feature = "node-cli", not(target_os = "android")))]
+pub use agent::{handle_installer_command, run_cli};
 
 #[cfg(all(feature = "gui", not(target_os = "android")))]
 mod desktop;
@@ -204,6 +211,8 @@ fn stop_node(app: &AppHandle, wait: bool) {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         runtime.terminals.close_all();
         runtime.ssh.shutdown();
+        #[cfg(all(feature = "node-cli", not(target_os = "android")))]
+        runtime.agent.shutdown();
         if wait {
             runtime.wait_for_terminal_shutdown();
         }

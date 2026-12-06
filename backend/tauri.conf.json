@@ -60,7 +60,8 @@
     "targets": "all",
     "createUpdaterArtifacts": true,
     "resources": {
-      "../frontend/dist": "web"
+      "../frontend/dist": "web",
+      "../.agents/skills/meshshare/SKILL.md": "agent-skills/meshshare/SKILL.md"
     },
     "icon": [
       "icons/icon.png",
@@ -82,9 +83,19 @@
     },
     "linux": {
       "deb": {
+        "files": {
+          "/etc/profile.d/meshshare-agent.sh": "packaging/agent-skill-login.sh"
+        },
+        "postInstallScript": "packaging/register-agent-skill.sh",
+        "preRemoveScript": "packaging/unregister-agent-skill.sh",
         "postRemoveScript": "packaging/remove-autostart.sh"
       },
       "rpm": {
+        "files": {
+          "/etc/profile.d/meshshare-agent.sh": "packaging/agent-skill-login.sh"
+        },
+        "postInstallScript": "packaging/register-agent-skill.sh",
+        "preRemoveScript": "packaging/unregister-agent-skill.sh",
         "postRemoveScript": "packaging/remove-autostart.sh"
       }
     }

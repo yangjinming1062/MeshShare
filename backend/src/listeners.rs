@@ -159,6 +159,8 @@ impl Listeners {
         runtime.set_mobile_ca(tls.ca_certificate_path, tls.fingerprint);
         let control = make_control(runtime.clone());
         let app = server::router_with_control(runtime.clone(), static_root, control);
+        #[cfg(all(feature = "node-cli", not(target_os = "android")))]
+        let app = app.layer(axum::Extension(server::AgentLocalHttps(https_port)));
         let http = http
             .into_iter()
             .map(|(ip, socket)| Ok((ip, serve_listener(socket, app.clone(), None)?)))
@@ -334,6 +336,8 @@ fn serve_listener(
     // 明文与 TLS 的 axum-server 类型不同，只有 server 构造与 future 类型分叉。
     match tls {
         Some(config) => {
+            #[cfg(all(feature = "node-cli", not(target_os = "android")))]
+            let app = app.layer(axum::Extension(crate::server::AgentTls));
             let future = axum_server::from_tcp_rustls(listener, config)?
                 .handle(handle.clone())
                 .serve(app.into_make_service_with_connect_info::<SocketAddr>());
@@ -424,6 +428,52 @@ mod tests {
         assert_eq!(port, last);
         assert_eq!(listeners.len(), 2);
         assert_eq!(listeners[&ip].local_addr().unwrap().port(), port);
+    }
+
+    #[cfg(all(feature = "node-cli", not(target_os = "android")))]
+    #[tokio::test]
+    async fn agent_loopback_https_port_is_available_without_network_addresses() {
+        let path = tempfile::tempdir().unwrap();
+        let addresses = BTreeSet::from([Ipv4Addr::LOCALHOST]);
+        let (mut listeners, runtime) = Listeners::start(
+            path.path().into(),
+            path.path().into(),
+            "test".into(),
+            0..=0,
+            &addresses,
+            NodeProfile::current(),
+            ControlPlane::runtime_only,
+        )
+        .await
+        .unwrap();
+        listeners.reconcile(&runtime, &addresses).await;
+        assert!(runtime.node_info().mobile_addresses.is_empty());
+
+        let url = format!(
+            "http://127.0.0.1:{}{}",
+            listeners.http_port,
+            crate::agent::LOCAL_HTTPS
+        );
+        let client = runtime::node_http_client().build().unwrap();
+        let request = || {
+            client
+                .get(&url)
+                .header(crate::model::TARGET_HEADER, runtime.node_id())
+        };
+        assert_eq!(
+            request().send().await.unwrap().json::<u16>().await.unwrap(),
+            listeners.https_port
+        );
+        assert_eq!(
+            request()
+                .header(reqwest::header::ORIGIN, "http://tauri.localhost")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+        listeners.shutdown().await;
     }
 
     #[tokio::test]

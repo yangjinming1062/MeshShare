@@ -1,3 +1,5 @@
+#[cfg(all(feature = "node-cli", not(target_os = "android")))]
+mod agent;
 mod socket;
 use crate::clipboard;
 use crate::control::{accept_transfer_at, ControlPlane, SettingsPatch, SettingsSnapshot};
@@ -10,6 +12,8 @@ use crate::runtime::{
     validate_receive_directory, ClipboardSnapshotRead, NodeRuntime, OutgoingPrepareView,
     TransferRetryError, TRANSFER_PROGRESS_INTERVAL, UPDATE_INSTALLING_MESSAGE,
 };
+#[cfg(all(feature = "node-cli", not(target_os = "android")))]
+pub(crate) use agent::{AgentLocalHttps, AgentTls};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
@@ -222,7 +226,10 @@ pub fn router_with_control(
     let app = if state.runtime.is_android_profile() {
         app
     } else {
-        app.route("/api/v1/terminal/ssh", get(terminal_upgrade))
+        let app = app.route("/api/v1/terminal/ssh", get(terminal_upgrade));
+        #[cfg(feature = "node-cli")]
+        let app = app.merge(agent::router(state.runtime.clone()));
+        app
     };
     #[cfg(all(feature = "headless", target_os = "linux"))]
     let app = if state.runtime.is_headless() {

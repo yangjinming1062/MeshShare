@@ -14,6 +14,11 @@
 .gemini/
 .mvs-tmp/
 .agents/
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/meshshare/
 
 # ---------------------------------------------------------------------------
 # Environment & Secrets

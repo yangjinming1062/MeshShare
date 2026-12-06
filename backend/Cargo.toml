@@ -17,6 +17,11 @@ name = "meshshare-headless"
 path = "src/bin/headless.rs"
 required-features = ["headless"]
 
+[[bin]]
+name = "meshshare-cli"
+path = "src/bin/cli.rs"
+# 保持 CLI 对 Tauri 的打包阶段可见，入口检查所需的节点构建特性。
+
 [lib]
 name = "meshshare_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -34,7 +39,6 @@ if-addrs = "0.13"
 hostname = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2"
-tempfile = { version = "3", optional = true }
 minisign-verify = { version = "0.3", optional = true }
 mdns-sd = "0.11"
 parking_lot = "0.12"
@@ -61,6 +65,7 @@ walkdir = "2"
 [features]
 default = ["gui"]
 gui = [
+    "node-cli",
     "dep:tauri-build",
     "dep:tauri",
     "dep:tauri-plugin-dialog",
@@ -71,10 +76,15 @@ gui = [
     "dep:gdkx11",
     "dep:x11rb",
 ]
-headless = ["dep:minisign-verify", "dep:tempfile"]
+headless = ["node-cli", "dep:minisign-verify"]
+node-cli = ["dep:cap-std", "dep:dirs"]
 custom-protocol = ["gui", "tauri/custom-protocol"]
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+cap-std = { version = "4.0.3", optional = true }
+dirs = { version = "7", optional = true }
+subtle = "2"
+tempfile = "3"
 tauri-plugin-single-instance = { version = "2.5", optional = true }
 tauri-plugin-updater = { version = "=2.14.1", optional = true }
 hyper = { version = "1", features = ["http1"] }

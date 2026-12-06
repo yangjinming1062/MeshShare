@@ -88,6 +88,7 @@ async fn serve() -> Result<()> {
     }
     node.stopping.store(true, Ordering::SeqCst);
     node.ssh.shutdown();
+    node.agent.shutdown();
     let drain_terminals = tokio::task::spawn_blocking(move || node.wait_for_terminal_shutdown());
     tokio::try_join!(drain_terminals, listener_task)?;
     fs::remove_file(PORT_FILE).context("清理服务端口记录失败")?;

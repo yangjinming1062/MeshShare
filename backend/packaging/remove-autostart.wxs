@@ -1,6 +1,13 @@
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
     <Fragment>
         <CustomAction
+            Id="RegisterMeshShareAgentSkill"
+            FileKey="Path"
+            ExeCommand="--meshshare-register-agent-skill"
+            Execute="deferred"
+            Impersonate="yes"
+            Return="ignore" />
+        <CustomAction
             Id="CleanupMeshShareAutostart"
             FileKey="Path"
             ExeCommand="--meshshare-cleanup-autostart"
@@ -8,6 +15,9 @@
             Impersonate="yes"
             Return="ignore" />
         <InstallExecuteSequence>
+            <Custom Action="RegisterMeshShareAgentSkill" After="InstallFiles">
+                NOT (REMOVE="ALL")
+            </Custom>
             <Custom Action="CleanupMeshShareAutostart" Before="RemoveFiles">
                 REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
             </Custom>

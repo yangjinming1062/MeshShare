@@ -122,6 +122,11 @@ pub fn run() {
             else {
                 return Ok(());
             };
+            if let Ok(resources) = app.path().resource_dir() {
+                tauri::async_runtime::spawn_blocking(move || {
+                    crate::agent::skill::register_desktop(&resources);
+                });
+            }
             if !cfg!(debug_assertions) {
                 if let Err(error) = autostart::set_enabled(runtime.autostart_enabled()) {
                     eprintln!("同步开机自启动失败：{error}");

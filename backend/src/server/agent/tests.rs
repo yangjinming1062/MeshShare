@@ -1,0 +1,604 @@
+use super::*;
+use reqwest::{Client, Method, RequestBuilder};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+struct Fixture {
+    directory: tempfile::TempDir,
+    node: Arc<NodeRuntime>,
+    id: Uuid,
+    token: String,
+    client: Client,
+    clear: String,
+    secure: String,
+    servers: [JoinHandle<()>; 2],
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let cleartext = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = cleartext.local_addr().unwrap().port();
+        let clear = format!("http://{}", cleartext.local_addr().unwrap());
+        let secure = format!("https://{}", tls.local_addr().unwrap());
+        let node = NodeRuntime::new(directory.path().into(), port, "0.0.0".into()).unwrap();
+        let https_port = tls.local_addr().unwrap().port();
+        let id = Uuid::new_v4();
+        let token = "a".repeat(43);
+        let root = directory.path().join("agent").join(id.to_string());
+        std::fs::create_dir_all(&root).unwrap();
+        crate::fsutil::atomic_write_json(
+            &root.join("grant.json"),
+            &json!({
+                "project": project(),
+                "token_hash": hash(token.as_bytes())
+            }),
+        )
+        .unwrap();
+        let certificate =
+            crate::mobile_tls::ensure(directory.path(), &[std::net::Ipv4Addr::LOCALHOST]).unwrap();
+        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(
+            certificate.server_certificate_path,
+            certificate.server_key_path,
+        )
+        .await
+        .unwrap();
+        let client = crate::runtime::node_http_client()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(
+                    &std::fs::read(certificate.ca_certificate_path).unwrap(),
+                )
+                .unwrap(),
+            )
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let routes = crate::server::router(node.clone(), PathBuf::new())
+            .layer(Extension(AgentLocalHttps(https_port)));
+        let desktop_routes = routes.clone().layer(Extension(AgentTls));
+        let servers = [
+            tokio::spawn(async move {
+                axum::serve(
+                    cleartext,
+                    routes.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            }),
+            tokio::spawn(async move {
+                axum_server::from_tcp_rustls(tls.into_std().unwrap(), config)
+                    .unwrap()
+                    .serve(desktop_routes.into_make_service_with_connect_info::<SocketAddr>())
+                    .await
+                    .unwrap();
+            }),
+        ];
+        Self {
+            directory,
+            node,
+            id,
+            token,
+            client,
+            clear,
+            secure,
+            servers,
+        }
+    }
+
+    fn url(&self, base: &str, suffix: &str) -> String {
+        format!("{base}{}/{}{suffix}", crate::agent::API, self.id)
+    }
+
+    fn request(&self, method: Method, suffix: &str) -> RequestBuilder {
+        self.client
+            .request(method, self.url(&self.secure, suffix))
+            .header(crate::model::TARGET_HEADER, self.node.node_id())
+            .bearer_auth(&self.token)
+    }
+
+    fn workspace(&self) -> PathBuf {
+        self.directory
+            .path()
+            .join("agent")
+            .join(self.id.to_string())
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for server in &self.servers {
+            server.abort();
+        }
+    }
+}
+
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn item(path: &str, bytes: &[u8]) -> Value {
+    json!({ "path": path, "size": bytes.len(), "digest": hash(bytes), "executable": false })
+}
+
+fn project() -> Value {
+    let tasks = if cfg!(windows) {
+        let shell = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:/Windows"))
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        json!({
+            "verify": { "program": shell, "args": ["-NoProfile", "-NonInteractive", "-Command",
+                "Copy-Item input.txt result.txt; [Console]::WriteLine('verified')"],
+                "artifacts": {"result": "result.txt"} },
+            "slow": { "program": shell, "args": ["-NoProfile", "-NonInteractive", "-Command",
+                "[Console]::WriteLine('ready'); Start-Sleep 30"] }
+        })
+    } else {
+        json!({
+            "verify": { "program": "/bin/sh", "args": ["-c", "cp input.txt result.txt && echo verified"],
+                "artifacts": {"result": "result.txt"} },
+            "slow": { "program": "/bin/sh", "args": ["-c", "echo ready; sleep 30"] }
+        })
+    };
+    json!({ "name": "temporary project", "tasks": tasks })
+}
+
+#[tokio::test]
+async fn workspace_requires_tls_target_and_its_own_grant() {
+    let fixture = Fixture::new().await;
+    let response = fixture
+        .client
+        .get(fixture.url(&fixture.clear, ""))
+        .header(crate::model::TARGET_HEADER, fixture.node.node_id())
+        .bearer_auth(&fixture.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = fixture
+        .request(Method::GET, "")
+        .header(header::ORIGIN, "http://localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = fixture
+        .client
+        .get(fixture.url(&fixture.secure, ""))
+        .bearer_auth(&fixture.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+    let response = fixture
+        .client
+        .get(fixture.url(&fixture.secure, ""))
+        .header(crate::model::TARGET_HEADER, fixture.node.node_id())
+        .bearer_auth("b".repeat(43))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = fixture.request(Method::GET, "").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    std::fs::remove_file(fixture.workspace().join("grant.json")).unwrap();
+    let response = fixture.request(Method::GET, "").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sync_is_resumable_and_commits_only_verified_portable_paths() {
+    let fixture = Fixture::new().await;
+    let body = b"source code";
+    let digest = hash(body);
+    for paths in [
+        vec![item("../outside", body)],
+        vec![item("game/aux.txt", body)],
+        vec![item("Game/first.txt", body), item("game/second.txt", body)],
+        vec![item("game", body), item("game/file.txt", body)],
+    ] {
+        let response = fixture
+            .request(Method::POST, "/sync")
+            .json(&json!({ "files": paths }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let manifest = json!({ "files": [item("first.txt", body)] });
+    let plan: SyncPlan = fixture
+        .request(Method::POST, "/sync")
+        .json(&manifest)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plan.missing.as_slice(), std::slice::from_ref(&digest));
+    let revision_route = format!("/sync/{}", plan.revision);
+    let response = fixture
+        .request(Method::POST, &revision_route)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(!fixture.workspace().join("current.json").exists());
+
+    let upload_url = format!("{revision_route}/{digest}");
+    let response = fixture
+        .request(Method::PUT, &upload_url)
+        .body("wrong bytes")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = fixture
+        .request(Method::PUT, &upload_url)
+        .body(body.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let same: SyncPlan = fixture
+        .request(Method::POST, "/sync")
+        .json(&manifest)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plan.revision, same.revision);
+    assert!(same.missing.is_empty());
+    assert_eq!(
+        fixture
+            .request(Method::POST, &revision_route)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let renamed: SyncPlan = fixture
+        .request(Method::POST, "/sync")
+        .json(&json!({ "files": [item("renamed.txt", body)] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(renamed.revision, plan.revision);
+    assert!(renamed.missing.is_empty());
+    let response = fixture
+        .request(Method::POST, &format!("/sync/{}", renamed.revision))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = fixture
+        .request(Method::POST, "/jobs")
+        .json(&RunRequest {
+            job_id: Uuid::new_v4(),
+            revision: plan.revision,
+            task: "verify".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let current: Value =
+        serde_json::from_slice(&std::fs::read(fixture.workspace().join("current.json")).unwrap())
+            .unwrap();
+    assert_eq!(current["files"][0]["path"], "renamed.txt");
+}
+
+#[tokio::test]
+async fn tasks_use_the_committed_source_and_return_evidence_or_cancellation() {
+    let fixture = Fixture::new().await;
+    let body = b"uncommitted working content";
+    let plan: SyncPlan = fixture
+        .request(Method::POST, "/sync")
+        .json(&json!({ "files": [item("input.txt", body)] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let revision = format!("/sync/{}", plan.revision);
+    fixture
+        .request(Method::PUT, &format!("{revision}/{}", hash(body)))
+        .body(body.as_slice())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    fixture
+        .request(Method::POST, &revision)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let request = RunRequest {
+        job_id: Uuid::new_v4(),
+        revision: plan.revision.clone(),
+        task: "verify".into(),
+    };
+    let status_route = format!("/jobs/{}", request.job_id);
+    assert_eq!(
+        fixture
+            .request(Method::POST, "/jobs")
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        fixture
+            .request(Method::POST, "/jobs")
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let completed = wait_for(&fixture, &status_route, |status| {
+        status["state"] != "running"
+    })
+    .await;
+    assert_eq!(completed["state"], "succeeded", "{completed}");
+    assert_eq!(completed["exit_code"], 0);
+    assert!(completed["stdout"].as_str().unwrap().contains("verified"));
+    assert_eq!(
+        fixture
+            .request(Method::GET, &format!("{status_route}/artifacts/result"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        body
+    );
+    assert_eq!(
+        fixture
+            .request(Method::GET, &format!("{status_route}/artifacts/input"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let slow = RunRequest {
+        job_id: Uuid::new_v4(),
+        revision: plan.revision,
+        task: "slow".into(),
+    };
+    let status_route = format!("/jobs/{}", slow.job_id);
+    fixture
+        .request(Method::POST, "/jobs")
+        .json(&slow)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for(&fixture, &status_route, |status| {
+        status["stdout"]
+            .as_str()
+            .is_some_and(|log| log.contains("ready"))
+    })
+    .await;
+    fixture
+        .request(Method::POST, &format!("{status_route}/cancel"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let cancelled = wait_for(&fixture, &status_route, |status| {
+        status["state"] != "running"
+    })
+    .await;
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+}
+
+async fn wait_for(fixture: &Fixture, route: &str, matches: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let view: Value = fixture
+                .request(Method::GET, route)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if matches(&view) {
+                return view;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("等待本机验收任务超时")
+}
+
+#[tokio::test]
+#[ignore = "set MESHSHARE_AGENT_TEST_CLI to a built CLI executable"]
+async fn installed_cli_synchronizes_a_dirty_git_tree_and_fetches_the_result() {
+    let binary = PathBuf::from(std::env::var_os("MESHSHARE_AGENT_TEST_CLI").unwrap());
+    let fixture = Fixture::new().await;
+    let directory = fixture.directory.path();
+    let source = directory.join("source with space");
+    std::fs::create_dir(&source).unwrap();
+    let config = directory.join("project.json");
+    let invite = directory.join("invite.json");
+    let artifact = directory.join("result.txt");
+    let profile = project();
+    #[cfg(windows)]
+    let profile = {
+        let mut profile = profile;
+        profile["tasks"]["verify"]["args"][3] = json!(
+            r#"
+            $compiler = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+            & $compiler /nologo /out:probe.exe Probe.cs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & .\probe.exe
+            exit $LASTEXITCODE
+        "#
+        );
+        std::fs::write(
+            source.join("Probe.cs"),
+            r#"
+            using System.IO;
+            class Probe {
+                static void Main() { File.Copy("input.txt", "result.txt"); }
+            }
+        "#,
+        )
+        .unwrap();
+        profile
+    };
+    std::fs::write(&config, serde_json::to_vec(&profile).unwrap()).unwrap();
+    std::fs::write(source.join(".gitignore"), "ignored.txt\n").unwrap();
+    std::fs::write(source.join("ignored.txt"), "excluded").unwrap();
+    std::fs::write(source.join("input.txt"), "staged version").unwrap();
+    for arguments in [
+        &["init", "-q"][..],
+        &["add", "input.txt"][..],
+        &["update-index", "--chmod=+x", "input.txt"][..],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(&source)
+            .args(arguments)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let port = fixture.node.node_info().port.to_string();
+    let cli = |args: Vec<&str>| {
+        let mut command = tokio::process::Command::new(&binary);
+        command
+            .args(["--port", &port, "--data-dir"])
+            .arg(directory)
+            .args(args);
+        async move {
+            let result = command.output().await.unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            serde_json::from_slice::<Value>(&result.stdout).unwrap()
+        }
+    };
+    let devices = cli(vec!["devices"]).await;
+    assert_eq!(devices["local"]["node_id"], fixture.node.node_id());
+    assert_eq!(devices["local"]["mobile_addresses"], json!([]));
+    let grant = cli(vec![
+        "grant",
+        config.to_str().unwrap(),
+        invite.to_str().unwrap(),
+    ])
+    .await;
+    let workspace_id = grant["workspace_id"].as_str().unwrap();
+    let invite = invite.to_str().unwrap();
+    assert_eq!(cli(vec!["tasks", invite]).await["tasks"][1], "verify");
+    let first = cli(vec!["sync", invite, source.to_str().unwrap()]).await;
+    #[cfg(windows)]
+    {
+        let manifest = directory
+            .join("agent")
+            .join(workspace_id)
+            .join("current.json");
+        let manifest: Value = serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+        let input = manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["path"] == "input.txt")
+            .unwrap();
+        assert_eq!(input["executable"], true);
+    }
+    assert!(directory.join("agent").join(workspace_id).is_dir());
+    std::fs::write(source.join("input.txt"), "uncommitted version").unwrap();
+    let updated = cli(vec!["sync", invite, source.to_str().unwrap()]).await;
+    assert_ne!(first["revision"], updated["revision"]);
+    assert_eq!(updated["uploaded_blobs"], 1);
+    let task = cli(vec![
+        "run",
+        invite,
+        "verify",
+        updated["revision"].as_str().unwrap(),
+    ])
+    .await;
+    let id = task["job_id"].as_str().unwrap();
+    let result = cli(vec!["wait", invite, id]).await;
+    assert_eq!(result["exit_code"], 0, "{result}");
+    cli(vec![
+        "fetch",
+        invite,
+        id,
+        "result",
+        artifact.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(artifact).unwrap(),
+        "uncommitted version"
+    );
+    fixture.servers[0].abort();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !fixture.servers[0].is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture
+            .request(Method::GET, "")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let orphaned = tokio::process::Command::new(&binary)
+        .args(["--port", &port, "tasks", invite])
+        .output()
+        .await
+        .unwrap();
+    assert!(!orphaned.status.success());
+    assert!(String::from_utf8_lossy(&orphaned.stderr).contains("本机 MeshShare 节点"));
+}

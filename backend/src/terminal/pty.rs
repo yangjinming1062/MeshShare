@@ -275,12 +275,7 @@ mod platform {
 mod platform {
     use super::*;
     use std::io::{Read, Write};
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
+    use std::os::windows::io::OwnedHandle;
     type Reader = Box<dyn Read + Send>;
     pub(super) type Writer = Option<Box<dyn Write + Send>>;
 
@@ -290,26 +285,7 @@ mod platform {
 
     pub(super) fn process_job(child: &dyn Child) -> Result<OwnedHandle> {
         let process = child.as_raw_handle().context("无法获取终端进程句柄")?;
-        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if raw.is_null() {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if unsafe {
-            SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of_val(&limits) as u32,
-            )
-        } == 0
-            || unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(job)
+        Ok(crate::windows::process::kill_on_close_job(process)?)
     }
 
     pub(super) async fn write(writer: &mut Writer, data: Vec<u8>) -> Result<()> {

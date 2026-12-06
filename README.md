@@ -30,6 +30,10 @@ Linux-headless 版可用 `sudo apt install ./meshshare-headless_*_amd64.deb` 安
 
 仅在可信局域网或 Tailscale 组网内开放节点端口。远程终端以目标设备的系统账户运行。Linux-headless 版首次安装时默认开放远程文件访问和终端，均以专用服务账户运行。[网络与权限](docs/ARCHITECTURE.md#网络与权限)
 
+## 给 Agent 使用
+
+桌面和 Linux-headless 安装包自带 Agent CLI 和 Skill。Agent 可用它们发现设备，同步项目、调用目标设备已授权的任务，并读取日志和产物。[Agent 使用指南](docs/AGENT.md) · [Agent Skill](.agents/skills/meshshare/SKILL.md)
+
 ## 界面预览
 
 | 桌面版 | 手机浏览器 |

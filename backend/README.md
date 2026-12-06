@@ -13,6 +13,7 @@
 | 运行状态、配置与历史 | [`src/runtime/`](src/runtime/) |
 | 硬件指标与桌面原生功能 | [指标](src/metrics.rs) · [悬浮条](src/monitor.rs) · [系统剪贴板](src/clipboard.rs) |
 | 节点设置与终端 | [管理操作](src/control.rs) · [终端与 SSH](src/terminal/) |
+| Agent CLI、工作区和任务 | [节点路由](src/server/agent.rs) · [Agent 模块](src/agent/) · [命令入口](src/bin/cli.rs) |
 | 更新与 Android 原生接入 | [更新](src/updater.rs) · [Android Rust 接口](src/android/) · [Kotlin 插件](android/) |
 
 ## 修改时核对

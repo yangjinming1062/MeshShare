@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 if [ "$1" = remove ]; then
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        runuser -u "$SUDO_USER" -- /usr/bin/meshshare-headless-cli --meshshare-unregister-agent-skill || :
+        if [ -x /usr/bin/meshshare-cli ]; then
+            runuser -u "$SUDO_USER" -- /usr/bin/meshshare-cli --meshshare-register-agent-skill || :
+        fi
+    fi
     if [ -d /run/systemd/system ]; then
         deb-systemd-invoke stop meshshare-headless.service meshshare-headless-control.socket
     fi

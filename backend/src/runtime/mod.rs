@@ -110,6 +110,8 @@ impl Drop for TerminalActivity {
 
 pub struct NodeRuntime {
     pub(crate) ssh: Arc<crate::terminal::ssh::SshService>,
+    #[cfg(all(feature = "node-cli", not(target_os = "android")))]
+    pub(crate) agent: crate::agent::Service,
     #[cfg(feature = "gui")]
     pub(crate) terminals: crate::terminal::commands::WindowTerminals,
     terminal_count: AtomicU64,
@@ -213,6 +215,8 @@ impl NodeProfile {
                     crate::model::MANAGED_MOBILE_PATHS_CAPABILITY.to_string(),
                     TRANSFER_HISTORY_CAPABILITY.to_string(),
                 ];
+                #[cfg(all(feature = "node-cli", not(target_os = "android")))]
+                caps.push(crate::agent::CAPABILITY.to_owned());
                 if self == Self::Headless {
                     caps.extend([
                         CLIPBOARD_VIEW_CAPABILITY.to_owned(),
@@ -365,6 +369,8 @@ impl NodeRuntime {
             config.node_id.clone(),
             profile,
         )?);
+        #[cfg(all(feature = "node-cli", not(target_os = "android")))]
+        let agent = crate::agent::Service::new(&data_dir);
         let node = NodeInfo {
             node_id: config.node_id.clone(),
             node_name: config.node_name.clone(),
@@ -384,6 +390,8 @@ impl NodeRuntime {
         let (clipboard_changes, _) = watch::channel(None);
         Ok(Arc::new(Self {
             ssh,
+            #[cfg(all(feature = "node-cli", not(target_os = "android")))]
+            agent,
             #[cfg(feature = "gui")]
             terminals: Default::default(),
             terminal_count: AtomicU64::new(0),
@@ -584,7 +592,7 @@ impl NodeRuntime {
         );
         anyhow::ensure!(
             self.terminal_count.load(Ordering::SeqCst) < 32,
-            "终端会话已满"
+            "节点进程会话已满"
         );
         self.terminal_count.fetch_add(1, Ordering::SeqCst);
         Ok(Arc::new(TerminalActivity(Arc::downgrade(self))))

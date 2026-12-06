@@ -1,7 +1,35 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(windows)]
+    meshshare_lib::run_windows_job_child();
+    #[cfg(windows)]
+    match meshshare_lib::handle_installer_command(&std::env::args_os().skip(1).collect::<Vec<_>>())
+    {
+        Ok(false) => {}
+        Ok(true) => return,
+        Err(error) => {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new("--cli")) {
+            if let Err(error) =
+                tauri::async_runtime::block_on(meshshare_lib::run_cli(args.collect()))
+            {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     if std::env::args().any(|arg| arg == "--meshshare-cleanup-autostart") {
+        #[cfg(windows)]
+        let _ =
+            meshshare_lib::handle_installer_command(&["--meshshare-unregister-agent-skill".into()]);
         meshshare_lib::cleanup_autostart();
         return;
     }

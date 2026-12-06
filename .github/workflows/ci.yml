@@ -64,6 +64,12 @@ jobs:
       - run: npm --prefix frontend run build
       - name: Run Rust regression tests
         run: cargo test --manifest-path backend/Cargo.toml --all-features --locked
+      - name: Run Agent CLI integration test
+        env:
+          MESHSHARE_AGENT_TEST_CLI: ${{ github.workspace }}/backend/target/debug/meshshare-cli${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          cargo build --manifest-path backend/Cargo.toml --all-features --locked --bin meshshare-cli
+          cargo test --manifest-path backend/Cargo.toml --all-features --locked installed_cli_synchronizes -- --ignored
 
   headless:
     name: Headless package and systemd (Jammy amd64)
@@ -85,7 +91,7 @@ jobs:
         run: |
           cargo clippy --manifest-path backend/Cargo.toml --all-targets --no-default-features --features headless --locked -- -D warnings
           cargo test --manifest-path backend/Cargo.toml --no-default-features --features headless --locked
-          cargo build --manifest-path backend/Cargo.toml --release --no-default-features --features headless --locked --bin meshshare-headless
+          cargo build --manifest-path backend/Cargo.toml --release --no-default-features --features headless --locked --bins
       - name: Install, manage and reinstall on systemd
         shell: bash
         run: |
@@ -106,10 +112,14 @@ jobs:
             sudo grep -zFx "SHELL=$expected_shell" "/proc/$pid/environ" >/dev/null
           }
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist/headless/*.deb
+          test "$(meshshare-headless-cli --version)" = "meshshare-cli $MESHSHARE_VERSION"
+          cmp .agents/skills/meshshare/SKILL.md /usr/lib/meshshare-headless/agent-skills/meshshare/SKILL.md
           systemctl is-enabled meshshare-headless.service
           systemctl is-active meshshare-headless.service
+          sudo -H -u meshshare-headless sh -c '. /etc/profile.d/meshshare-headless-agent.sh; test -r "$HOME/.agents/skills/meshshare/SKILL.md"'
           test "$(getent passwd meshshare-headless | cut -d: -f7)" = /bin/bash
           check_running_node /bin/bash
+          in_node_network meshshare-headless-cli --port "$(cat /run/meshshare-headless/port)" devices | jq -e '.local.capabilities | index("agent.workspace.v1") != null'
           in_node_network "$(command -v node)" --test backend/tests/headless-smoke.mjs
           sudo systemctl disable meshshare-headless.service
           # Recreate the installed unit and account from a release that used /bin/sh.
@@ -124,9 +134,16 @@ jobs:
           systemctl is-active meshshare-headless.service
           test "$(getent passwd meshshare-headless | cut -d: -f7)" = /bin/sh
           check_running_node /bin/bash
+          test "$(meshshare-headless-cli --version)" = "meshshare-cli $MESHSHARE_VERSION"
           sudo dpkg --remove meshshare-headless
+          test ! -L /usr/bin/meshshare-headless-cli
+          test ! -e /usr/lib/meshshare-headless/meshshare-cli
+          sudo -H -u meshshare-headless sh -c 'test ! -e "$HOME/.agents/skills/meshshare/SKILL.md"'
+          test ! -e /etc/profile.d/meshshare-headless-agent.sh
           sudo test -s /var/lib/meshshare-headless/node.json
           sudo dpkg -i dist/headless/*.deb
+          test "$(meshshare-headless-cli --version)" = "meshshare-cli $MESHSHARE_VERSION"
+          cmp .agents/skills/meshshare/SKILL.md /usr/lib/meshshare-headless/agent-skills/meshshare/SKILL.md
           test "$(systemctl is-enabled meshshare-headless.service)" = disabled
           test "$(systemctl is-active meshshare-headless.service)" = inactive
       - name: Show service errors

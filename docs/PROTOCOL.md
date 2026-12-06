@@ -11,6 +11,7 @@ HTTP 和 WebSocket 接口使用 `/api/v1`。原生节点交换 `Hello` 时核对
 | 直传、发送准备、网页会话 | [直传状态](../backend/src/runtime/transfer.rs) · [发送准备](../backend/src/runtime/outgoing.rs) · [网页会话](../backend/src/runtime/mobile.rs) |
 | 网页和原生界面的 HTTP 调用 | [API 封装](../frontend/src/api.ts) · [节点地址选择](../frontend/src/peers.ts) · [上传和续传](../frontend/src/upload.ts) · [网页保存](../frontend/src/mobileSave.ts) |
 | 远程终端 | [SSH 升级与通道约定](../backend/src/terminal/ssh.rs) · [发起端](../backend/src/terminal/ssh/client.rs) · [接收端](../backend/src/terminal/ssh/server.rs) |
+| Agent 工作区与任务 | [路由和鉴权](../backend/src/server/agent.rs) · [CLI](../backend/src/agent/cli.rs) |
 
 ## 身份与权限
 
@@ -28,6 +29,13 @@ HTTP 和 WebSocket 接口使用 `/api/v1`。原生节点交换 `Hello` 时核对
 ## 传输安全约束
 
 接收目录须是接收节点可用的现有绝对目录。清单须使用接收目录内的相对路径，路径穿越、符号链接和归一化后重复的路径会被拒绝。接收方校验大小和摘要后提交文件，保留已有文件。[清单与文件写入](../backend/src/server.rs)
+
+## Agent 工作区与任务
+
+- 桌面和 Linux-headless 节点声明 `agent.workspace.v1`。CLI 以节点 ID 和授权文件中的 CA 验证目标。工作区路由仅接收原生 HTTPS 请求并校验工作区凭据。访问本机工作区时，CLI 从仅对本机原生请求开放的查询接口获取回环 HTTPS 端口。
+- 源码清单按相对路径排序，以路径、大小、文件摘要和可执行位生成版本。目标节点只请求缺失的内容，校验通过并收齐后提交清单。同一版本可重新同步，继续利用已校验的文件。每个授权工作区只保留一个当前版本，可见源码以该清单为准。
+- 提交任务时绑定当前版本和调用方生成的任务 ID。目标节点从源码清单创建独立工作副本，同一工作区一次运行一个任务。任务记录保留期间，相同任务 ID、版本和任务名的请求返回原结果。目标节点继续执行已受理的任务，直到程序结束、任务超时、收到取消请求、授权被撤销或节点退出。节点重启后可继续使用已提交的源码版本，任务和运行目录会清理。
+- 任务终结时清理所属进程组或 Windows Job Object。节点从任务启动时打开的工作副本目录读取配置的产物，链接无法把读取范围移到目录外。
 
 ## 验证入口
 

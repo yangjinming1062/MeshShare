@@ -15,6 +15,11 @@ const SERVER_CERTIFICATE: &str = "server.pem";
 const SERVER_KEY: &str = "server-key.pem";
 const SERVER_ADDRESSES: &str = "server-addresses.json";
 
+#[cfg(all(feature = "node-cli", not(target_os = "android")))]
+pub(crate) fn ca_certificate_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(TLS_DIRECTORY).join(CA_CERTIFICATE)
+}
+
 /// 服务端证书的签发依据：地址集合变化或 CA 重生成都必须重签。
 #[derive(Debug, Serialize, Deserialize)]
 struct ServerCertificateState {

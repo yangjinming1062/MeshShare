@@ -131,7 +131,8 @@ jobs:
           fi
           cargo tauri --version
       - name: Build application
-        run: cargo tauri build --config release-version.json -- --locked
+        shell: bash
+        run: MESHSHARE_VERSION="${GITHUB_REF_NAME#v}" cargo tauri build --config release-version.json -- --locked
       - name: Validate macOS ad-hoc installers
         if: startsWith(matrix.name, 'macos-')
         shell: bash
@@ -156,7 +157,10 @@ jobs:
           printf '%s\n' "$signature" | grep -F 'Signature=adhoc'
           printf '%s\n' "$signature" | grep -F 'TeamIdentifier=not set'
           test -x "$app/Contents/MacOS/meshshare"
+          test -x "$app/Contents/MacOS/meshshare-cli"
+          cmp .agents/skills/meshshare/SKILL.md "$app/Contents/Resources/agent-skills/meshshare/SKILL.md"
           file "$app/Contents/MacOS/meshshare" | grep -E 'Mach-O (.* )?(arm64|x86_64)'
+          file "$app/Contents/MacOS/meshshare-cli" | grep -E 'Mach-O (.* )?(arm64|x86_64)'
           hdiutil verify "$dmg"
       - name: Name macOS updater artifacts by architecture
         if: startsWith(matrix.name, 'macos-')
@@ -206,7 +210,7 @@ jobs:
       - name: Build headless service and Debian package
         run: |
           export MESHSHARE_VERSION="${GITHUB_REF_NAME#v}"
-          cargo build --manifest-path backend/Cargo.toml --release --locked --no-default-features --features headless --bin meshshare-headless
+          cargo build --manifest-path backend/Cargo.toml --release --locked --no-default-features --features headless --bins
           backend/packaging/headless/build-deb.sh "$MESHSHARE_VERSION" backend/target/release/meshshare-headless dist/headless
       - name: Bind updater signature to the release version
         env:
