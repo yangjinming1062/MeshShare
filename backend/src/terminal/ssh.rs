@@ -25,6 +25,7 @@ const UPGRADE: &str = "meshshare-ssh-v3";
 const ROUTE: &str = "/api/v1/terminal/ssh";
 // SSH 私用扩展数据类型。双方以一个零字节请求和确认前一批输出已进入界面队列。
 const OUTPUT_BARRIER: u32 = 0xfe00_0000;
+const OUTPUT_EXIT_REASON: u32 = 0xfe00_0001;
 
 pub(crate) struct SshService {
     node_id: String,

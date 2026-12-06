@@ -47,6 +47,16 @@ struct Shell {
 }
 
 impl Shell {
+    fn exit_reason(&mut self, status: Result<portable_pty::ExitStatus>) -> String {
+        match status {
+            Ok(status) => {
+                self.reaped = true;
+                format!("Shell 已退出（{}）", status.exit_code())
+            }
+            Err(error) => format!("读取 shell 状态失败：{error}"),
+        }
+    }
+
     fn terminate(&mut self) {
         if self.reaped {
             return;
@@ -139,14 +149,17 @@ fn open(
         let reason = tokio::select! {
             biased;
             _ = stopping.cancelled() => "会话已关闭".to_string(),
-            status = wait_shell(shell.child.as_mut()) => match status {
-                Ok(status) => { shell.reaped = true; format!("Shell 已退出（{}）", status.exit_code()) },
-                Err(error) => format!("读取 shell 状态失败：{error}"),
-            },
+            status = wait_shell(shell.child.as_mut()) => shell.exit_reason(status),
             result = &mut reading => {
                 read_completed = true;
                 match result {
-                    Ok(Ok(())) => "Shell 已关闭终端".to_string(),
+                    Ok(Ok(())) => match tokio::time::timeout(
+                        Duration::from_millis(250),
+                        wait_shell(shell.child.as_mut()),
+                    ).await {
+                        Ok(status) => shell.exit_reason(status),
+                        Err(_) => "Shell 已关闭终端".to_string(),
+                    },
                     Ok(Err(error)) => format!("读取终端失败：{error}"),
                     Err(error) => format!("终端读取任务失败：{error}"),
                 }
@@ -335,13 +348,13 @@ mod platform {
 mod tests {
     use super::*;
 
-    async fn collect(io: &mut SessionIo) -> Vec<u8> {
+    async fn collect(io: &mut SessionIo) -> (Vec<u8>, String) {
         tokio::time::timeout(Duration::from_secs(12), async {
             let mut bytes = Vec::new();
             loop {
                 match io.output.recv().await.expect("terminal exit event") {
                     Output::Data(data) => bytes.extend(data),
-                    Output::Exit { .. } => return bytes,
+                    Output::Exit { reason } => return (bytes, reason),
                 }
             }
         })
@@ -372,13 +385,14 @@ mod tests {
             .await
             .unwrap();
         #[cfg(unix)]
-        let script = b"stty size; printf 'MESH_%s\\n' PTY_OK; exit 0\r".as_slice();
+        let script = b"stty size; printf 'MESH_%s\\n' PTY_OK; exit 7\r".as_slice();
         #[cfg(windows)]
-        let script = b"echo %MESH_TEST_PREFIX%PTY_OK&exit 0\r".as_slice();
+        let script = b"echo %MESH_TEST_PREFIX%PTY_OK&exit 7\r".as_slice();
         io.input.send(Input::Data(script.to_vec())).await.unwrap();
-        let bytes = collect(&mut io).await;
+        let (bytes, reason) = collect(&mut io).await;
         let output = String::from_utf8_lossy(&bytes);
         assert!(output.contains("MESH_PTY_OK"), "{output}");
+        assert!(reason.contains("（7）"), "{reason}");
         #[cfg(unix)]
         assert!(output.contains("33 96"), "{output}");
     }

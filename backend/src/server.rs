@@ -1,7 +1,6 @@
 #[cfg(all(feature = "node-cli", not(target_os = "android")))]
 mod agent;
 mod socket;
-use crate::clipboard;
 use crate::control::{accept_transfer_at, ControlPlane, SettingsPatch, SettingsSnapshot};
 use crate::model::{
     ClipboardHistoryDetail, ClipboardSnapshot, HardwareMetrics, MobileSession, MobileTransferView,
@@ -10,7 +9,8 @@ use crate::model::{
 };
 use crate::runtime::{
     validate_receive_directory, ClipboardSnapshotRead, NodeRuntime, OutgoingPrepareView,
-    TransferRetryError, TRANSFER_PROGRESS_INTERVAL, UPDATE_INSTALLING_MESSAGE,
+    TransferRetryError, TRANSFER_PROGRESS_INTERVAL, TRANSFER_STREAM_IDLE_TIMEOUT,
+    UPDATE_INSTALLING_MESSAGE,
 };
 #[cfg(all(feature = "node-cli", not(target_os = "android")))]
 pub(crate) use agent::{AgentLocalHttps, AgentTls};
@@ -26,9 +26,11 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+pub(crate) use socket::handle_wire_message;
 #[cfg(not(target_os = "android"))]
 pub(crate) use socket::validate_node_info;
-pub(crate) use socket::{handle_wire_message, peer_from_hello, sync_peer_state};
+pub(crate) use socket::{peer_from_hello, run_native_peer};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -91,14 +93,18 @@ async fn stream_body_to_file(
     let mut total = 0u64;
     let mut disk_guard = DiskSpaceGuard::new(disk_root.to_path_buf());
     loop {
-        let chunk = tokio::time::timeout(Duration::from_secs(60), stream.next())
+        let chunk = tokio::time::timeout(TRANSFER_STREAM_IDLE_TIMEOUT, stream.next())
             .await
             .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "上传长时间没有数据"))?;
         let Some(chunk) = chunk else {
             break;
         };
-        let chunk = chunk.map_err(|error| ApiError::internal(error.to_string()))?;
-        on_chunk(chunk.len() as u64)?;
+        let chunk = chunk.map_err(|error| {
+            ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                format!("上传连接中断：{error}"),
+            )
+        })?;
         total = total
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "传输内容大小溢出"))?;
@@ -111,6 +117,7 @@ async fn stream_body_to_file(
         if !disk_guard.has_headroom(chunk.len() as u64) {
             return Err(ApiError::conflict("磁盘可用空间不足"));
         }
+        on_chunk(chunk.len() as u64)?;
         hasher.update(&chunk);
         file.write_all(&chunk)
             .await
@@ -895,10 +902,20 @@ async fn restore_clipboard_history(
         state
             .runtime
             .restore_clipboard_history(&event_id)
+            .map_err(clipboard_write_error)?
             .map(Json)
             .ok_or_else(|| ApiError::not_found("剪贴板历史不存在或内容无效"))
     })
     .await
+}
+
+fn clipboard_write_error(error: crate::runtime::ClipboardWriteError) -> ApiError {
+    match error {
+        crate::runtime::ClipboardWriteError::Invalid(reason) => ApiError::bad_request(reason),
+        crate::runtime::ClipboardWriteError::Storage(error) => {
+            ApiError::internal(format!("{error:#}"))
+        }
+    }
 }
 
 async fn clear_clipboard_history(
@@ -941,12 +958,6 @@ async fn post_clipboard(
                 "图片超过 16 MiB 限制",
             ));
         }
-        if image_bytes
-            .as_ref()
-            .is_some_and(|value| !clipboard::is_valid_png(value))
-        {
-            return Err(ApiError::bad_request("image_png 不是有效的 PNG 图片"));
-        }
         if payload
             .text
             .as_ref()
@@ -974,7 +985,7 @@ async fn post_clipboard(
                     .unwrap_or_else(|| "手机浏览器".to_string()),
             )
             .map(Json)
-            .ok_or_else(|| ApiError::bad_request("剪贴板内容为空或同步已暂停"))
+            .map_err(clipboard_write_error)
     })
     .await
 }
@@ -1191,35 +1202,54 @@ async fn cleanup_mobile_staging_directory(directory: &Path) {
     }
 }
 
-async fn remove_file_with_diagnostics(path: &Path) -> bool {
-    match fs::remove_file(path).await {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-        Err(error) => {
-            eprintln!("清理临时文件失败 {}：{error}", path.display());
-            false
-        }
-    }
-}
-
-/// 登记的临时路径在任务中止时也会清理。只有已计入进度的文件才能保留最终名称。
-struct DesktopTempFileGuard {
-    runtime: Arc<NodeRuntime>,
+/// 临时文件用于各上传入口。仅跨重启清理的桌面接收文件需要登记。
+struct UploadFile {
+    registry: Option<Arc<NodeRuntime>>,
     path: PathBuf,
     linked_target: Option<PathBuf>,
 }
 
-impl DesktopTempFileGuard {
-    fn new(runtime: Arc<NodeRuntime>, path: PathBuf) -> Self {
-        Self {
-            runtime,
-            path,
-            linked_target: None,
-        }
+impl UploadFile {
+    async fn create(
+        path: PathBuf,
+        registry: Option<Arc<NodeRuntime>>,
+    ) -> Result<(Self, fs::File), ApiError> {
+        blocking(move || {
+            if let Some(runtime) = &registry {
+                runtime
+                    .register_desktop_temp_file(&path)
+                    .map_err(|error| ApiError::internal(format!("无法登记临时文件：{error}")))?;
+            }
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => Ok((
+                    Self {
+                        registry,
+                        path,
+                        linked_target: None,
+                    },
+                    fs::File::from_std(file),
+                )),
+                Err(error) => {
+                    if let Some(runtime) = registry {
+                        runtime.unregister_desktop_temp_file(&path);
+                    }
+                    Err(ApiError::internal(format!("无法创建临时文件：{error}")))
+                }
+            }
+        })
+        .await
+    }
+
+    fn keep(mut self) {
+        self.linked_target = None;
     }
 }
 
-impl Drop for DesktopTempFileGuard {
+impl Drop for UploadFile {
     fn drop(&mut self) {
         let remove = |path: &Path| match crate::fsutil::remove_file_if_exists(path) {
             Ok(()) => true,
@@ -1229,8 +1259,11 @@ impl Drop for DesktopTempFileGuard {
             }
         };
         let temp_removed = remove(&self.path);
-        if self.linked_target.as_deref().is_none_or(remove) && temp_removed {
-            self.runtime.unregister_desktop_temp_file(&self.path);
+        let target_removed = self.linked_target.as_deref().is_none_or(remove);
+        if let Some(runtime) = &self.registry {
+            if target_removed && temp_removed {
+                runtime.unregister_desktop_temp_file(&self.path);
+            }
         }
     }
 }
@@ -1344,15 +1377,7 @@ async fn mobile_session_action(
             for source in sources.iter() {
                 let result = stage_managed_mobile_path(&state, &transfer_id, source).await;
                 if let Err(error) = result {
-                    if let Some(record) = state.runtime.mobile_transfer(&transfer_id) {
-                        fail_mobile_upload(
-                            &state.runtime,
-                            &transfer_id,
-                            &record.staged_directory,
-                            error.message,
-                        )
-                        .await;
-                    }
+                    fail_mobile_upload(&state.runtime, &transfer_id, error.message).await;
                     break;
                 }
             }
@@ -1366,12 +1391,14 @@ async fn fail_mobile_transfer(
     State(state): State<AppState>,
     Json(payload): Json<MobileTransferFailureRequest>,
 ) -> Result<Json<MobileTransferView>, ApiError> {
-    let record = state
-        .runtime
-        .mobile_transfer(&id)
-        .ok_or_else(|| ApiError::not_found("手机传输不存在"))?;
-    if record.offer().source_node_id != state.runtime.node_id() {
-        return Err(ApiError::forbidden("手机传输来源不匹配"));
+    {
+        let transfers = state.runtime.mobile_transfers.read();
+        let record = transfers
+            .get(&id)
+            .ok_or_else(|| ApiError::not_found("手机传输不存在"))?;
+        if record.offer().source_node_id != state.runtime.node_id() {
+            return Err(ApiError::forbidden("手机传输来源不匹配"));
+        }
     }
     let message = payload
         .error
@@ -1380,7 +1407,7 @@ async fn fail_mobile_transfer(
     if message.len() > MAX_WIRE_ERROR_LENGTH {
         return Err(ApiError::bad_request("失败原因过长"));
     }
-    fail_mobile_upload(&state.runtime, &id, &record.staged_directory, message)
+    fail_mobile_upload(&state.runtime, &id, message)
         .await
         .map(Json)
         .ok_or_else(|| ApiError::not_found("手机传输不存在"))
@@ -1389,12 +1416,18 @@ async fn fail_mobile_transfer(
 async fn fail_mobile_upload(
     runtime: &NodeRuntime,
     id: &str,
-    directory: &Path,
     message: String,
 ) -> Option<MobileTransferView> {
     let view = runtime.fail_mobile_transfer(id, message)?;
     if view.progress.status == TransferStatus::Failed {
-        cleanup_mobile_staging_directory(directory).await;
+        let directory = runtime
+            .mobile_transfers
+            .read()
+            .get(id)
+            .map(|record| record.staged_directory.clone());
+        if let Some(directory) = directory {
+            cleanup_mobile_staging_directory(&directory).await;
+        }
     }
     Some(view)
 }
@@ -1403,13 +1436,9 @@ async fn upload_mobile_item(
     AxumPath((transfer_id, item_id)): AxumPath<(String, String)>,
     State(state): State<AppState>,
     body: Body,
-) -> Result<Json<MobileTransferView>, ApiError> {
+) -> Result<StatusCode, ApiError> {
     stage_mobile_body(&state, &transfer_id, &item_id, body, None).await?;
-    state
-        .runtime
-        .mobile_transfer_view(&transfer_id)
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found("手机传输不存在"))
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn stage_managed_mobile_path(
@@ -1461,32 +1490,29 @@ async fn stage_mobile_body(
         if record.managed_sources.is_some() != origin.is_some() {
             return Err(ApiError::forbidden("这项传输由目标节点读取源文件"));
         }
-        let offer = record.offer();
-        if offer.source_node_id != state.runtime.node_id()
-            || !matches!(
-                record.progress.status,
-                TransferStatus::Accepted | TransferStatus::Uploading
-            )
+        let (index, item) = record
+            .item(item_id)
+            .ok_or_else(|| ApiError::not_found("传输项目不存在"))?;
+        let staged = record.staged_items.contains(item_id);
+        if record.offer().source_node_id != state.runtime.node_id()
+            || !(record.progress.status.accepts_upload()
+                || staged
+                    && matches!(
+                        record.progress.status,
+                        TransferStatus::Ready
+                            | TransferStatus::Delivered
+                            | TransferStatus::Completed
+                    ))
         {
             return Err(ApiError::conflict("手机传输尚未被接受"));
         }
-        let index = match origin {
-            Some((source, _)) => Some(source.item_index),
-            None => offer.items.iter().position(|item| item.item_id == item_id),
-        }
-        .ok_or_else(|| ApiError::not_found("传输项目不存在"))?;
-        let item = offer
-            .items
-            .get(index)
-            .filter(|item| item.item_id == item_id)
-            .ok_or_else(|| ApiError::not_found("传输项目不存在"))?;
         _item_lock = TransferItemLock::new(&state.runtime, transfer_id, item_id)?;
         (
             record.session_id.clone(),
             record.staged_directory.clone(),
             index,
             item.clone(),
-            record.staged_items.contains(item_id),
+            staged,
         )
     };
     if state.runtime.touch_mobile_session(&session_id).is_none() {
@@ -1506,23 +1532,11 @@ async fn stage_mobile_body(
         .begin_mobile_upload(transfer_id)
         .ok_or_else(|| ApiError::conflict("手机传输已结束"))?;
     let temp = target.with_extension(format!("meshshare-{}.part", uuid::Uuid::new_v4()));
-    let file = match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .await
-    {
-        Ok(file) => file,
+    let (mut upload, file) = match UploadFile::create(temp, None).await {
+        Ok(upload) => upload,
         Err(error) => {
-            let message = format!("无法创建手机临时文件：{error}");
-            fail_mobile_upload(
-                &state.runtime,
-                transfer_id,
-                &staged_directory,
-                message.clone(),
-            )
-            .await;
-            return Err(ApiError::internal(message));
+            fail_mobile_upload(&state.runtime, transfer_id, error.message.clone()).await;
+            return Err(error);
         }
     };
     let stream_result =
@@ -1541,54 +1555,43 @@ async fn stage_mobile_body(
     let (total, digest) = match stream_result {
         Ok(value) => value,
         Err(error) => {
-            remove_file_with_diagnostics(&temp).await;
+            if error.status != StatusCode::REQUEST_TIMEOUT {
+                fail_mobile_upload(&state.runtime, transfer_id, error.message.clone()).await;
+            }
             return Err(error);
         }
     };
     if let Some((source, file)) = origin {
-        if let Err(error) = source.verify_file(file).await {
-            remove_file_with_diagnostics(&temp).await;
-            return Err(ApiError::bad_request(error));
-        }
+        source
+            .verify_file(file)
+            .await
+            .map_err(ApiError::bad_request)?;
     }
     if total != item.size || !digest_matches(&item.sha256, &digest) {
-        remove_file_with_diagnostics(&temp).await;
-        fail_mobile_upload(
-            &state.runtime,
-            transfer_id,
-            &staged_directory,
-            "文件校验失败".to_string(),
-        )
-        .await;
+        fail_mobile_upload(&state.runtime, transfer_id, "文件校验失败".to_string()).await;
         return Err(ApiError::bad_request("文件校验失败"));
     }
-    let target = match prepare_target(&staged_directory, &item.relative_path).await {
-        Ok(target) => target,
-        Err(error) => {
-            remove_file_with_diagnostics(&temp).await;
-            return Err(error);
-        }
-    };
-    if let Err(error) = fs::hard_link(&temp, &target).await {
-        remove_file_with_diagnostics(&temp).await;
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            return Err(ApiError::conflict(format!(
-                "目标已存在：{}",
-                target.display()
-            )));
-        }
-        return Err(ApiError::internal(error.to_string()));
-    }
-    remove_file_with_diagnostics(&temp).await;
-    if state
-        .runtime
-        .stage_mobile_item(transfer_id, index, item_id, total, digest)
-        .is_none()
-    {
-        remove_file_with_diagnostics(&target).await;
-        return Err(ApiError::conflict("手机传输已取消或完成"));
-    }
-    Ok(())
+    let target = prepare_target(&staged_directory, &item.relative_path).await?;
+    let runtime = state.runtime.clone();
+    let transfer_id = transfer_id.to_owned();
+    let item_id = item_id.to_owned();
+    blocking(move || {
+        let _item_lock = _item_lock;
+        std::fs::hard_link(&upload.path, &target).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                ApiError::conflict(format!("目标已存在：{}", target.display()))
+            } else {
+                ApiError::internal(error.to_string())
+            }
+        })?;
+        upload.linked_target = Some(target);
+        runtime
+            .stage_mobile_item(&transfer_id, index, &item_id, total, digest)
+            .ok_or_else(|| ApiError::conflict("手机传输已取消或完成"))?;
+        upload.keep();
+        Ok(())
+    })
+    .await
 }
 
 /// Windows 上，显式完成请求可能先于下载响应关闭文件句柄。
@@ -1608,26 +1611,24 @@ async fn remove_mobile_staged_file(path: &Path) {
 
 /// 项目确认完成后的收尾：删除暂存文件，整单完成时清理暂存目录。
 async fn cleanup_mobile_item_artifacts(runtime: &NodeRuntime, transfer_id: &str, item_id: &str) {
-    if let Some(path) = runtime.mobile_item_path(transfer_id, item_id) {
-        remove_mobile_staged_file(&path).await;
+    let (path, directory) = {
+        let transfers = runtime.mobile_transfers.read();
+        let Some(record) = transfers.get(transfer_id) else {
+            return;
+        };
+        let Some((_, item)) = record.item(item_id) else {
+            return;
+        };
+        (
+            record.staged_directory.join(&item.relative_path),
+            (record.progress.status == TransferStatus::Completed)
+                .then(|| record.staged_directory.clone()),
+        )
+    };
+    remove_mobile_staged_file(&path).await;
+    if let Some(directory) = directory {
+        cleanup_mobile_staging_directory(&directory).await;
     }
-    if let Some(record) = runtime.mobile_transfer(transfer_id) {
-        if record.progress.status == TransferStatus::Completed
-            && record.retryable_downloads.is_empty()
-        {
-            cleanup_mobile_staging_directory(&record.staged_directory).await;
-        }
-    }
-}
-
-async fn finish_mobile_item_download(
-    runtime: &NodeRuntime,
-    transfer_id: &str,
-    item_id: &str,
-) -> Option<MobileTransferView> {
-    let view = runtime.mark_mobile_item_downloaded(transfer_id, item_id, false)?;
-    cleanup_mobile_item_artifacts(runtime, transfer_id, item_id).await;
-    Some(view)
 }
 
 async fn download_mobile_item(
@@ -1643,33 +1644,30 @@ async fn download_mobile_item(
         .runtime
         .touch_mobile_session(&session_id)
         .ok_or_else(|| ApiError::not_found("手机会话已过期"))?;
-    let record = state
-        .runtime
-        .mobile_transfer(&transfer_id)
-        .ok_or_else(|| ApiError::not_found("手机传输不存在"))?;
-    if record.session_id != session_id {
-        return Err(ApiError::forbidden("手机会话不匹配"));
-    }
-    if !matches!(
-        record.progress.status,
-        TransferStatus::Ready | TransferStatus::Completed
-    ) {
-        return Err(ApiError::conflict("文件尚未准备好下载"));
-    }
-    let item = record
-        .offer()
-        .items
-        .iter()
-        .find(|item| item.item_id == item_id)
-        .ok_or_else(|| ApiError::not_found("传输项目不存在"))?;
-    if record.downloaded_items.contains(&item_id) && !record.retryable_downloads.contains(&item_id)
-    {
-        return Err(ApiError::not_found("暂存文件已清理"));
-    }
-    let path = state
-        .runtime
-        .mobile_item_path(&transfer_id, &item_id)
-        .ok_or_else(|| ApiError::conflict("文件尚未准备好下载"))?;
+    let (directory, item) = {
+        let transfers = state.runtime.mobile_transfers.read();
+        let record = transfers
+            .get(&transfer_id)
+            .ok_or_else(|| ApiError::not_found("手机传输不存在"))?;
+        if record.session_id != session_id {
+            return Err(ApiError::forbidden("手机会话不匹配"));
+        }
+        let (_, item) = record
+            .item(&item_id)
+            .ok_or_else(|| ApiError::not_found("传输项目不存在"))?;
+        if record.downloaded_items.contains(&item_id) {
+            return Err(ApiError::not_found("暂存文件已清理"));
+        }
+        if !matches!(
+            record.progress.status,
+            TransferStatus::Ready | TransferStatus::Delivered
+        ) || !record.staged_items.contains(&item_id)
+        {
+            return Err(ApiError::conflict("文件尚未准备好下载"));
+        }
+        (record.staged_directory.clone(), item.clone())
+    };
+    let path = directory.join(&item.relative_path);
     let metadata = fs::symlink_metadata(&path)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -1679,7 +1677,7 @@ async fn download_mobile_item(
     let canonical_path = fs::canonicalize(&path)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    let canonical_directory = fs::canonicalize(&record.staged_directory)
+    let canonical_directory = fs::canonicalize(&directory)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
     if !canonical_path.starts_with(&canonical_directory) {
@@ -1739,30 +1737,33 @@ async fn complete_mobile_item(
     AxumPath((transfer_id, item_id)): AxumPath<(String, String)>,
     State(state): State<AppState>,
     Json(payload): Json<MobileSessionRequest>,
-) -> Result<Json<MobileTransferView>, ApiError> {
+) -> Result<StatusCode, ApiError> {
     state
         .runtime
         .touch_mobile_session(&payload.session_id)
         .ok_or_else(|| ApiError::not_found("手机会话已过期"))?;
-    let record = state
-        .runtime
-        .mobile_transfer(&transfer_id)
-        .ok_or_else(|| ApiError::not_found("手机传输不存在"))?;
-    if record.session_id != payload.session_id {
-        return Err(ApiError::forbidden("手机会话不匹配"));
-    }
-    if !record
-        .offer()
-        .items
-        .iter()
-        .any(|item| item.item_id == item_id)
     {
-        return Err(ApiError::not_found("传输项目不存在"));
+        let transfers = state.runtime.mobile_transfers.read();
+        let record = transfers
+            .get(&transfer_id)
+            .ok_or_else(|| ApiError::not_found("手机传输不存在"))?;
+        if record.session_id != payload.session_id {
+            return Err(ApiError::forbidden("手机会话不匹配"));
+        }
+        if record.item(&item_id).is_none() {
+            return Err(ApiError::not_found("传输项目不存在"));
+        }
     }
-    let view = finish_mobile_item_download(state.runtime.as_ref(), &transfer_id, &item_id)
-        .await
+    state
+        .runtime
+        .mark_mobile_item_downloaded(&transfer_id, &item_id, false)
         .ok_or_else(|| ApiError::conflict("文件尚未准备好下载"))?;
-    Ok(Json(view))
+    tokio::spawn(async move {
+        cleanup_mobile_item_artifacts(&state.runtime, &transfer_id, &item_id).await;
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn reject_transfer(
@@ -1868,12 +1869,14 @@ async fn dismiss_transfer(
     AxumPath(id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> Result<Json<TransferProgress>, ApiError> {
-    let record = state
-        .runtime
-        .transfer(&id)
-        .ok_or_else(|| ApiError::not_found("传输不存在"))?;
-    if record.progress.status != TransferStatus::Failed {
-        return Err(ApiError::conflict("只能移除失败的任务记录"));
+    {
+        let transfers = state.runtime.transfers.read();
+        let record = transfers
+            .get(&id)
+            .ok_or_else(|| ApiError::not_found("传输不存在"))?;
+        if record.progress.status != TransferStatus::Failed {
+            return Err(ApiError::conflict("只能移除失败的任务记录"));
+        }
     }
     let progress = state
         .runtime
@@ -1887,12 +1890,14 @@ async fn dismiss_mobile_transfer(
     AxumPath(id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> Result<Json<TransferProgress>, ApiError> {
-    let record = state
-        .runtime
-        .mobile_transfer(&id)
-        .ok_or_else(|| ApiError::not_found("手机传输不存在"))?;
-    if record.progress.status != TransferStatus::Failed {
-        return Err(ApiError::conflict("只能移除失败的任务记录"));
+    {
+        let transfers = state.runtime.mobile_transfers.read();
+        let record = transfers
+            .get(&id)
+            .ok_or_else(|| ApiError::not_found("手机传输不存在"))?;
+        if record.progress.status != TransferStatus::Failed {
+            return Err(ApiError::conflict("只能移除失败的任务记录"));
+        }
     }
     let removed = state
         .runtime
@@ -1906,15 +1911,17 @@ async fn retry_transfer(
     AxumPath(id): AxumPath<String>,
     State(state): State<AppState>,
 ) -> Result<Json<TransferProgress>, ApiError> {
-    let record = state
-        .runtime
-        .transfer(&id)
-        .ok_or_else(|| ApiError::not_found("传输不存在"))?;
-    if record.offer().target_node_id != state.runtime.node_id() {
-        return Err(ApiError::bad_request("只有目标节点可以重试该传输"));
-    }
-    let status = if record
-        .accepted_destination
+    let destination = {
+        let transfers = state.runtime.transfers.read();
+        let record = transfers
+            .get(&id)
+            .ok_or_else(|| ApiError::not_found("传输不存在"))?;
+        if record.offer().target_node_id != state.runtime.node_id() {
+            return Err(ApiError::bad_request("只有目标节点可以重试该传输"));
+        }
+        record.accepted_destination.clone()
+    };
+    let status = if destination
         .as_deref()
         .is_some_and(|destination| validate_receive_directory(destination).is_ok())
     {
@@ -1929,7 +1936,7 @@ async fn retry_transfer(
             .send_to_peer_with_retry(
                 &source_node_id,
                 WireMessage::TransferProgress {
-                    progress: progress.clone(),
+                    progress: progress.clone().without_offer(),
                 },
             )
             .await;
@@ -2148,51 +2155,36 @@ async fn upload_outgoing_item(
         return Err(ApiError::forbidden("暂存接口只允许本机调用"));
     }
     let _item_lock = TransferItemLock::new(&state.runtime, &transfer_id, &item_id)?;
-    let item = state
+    let (item, target) = state
         .runtime
-        .outgoing_item(&transfer_id, &item_id)
+        .outgoing_staging_item(&transfer_id, &item_id)
         .ok_or_else(|| ApiError::not_found("暂存项目不存在"))?;
-    if !state.runtime.is_outgoing_item_ready(&transfer_id, &item_id) {
-        let target = state
-            .runtime
-            .outgoing_staged_target(&transfer_id, &item_id)
-            .ok_or_else(|| ApiError::not_found("暂存项目不存在"))?;
+    if let Some(target) = target {
         let directory = target
             .parent()
             .map(Path::to_path_buf)
             .ok_or_else(|| ApiError::internal("暂存路径无效"))?;
-        let temp = target.with_extension("part");
-        let file = match fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp)
-            .await
-        {
-            Ok(file) => file,
-            Err(error) => {
-                return Err(ApiError::internal(format!("无法创建暂存文件：{error}")));
-            }
-        };
-        let streamed =
-            stream_body_to_file(body, file, item.size, &directory, |_chunk_bytes| Ok(())).await;
-        let (total, digest) = match streamed {
-            Ok(value) => value,
-            Err(error) => {
-                let _ = fs::remove_file(&temp).await;
-                return Err(error);
-            }
-        };
+        let temp = target.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
+        let (mut upload, file) = UploadFile::create(temp, None).await?;
+        let (total, digest) =
+            stream_body_to_file(body, file, item.size, &directory, |_| Ok(())).await?;
         if total != item.size || !digest_matches(&item.sha256, &digest) {
-            let _ = fs::remove_file(&temp).await;
             return Err(ApiError::bad_request("源文件校验失败"));
         }
-        fs::rename(&temp, &target)
-            .await
-            .map_err(|error| ApiError::internal(format!("提交暂存文件失败：{error}")))?;
-        state
-            .runtime
-            .mark_outgoing_item_staged(&transfer_id, &item_id, digest);
+        let runtime = state.runtime.clone();
+        let id = transfer_id.clone();
+        blocking(move || {
+            let _item_lock = _item_lock;
+            std::fs::rename(&upload.path, &target)
+                .map_err(|error| ApiError::internal(format!("提交暂存文件失败：{error}")))?;
+            upload.linked_target = Some(target);
+            runtime
+                .mark_outgoing_item_staged(&id, &item_id, digest)
+                .ok_or_else(|| ApiError::not_found("暂存任务不存在"))?;
+            upload.keep();
+            Ok(())
+        })
+        .await?;
     }
     let (staged_items, total_items) = state
         .runtime
@@ -2253,7 +2245,7 @@ async fn upload_item(
     body: Body,
 ) -> Result<Json<TransferProgress>, ApiError> {
     let _item_lock = TransferItemLock::new(&state.runtime, &transfer_id, &item_id)?;
-    let (destination, item, already_received) = {
+    let (destination, item, committed_root) = {
         let transfers = state.runtime.transfers.read();
         let record = transfers
             .get(&transfer_id)
@@ -2274,29 +2266,34 @@ async fn upload_item(
         {
             return Err(ApiError::bad_request("传输路径无效"));
         }
-        let received = record.received_items.contains(&item_id);
+        let committed_root = record.received_items.get(&item_id).and_then(Clone::clone);
         if !record.progress.status.accepts_upload()
-            && !(record.progress.status == TransferStatus::Completed && received)
+            && !(record.progress.status == TransferStatus::Completed && committed_root.is_some())
         {
             return Err(ApiError::conflict("传输尚未被接收端接受"));
         }
-        (destination, item.clone(), received)
+        (destination, item.clone(), committed_root)
     };
-    if already_received {
-        let target = resolve_target(&destination, &item.relative_path).await?;
+    if let Some(committed_root) = committed_root {
+        let target = resolve_target(&committed_root, &item.relative_path, false)
+            .await
+            .map_err(|error| fail_upload(&state.runtime, &transfer_id, generation, error))?;
         if !existing_file_matches(&target, item.size, &item.sha256).await? {
             return Err(ApiError::conflict("已完成的传输项目与目标文件校验不一致"));
         }
         let progress = state
             .runtime
             .confirm_received_item(&transfer_id, &item_id, generation)
-            .ok_or_else(|| ApiError::conflict("传输状态已变化"))?;
+            .ok_or_else(|| ApiError::conflict("传输状态已变化"))?
+            .without_offer();
         state.runtime.publish_event(WireMessage::TransferProgress {
             progress: progress.clone(),
         });
         return Ok(Json(progress));
     }
-    let target = prepare_target(&destination, &item.relative_path).await?;
+    let target = prepare_target(&destination, &item.relative_path)
+        .await
+        .map_err(|error| fail_upload(&state.runtime, &transfer_id, generation, error))?;
     let progress = state
         .runtime
         .begin_transfer_upload(&transfer_id, Some(generation))
@@ -2305,58 +2302,37 @@ async fn upload_item(
         .runtime
         .publish_event(WireMessage::TransferProgress { progress });
     let temp = target.with_extension(format!("meshshare-{}.part", uuid::Uuid::new_v4()));
-    let runtime = state.runtime.clone();
-    let (mut guard, file) = blocking(move || {
-        runtime
-            .register_desktop_temp_file(&temp)
-            .map_err(|e| ApiError::internal(format!("无法登记桌面临时文件：{e}")))?;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        {
-            Ok(file) => Ok((
-                DesktopTempFileGuard::new(runtime, temp),
-                fs::File::from_std(file),
-            )),
-            Err(error) => {
-                runtime.unregister_desktop_temp_file(&temp);
-                Err(ApiError::internal(format!("无法创建桌面临时文件：{error}")))
-            }
-        }
-    })
-    .await
-    .map_err(|e| fail_upload(&state.runtime, &transfer_id, generation, e))?;
+    let (mut guard, file) = UploadFile::create(temp, Some(state.runtime.clone()))
+        .await
+        .map_err(|error| fail_upload(&state.runtime, &transfer_id, generation, error))?;
     let mut received = 0u64;
     let mut last_report = Instant::now();
     let mut reported = false;
     let stream_result = stream_body_to_file(body, file, item.size, &destination, |chunk_bytes| {
-        if !state
-            .runtime
-            .touch_transfer_activity(&transfer_id, generation)
-        {
-            return Err(ApiError::conflict("传输已取消"));
-        }
         received = received.saturating_add(chunk_bytes);
         // 首个数据块立即上报，其余按节流窗口刷新，
         // 进度不必等窗口到期才离开起点。
         if !reported || last_report.elapsed() >= TRANSFER_PROGRESS_INTERVAL {
-            if let Some(progress) =
-                state
-                    .runtime
-                    .report_transfer_progress(&transfer_id, &item_id, received, generation)
-            {
-                state
-                    .runtime
-                    .publish_event(WireMessage::TransferProgress { progress });
-            }
+            let progress = state
+                .runtime
+                .report_transfer_progress(&transfer_id, &item_id, received, generation)
+                .ok_or_else(|| ApiError::conflict("传输已取消"))?;
+            state
+                .runtime
+                .publish_event(WireMessage::TransferProgress { progress });
             reported = true;
             last_report = Instant::now();
         }
         Ok(())
     })
     .await;
-    let (total, digest) = stream_result?;
+    let (total, digest) = stream_result.map_err(|error| {
+        if error.status == StatusCode::REQUEST_TIMEOUT {
+            error
+        } else {
+            fail_upload(&state.runtime, &transfer_id, generation, error)
+        }
+    })?;
     if total != item.size || !digest_matches(&item.sha256, &digest) {
         return Err(fail_upload(
             &state.runtime,
@@ -2365,7 +2341,9 @@ async fn upload_item(
             ApiError::bad_request("文件校验失败"),
         ));
     }
-    let target = prepare_target(&destination, &item.relative_path).await?;
+    let target = prepare_target(&destination, &item.relative_path)
+        .await
+        .map_err(|error| fail_upload(&state.runtime, &transfer_id, generation, error))?;
     // 完整接收后让同一任务持有条目锁，完成文件提交、状态登记和清理，即便 HTTP 客户端已断开。
     blocking(move || {
         let _item_lock = _item_lock;
@@ -2387,9 +2365,9 @@ async fn upload_item(
         let progress = state
             .runtime
             .mark_item_received(&transfer_id, &item_id, total, digest, generation)
-            .ok_or_else(|| ApiError::conflict("传输已取消或已完成"))?;
-        guard.linked_target = None;
-        drop(guard);
+            .ok_or_else(|| ApiError::conflict("传输已取消或已完成"))?
+            .without_offer();
+        guard.keep();
         state.runtime.publish_event(WireMessage::TransferProgress {
             progress: progress.clone(),
         });
@@ -2440,7 +2418,7 @@ impl Drop for TransferItemLock {
 }
 
 async fn prepare_target(destination: &Path, relative_path: &str) -> Result<PathBuf, ApiError> {
-    let target = resolve_target(destination, relative_path).await?;
+    let target = resolve_target(destination, relative_path, true).await?;
     match fs::symlink_metadata(&target).await {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
@@ -2511,7 +2489,11 @@ fn rename_noreplace(temp: &Path, target: &Path) -> Result<(), std::io::Error> {
     }
 }
 
-async fn resolve_target(destination: &Path, relative_path: &str) -> Result<PathBuf, ApiError> {
+async fn resolve_target(
+    destination: &Path,
+    relative_path: &str,
+    create_parents: bool,
+) -> Result<PathBuf, ApiError> {
     let metadata = fs::symlink_metadata(destination)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -2537,7 +2519,7 @@ async fn resolve_target(destination: &Path, relative_path: &str) -> Result<PathB
                     return Err(ApiError::bad_request("传输目录包含符号链接或非目录"));
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if create_parents && error.kind() == std::io::ErrorKind::NotFound => {
                 match fs::create_dir(&parent).await {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {

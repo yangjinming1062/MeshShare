@@ -164,6 +164,7 @@ impl NodeRuntime {
                 }
             };
             let receive = async {
+                let mut exit_reason = None;
                 loop {
                     match reader.wait().await {
                         Some(ChannelMsg::Data { data }) => output
@@ -176,10 +177,18 @@ impl NodeRuntime {
                         }) if data.as_ref() == b"\0" => {
                             writer.extended_data_bytes(OUTPUT_BARRIER, data).await?;
                         }
-                        Some(ChannelMsg::Eof | ChannelMsg::Close) => {
-                            return Ok::<_, anyhow::Error>("远程终端已结束")
+                        Some(ChannelMsg::ExtendedData {
+                            ext: OUTPUT_EXIT_REASON,
+                            data,
+                        }) if data.len() <= 4096 => {
+                            exit_reason = String::from_utf8(data.to_vec()).ok();
                         }
-                        None => return Ok("远程连接已断开"),
+                        Some(ChannelMsg::Eof | ChannelMsg::Close) => {
+                            return Ok::<_, anyhow::Error>(
+                                exit_reason.unwrap_or_else(|| "远程终端已结束".into()),
+                            )
+                        }
+                        None => return Ok(exit_reason.unwrap_or_else(|| "远程连接已断开".into())),
                         _ => (),
                     }
                 }
@@ -197,16 +206,14 @@ impl NodeRuntime {
             };
             let result = tokio::select! {
                 _ = closed.cancelled() => return,
-                _ = connection.cancelled() => Ok("远程连接已关闭"),
-                _ = heartbeat => Ok("远程终端心跳超时或连接已关闭"),
+                _ = connection.cancelled() => Ok("远程连接已关闭".into()),
+                _ = heartbeat => Ok("远程终端心跳超时或连接已关闭".into()),
                 reason = receive => reason,
-                reason = send => reason,
+                reason = send => reason.map(str::to_owned),
             };
             // 界面消费退出通知可能受背压阻塞，先释放 SSH 链路。
             drop(transport_guard);
-            let reason = result
-                .map(str::to_owned)
-                .unwrap_or_else(|e| format!("远程连接已断开：{e}"));
+            let reason = result.unwrap_or_else(|e| format!("远程连接已断开：{e}"));
             let _ = output.send(Output::Exit { reason }).await;
         });
         Ok(SessionIo {

@@ -1,4 +1,4 @@
-import type { TransferHistoryEntry, TransferProgress } from './types';
+import type { TransferFailure, TransferHistoryEntry, TransferProgress } from './types';
 
 /** 首次加载建立基线，之后按传输 ID 和重试代次识别新终态。 */
 export function newestFinishedTransfer(
@@ -15,8 +15,10 @@ function transferStatusRank(progress: TransferProgress): number {
   if (progress.status === 'accepted') return 2;
   if (progress.status === 'uploading') return 3;
   if (progress.status === 'ready') return 4;
-  if (progress.status === 'completed') return 6;
-  return 5;
+  if (progress.status === 'failed') return 5;
+  if (progress.status === 'delivered') return 7;
+  if (progress.status === 'completed') return 8;
+  return 6;
 }
 
 /** HTTP 响应和 WebSocket 事件可能乱序到达，接收端已回复的任务不能退回建立传输。 */
@@ -31,15 +33,25 @@ export function mergeTransferProgress(current: TransferProgress | undefined, nex
     || current.completed_bytes - next.completed_bytes;
   const preferred = order > 0 ? current : next;
   const other = order > 0 ? next : current;
+  const resolvedFailure = sameAttempt && other.status === 'failed' && transferStatusRank(preferred) > transferStatusRank(other);
   return {
     ...preferred,
     direction: preferred.direction ?? other.direction,
     offer: preferred.offer ?? other.offer,
-    completed_bytes: sameAttempt ? Math.max(current.completed_bytes, next.completed_bytes) : preferred.completed_bytes,
-    completed_items: sameAttempt ? Math.max(current.completed_items, next.completed_items) : preferred.completed_items,
+    completed_bytes: sameAttempt && !resolvedFailure ? Math.max(current.completed_bytes, next.completed_bytes) : preferred.completed_bytes,
+    completed_items: sameAttempt && !resolvedFailure ? Math.max(current.completed_items, next.completed_items) : preferred.completed_items,
   };
 }
 
+export function clearResolvedFailure(
+  failures: TransferFailure[],
+  progress: Pick<TransferProgress, 'transfer_id' | 'status' | 'retry_count'>,
+): TransferFailure[] {
+  if (progress.status === 'failed') return failures;
+  const index = failures.findIndex(({ progress: failed }) => failed.transfer_id === progress.transfer_id
+    && (failed.retry_count ?? 0) <= (progress.retry_count ?? 0));
+  return index < 0 ? failures : failures.filter((_, position) => position !== index);
+}
 
 /** 保留轮询期间收到的进度，也保留仍由当前页面推进的活动任务。 */
 export function reconcileTransfers(previous: TransferProgress[], incoming: TransferProgress[], keep: (item: TransferProgress) => boolean): TransferProgress[] {

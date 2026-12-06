@@ -12,7 +12,7 @@ MeshShare 的桌面与 Linux-headless 节点可以承接编译、测试、渲染
 
 ## 在目标设备授权
 
-打开目标节点，安装好本机工具链。创建一个本机任务配置文件，`program` 使用目标机上已存在的绝对路径，`args` 是固定参数数组。进程在对应源码副本中启动。`artifacts` 将产物名映射到工作区内的相对文件路径。以下为 Windows 目标端的配置示例。
+打开目标节点，安装好本机工具链。创建一个本机任务配置文件，`program` 使用目标机上已存在的绝对路径，`args` 是固定参数数组。进程在对应源码副本中启动。`artifacts` 将必需产物名映射到工作区内的相对文件路径。进程退出码为 0 时，仍须产出全部必需产物。缺失或不可读的产物会在任务状态中逐项说明。以下为 Windows 目标端的配置示例。
 
 ```json
 {
@@ -48,7 +48,7 @@ meshshare-cli wait /private/path/invite.json JOB_ID
 meshshare-cli fetch /private/path/invite.json JOB_ID report ./report.json
 ```
 
-使用 `sync` 返回的 `revision` 和 `run` 返回的 `job_id`。Git 目录会同步已跟踪文件和未忽略的新文件，包含本地已保存的未提交改动，已删除的文件从下一份工作副本消失。其他目录会选择普通文件。可重复使用 `--exclude RELATIVE_PATH` 缩小同步范围，例如跳过依赖和构建缓存。工作区同步使用普通文件与跨平台相对路径。
+使用 `sync` 返回的 `revision` 和 `run` 返回的 `job_id`。Git 目录会同步已跟踪文件和未忽略的新文件，包含本地已保存的未提交改动，已删除的文件从下一份工作副本消失。稀疏检出时请先检出需要同步的文件，或用 `--exclude RELATIVE_PATH` 显式排除。同步逐项读取工作树，请在修改完成后开始同步。扫描检测到文件变动时会终止并指出路径。其他目录会选择普通文件。可重复使用 `--exclude RELATIVE_PATH` 缩小同步范围，例如跳过依赖和构建缓存。工作区同步使用普通文件与跨平台相对路径。
 
 从 Windows 同步 Git 工作树时，可执行位取自 Git 索引。需要在 Linux 或 macOS 上直接运行的脚本可用 `git update-index --chmod=+x PATH` 标记。
 

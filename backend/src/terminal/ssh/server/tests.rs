@@ -105,6 +105,7 @@ async fn late_input_allows_the_last_pty_output_and_channel_close() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         assert!(matches!(channel.wait().await, Some(ChannelMsg::Data { data }) if &data[..] == b"final line"));
+        assert!(matches!(channel.wait().await, Some(ChannelMsg::ExtendedData { ext: OUTPUT_EXIT_REASON, data }) if &data[..] == b"done"));
         assert!(matches!(channel.wait().await, Some(ChannelMsg::Eof)));
         assert!(matches!(channel.wait().await, Some(ChannelMsg::Close) | None));
         done.await.unwrap().unwrap();

@@ -120,7 +120,7 @@ jobs:
           sudo -H -u meshshare-headless sh -c '. /etc/profile.d/meshshare-headless-agent.sh; test -r "$HOME/.agents/skills/meshshare/SKILL.md"'
           test "$(getent passwd meshshare-headless | cut -d: -f7)" = /bin/bash
           check_running_node /bin/bash
-          in_node_network meshshare-headless-cli --port "$(cat /run/meshshare-headless/port)" devices | jq -e '.local.capabilities | index("agent.workspace.v1") != null'
+          in_node_network meshshare-headless-cli --port "$(cat /run/meshshare-headless/port)" devices | jq -e '.local.capabilities | index("agent.workspace.v2") != null'
           in_node_network "$(command -v node)" --test backend/tests/headless-smoke.mjs
           sudo systemctl disable meshshare-headless.service
           # Recreate the installed unit and account from a release that used /bin/sh.

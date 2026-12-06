@@ -1,6 +1,6 @@
 use super::{
-    stream_body_to_file, ApiError, AppState, Body, ConnectInfo, HeaderValue, Json, Next,
-    NodeRuntime, ReaderStream, Router, State, StatusCode,
+    ApiError, AppState, Body, ConnectInfo, DiskSpaceGuard, HeaderValue, Json, Next, NodeRuntime,
+    ReaderStream, Router, State, StatusCode,
 };
 use crate::agent::{
     Job, JobView, Manifest, Project, ProjectView, RunRequest, Snapshot, SyncPlan, Workspace,
@@ -10,16 +10,24 @@ use axum::extract::{DefaultBodyLimit, Path, Request};
 use axum::http::{header, HeaderMap};
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::{Extension, RequestExt};
 use futures_util::StreamExt;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::OwnedMutexGuard;
+use tokio_util::io::StreamReader;
 use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
+
+const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub(crate) struct AgentTls;
@@ -40,10 +48,9 @@ pub(super) fn router(runtime: Arc<NodeRuntime>) -> Router<AppState> {
             "/api/v1/agent/:workspace/sync",
             post(prepare).layer(DefaultBodyLimit::max(MAX_MANIFEST_BYTES)),
         )
-        .route("/api/v1/agent/:workspace/sync/:revision", post(commit))
         .route(
-            "/api/v1/agent/:workspace/sync/:revision/:digest",
-            put(upload),
+            "/api/v1/agent/:workspace/sync/:revision",
+            post(commit).put(upload),
         )
         .route("/api/v1/agent/:workspace/jobs", post(run))
         .route("/api/v1/agent/:workspace/jobs/:id", get(status))
@@ -135,10 +142,6 @@ fn storage_error(error: impl std::fmt::Display) -> ApiError {
     ApiError::internal("工作区存储操作失败，请检查目标节点日志")
 }
 
-fn workspace_busy() -> ApiError {
-    ApiError::conflict("工作区正在同步或准备任务，请稍候再查")
-}
-
 async fn project(Extension(auth): Extension<Authorized>) -> Json<ProjectView> {
     Json(auth.project.view())
 }
@@ -150,11 +153,11 @@ async fn prepare(
     tokio::task::spawn_blocking(move || {
         let snapshot =
             Snapshot::new(manifest).map_err(|error| ApiError::bad_request(error.to_string()))?;
-        let mut syncing = auth.workspace.try_sync().ok_or_else(workspace_busy)?;
         auth.workspace
-            .prepare(&mut syncing, snapshot)
+            .prepare(snapshot)
+            .map_err(storage_error)?
             .map(Json)
-            .map_err(storage_error)
+            .ok_or_else(|| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "工作区已有过多待提交版本"))
     })
     .await
     .map_err(storage_error)?
@@ -162,41 +165,148 @@ async fn prepare(
 
 async fn upload(
     Extension(auth): Extension<Authorized>,
-    Path((_, revision, digest)): Path<(Uuid, String, String)>,
+    Path((_, revision)): Path<(Uuid, String)>,
     body: Body,
 ) -> Result<StatusCode, ApiError> {
     let workspace = auth.workspace;
-    let sync = workspace.try_sync().ok_or_else(workspace_busy)?;
-    let size = sync
-        .blob_size(&revision, &digest)
-        .ok_or_else(|| ApiError::conflict("该文件不属于当前同步清单，请重新同步此版本"))?;
-    if workspace.has_blob(&digest, size).map_err(storage_error)? {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let directory = workspace.blobs_path();
-    let temp = tempfile::Builder::new()
-        .prefix(".upload-")
-        .tempfile_in(&directory)
-        .map_err(storage_error)?;
-    let file = tokio::fs::File::from_std(temp.reopen().map_err(storage_error)?);
-    let stream = stream_body_to_file(body, file, size, &directory, |_| Ok(()));
-    let (total, actual_digest) = tokio::select! {
-        result = stream => result?,
-        _ = workspace.revoked() => return Err(deny_grant()),
-        _ = workspace.stopping.cancelled() => return Err(deny_grant()),
-    };
-    if total != size || actual_digest != digest {
-        return Err(ApiError::conflict("上传内容与源码清单不一致，请重新同步"));
-    }
-    let destination = workspace.blob_path(&digest);
-    tokio::task::spawn_blocking(move || {
-        let _sync = sync;
-        temp.as_file().sync_all().map_err(storage_error)?;
-        temp.persist(destination).map_err(storage_error)?;
-        Ok(StatusCode::NO_CONTENT)
+    let snapshot = tokio::task::spawn_blocking({
+        let workspace = workspace.clone();
+        move || workspace.upload_plan(&revision)
     })
     .await
     .map_err(storage_error)?
+    .ok_or_else(|| ApiError::conflict("同步清单已过期，请重新同步"))?;
+    tokio::select! {
+        result = receive_blobs(&workspace, &snapshot, body) => result,
+        _ = workspace.revoked() => Err(deny_grant()),
+        _ = workspace.stopping.cancelled() => Err(deny_grant()),
+    }
+}
+
+async fn read_upload(
+    reader: &mut (impl AsyncRead + Unpin),
+    buffer: &mut [u8],
+) -> Result<usize, ApiError> {
+    tokio::time::timeout(UPLOAD_IDLE, reader.read(buffer))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "源码上传长时间没有数据"))?
+        .map_err(|_| ApiError::bad_request("源码上传中断"))
+}
+
+struct StagedBlob {
+    file: tokio::fs::File,
+    temporary: tempfile::TempPath,
+    // 取消时先清理临时文件，发布时把写入权移交给落盘任务。
+    writer: OwnedMutexGuard<()>,
+}
+
+/// 按清单大小划分每个 64 字节摘要后的内容，逐条验证并提交，断线可重提清单。
+async fn receive_blobs(
+    workspace: &Arc<Workspace>,
+    snapshot: &Arc<Snapshot>,
+    body: Body,
+) -> Result<StatusCode, ApiError> {
+    let mut data = StreamReader::new(
+        body.into_data_stream()
+            .map(|chunk| chunk.map_err(io::Error::other)),
+    );
+    let mut space = DiskSpaceGuard::new(workspace.blobs_path());
+    let mut buffer = vec![0u8; 128 * 1024];
+    let mut seen = HashSet::new();
+    let mut header = [0u8; 64];
+    loop {
+        let mut offset = read_upload(&mut data, &mut header).await?;
+        if offset == 0 {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        while offset < header.len() {
+            let count = read_upload(&mut data, &mut header[offset..]).await?;
+            if count == 0 {
+                return Err(ApiError::bad_request("源码摘要不完整"));
+            }
+            offset += count;
+        }
+        let digest =
+            std::str::from_utf8(&header).map_err(|_| ApiError::bad_request("源码摘要无效"))?;
+        let mut remaining = snapshot
+            .blob_size(digest)
+            .filter(|_| seen.insert(digest.to_owned()))
+            .ok_or_else(|| ApiError::conflict("上传包含清单之外或重复的源码内容"))?;
+        let writer =
+            tokio::time::timeout(UPLOAD_IDLE, workspace.blob_writer_lock(digest).lock_owned())
+                .await
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "等待相同源码写入超时，请重新同步",
+                    )
+                })?;
+        let mut upload = tokio::task::spawn_blocking({
+            let workspace = workspace.clone();
+            let digest = digest.to_owned();
+            move || {
+                if workspace.has_blob(&digest, remaining)? {
+                    return Ok(None);
+                }
+                let (file, temporary) = tempfile::Builder::new()
+                    .prefix(".upload-")
+                    .tempfile_in(workspace.blobs_path())?
+                    .into_parts();
+                Ok::<_, anyhow::Error>(Some(StagedBlob {
+                    file: tokio::fs::File::from_std(file),
+                    temporary,
+                    writer,
+                }))
+            }
+        })
+        .await
+        .map_err(storage_error)?
+        .map_err(storage_error)?;
+        let mut hash = Sha256::new();
+        while remaining != 0 {
+            let limit = remaining.min(buffer.len() as u64) as usize;
+            let count = read_upload(&mut data, &mut buffer[..limit]).await?;
+            if count == 0 {
+                return Err(ApiError::bad_request("源码内容不完整"));
+            }
+            if let Some(blob) = &mut upload {
+                if !space.has_headroom(count as u64) {
+                    return Err(ApiError::conflict("磁盘可用空间不足"));
+                }
+                blob.file
+                    .write_all(&buffer[..count])
+                    .await
+                    .map_err(storage_error)?;
+            }
+            remaining -= count as u64;
+            hash.update(&buffer[..count]);
+        }
+        if format!("{:x}", hash.finalize()) != digest {
+            return Err(ApiError::conflict("上传内容与源码清单不一致，请重新同步"));
+        }
+        if let Some(blob) = &mut upload {
+            blob.file.flush().await.map_err(storage_error)?;
+            blob.file.sync_all().await.map_err(storage_error)?;
+        }
+        let publication = upload.map(|blob| {
+            drop(blob.file);
+            (blob.temporary, blob.writer)
+        });
+        let workspace = workspace.clone();
+        let snapshot = snapshot.clone();
+        let digest = digest.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if workspace.stopping.is_cancelled() || !workspace.grant_path().is_file() {
+                return Err(deny_grant());
+            }
+            let (temporary, _writer) = publication.unzip();
+            workspace
+                .finish_blob_upload(temporary, &snapshot.revision, &digest)
+                .map_err(storage_error)
+        })
+        .await
+        .map_err(storage_error)??;
+    }
 }
 
 async fn commit(
@@ -204,10 +314,9 @@ async fn commit(
     Path((_, revision)): Path<(Uuid, String)>,
 ) -> Result<Json<SyncPlan>, ApiError> {
     tokio::task::spawn_blocking(move || {
-        let mut sync = auth.workspace.try_sync().ok_or_else(workspace_busy)?;
         let plan = auth
             .workspace
-            .commit(&mut sync, &revision)
+            .commit(&revision)
             .map_err(storage_error)?
             .ok_or_else(|| ApiError::conflict("同步清单已过期，请重新同步"))?;
         if !plan.missing.is_empty() {
@@ -240,11 +349,9 @@ async fn run(
         if jobs.iter().any(|job| job.running()) {
             return Err(ApiError::conflict("该工作区已有运行中的任务"));
         }
-        let sync = workspace.try_sync().ok_or_else(workspace_busy)?;
         let snapshot = workspace
-            .current()
+            .pin_current(&request.revision)
             .map_err(storage_error)?
-            .filter(|snapshot| snapshot.revision == request.revision)
             .ok_or_else(|| ApiError::conflict("目标工作区尚未同步到请求的版本"))?;
         if workspace.stopping.is_cancelled() || !workspace.grant_path().is_file() {
             return Err(deny_grant());
@@ -264,7 +371,7 @@ async fn run(
         drop(jobs);
         tokio::spawn(async move {
             let _activity = activity;
-            job.execute(workspace, snapshot, sync).await;
+            job.execute(workspace, snapshot).await;
         });
         drop(evicted);
         Ok((StatusCode::ACCEPTED, Json(view)))

@@ -103,16 +103,33 @@ fn expand_outgoing_paths(paths: &[String]) -> Result<(Vec<PreparedSource>, Vec<S
                 .and_then(|value| value.to_str())
                 .map(str::to_string)
                 .ok_or_else(|| format!("{raw} 的文件夹名无效"))?;
-            for entry in WalkDir::new(&canonical).follow_links(false) {
-                let entry = entry.map_err(|error| format!("遍历 {raw} 失败：{error}"))?;
-                if !entry.file_type().is_file() {
-                    continue;
+            let mut remaining = vec![canonical.clone()];
+            while let Some(directory) = remaining.pop() {
+                let walk_error = |error| format!("遍历 {} 失败：{error}", directory.display());
+                for entry in std::fs::read_dir(&directory).map_err(walk_error)? {
+                    let entry = entry.map_err(walk_error)?;
+                    let kind = entry.file_type().map_err(walk_error)?;
+                    let path = entry.path();
+                    if kind.is_dir() {
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::fs::MetadataExt;
+                            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                            if entry.metadata().map_err(walk_error)?.file_attributes()
+                                & FILE_ATTRIBUTE_REPARSE_POINT
+                                != 0
+                            {
+                                continue;
+                            }
+                        }
+                        remaining.push(path);
+                    } else if kind.is_file() {
+                        let relative = path
+                            .strip_prefix(&canonical)
+                            .map_err(|_| format!("{raw} 的相对路径无效"))?;
+                        push_outgoing_source(&mut sources, &mut seen, &prefix, relative, &path)?;
+                    }
                 }
-                let relative = entry
-                    .path()
-                    .strip_prefix(&canonical)
-                    .map_err(|_| format!("{raw} 的相对路径无效"))?;
-                push_outgoing_source(&mut sources, &mut seen, &prefix, relative, entry.path())?;
             }
         } else if metadata.is_file() {
             let name = canonical
@@ -146,6 +163,7 @@ enum OutgoingItemSource {
 #[derive(Debug, Clone)]
 pub(super) struct StagedOutgoing {
     pub offer: Arc<TransferOffer>,
+    item_indices: HashMap<String, usize>,
     directory: Option<PathBuf>,
     sources: HashMap<String, OutgoingItemSource>,
     pub created_at_ms: i64,
@@ -176,7 +194,6 @@ impl PreparedSource {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ManagedMobilePath {
-    pub(crate) item_index: usize,
     pub(crate) item_id: String,
     pub(crate) path: PathBuf,
     size: u64,
@@ -261,7 +278,6 @@ impl NodeRuntime {
             let item = source.item(index, String::new());
             total_bytes = total_bytes.checked_add(item.size).ok_or("文件总大小溢出")?;
             originals.push(ManagedMobilePath {
-                item_index: index,
                 item_id: item.item_id.clone(),
                 path: source.path,
                 size: source.size,
@@ -388,12 +404,13 @@ impl NodeRuntime {
             .map_err(|error| format!("无法创建暂存目录：{error}"))?;
         staged.insert(
             offer.transfer_id.clone(),
-            StagedOutgoing {
+            Arc::new(StagedOutgoing {
+                item_indices: manifest_item_indices(&offer),
                 offer: offer.into(),
                 directory: Some(directory),
                 sources: HashMap::new(),
                 created_at_ms: now_millis(),
-            },
+            }),
         );
         Ok(())
     }
@@ -569,12 +586,13 @@ impl NodeRuntime {
             }
             self.staged_outgoing.lock().insert(
                 transfer_id.to_owned(),
-                StagedOutgoing {
+                Arc::new(StagedOutgoing {
+                    item_indices: HashMap::new(),
                     offer: offer.clone(),
                     directory: None,
                     sources: sources_by_item,
                     created_at_ms: now_millis(),
-                },
+                }),
             );
             prepares.remove(transfer_id);
         }
@@ -653,49 +671,44 @@ impl NodeRuntime {
         Ok(Some(format!("{:x}", hasher.finalize())))
     }
 
-    pub fn outgoing_item(&self, transfer_id: &str, item_id: &str) -> Option<TransferItem> {
-        self.staged_outgoing
-            .lock()
-            .get(transfer_id)?
-            .offer
-            .items
-            .iter()
-            .find(|item| item.item_id == item_id)
-            .cloned()
-    }
-
+    #[cfg(test)]
     pub fn outgoing_staged_target(&self, transfer_id: &str, item_id: &str) -> Option<PathBuf> {
         let staged = self.staged_outgoing.lock();
         let record = staged.get(transfer_id)?;
-        let index = record
-            .offer
-            .items
-            .iter()
-            .position(|item| item.item_id == item_id)?;
+        let index = record.item_indices.get(item_id)?;
         Some(record.directory.as_ref()?.join(format!("{index}.bin")))
     }
 
-    pub fn is_outgoing_item_ready(&self, transfer_id: &str, item_id: &str) -> bool {
-        self.staged_outgoing
-            .lock()
-            .get(transfer_id)
-            .is_some_and(|record| record.sources.contains_key(item_id))
+    pub(crate) fn outgoing_staging_item(
+        &self,
+        transfer_id: &str,
+        item_id: &str,
+    ) -> Option<(TransferItem, Option<PathBuf>)> {
+        let staged = self.staged_outgoing.lock();
+        let record = staged.get(transfer_id)?;
+        let index = *record.item_indices.get(item_id)?;
+        let path = record.directory.as_ref()?.join(format!("{index}.bin"));
+        Some((
+            record.offer.items[index].clone(),
+            (!record.sources.contains_key(item_id)).then_some(path),
+        ))
     }
 
     /// digest 是暂存上传实际写入内容的摘要，回填后随清单发给接收端。
-    pub fn mark_outgoing_item_staged(&self, transfer_id: &str, item_id: &str, digest: String) {
-        if let Some(record) = self.staged_outgoing.lock().get_mut(transfer_id) {
-            if let Some(item) = Arc::make_mut(&mut record.offer)
-                .items
-                .iter_mut()
-                .find(|item| item.item_id == item_id)
-            {
-                item.sha256 = digest;
-            }
-            record
-                .sources
-                .insert(item_id.to_string(), OutgoingItemSource::Staged);
-        }
+    pub fn mark_outgoing_item_staged(
+        &self,
+        transfer_id: &str,
+        item_id: &str,
+        digest: String,
+    ) -> Option<()> {
+        let mut staged = self.staged_outgoing.lock();
+        let record = Arc::make_mut(staged.get_mut(transfer_id)?);
+        let index = *record.item_indices.get(item_id)?;
+        Arc::make_mut(&mut record.offer).items[index].sha256 = digest;
+        record
+            .sources
+            .insert(item_id.to_string(), OutgoingItemSource::Staged);
+        Some(())
     }
 
     pub fn start_staged_transfer(
@@ -747,7 +760,7 @@ impl NodeRuntime {
             .staged_outgoing
             .lock()
             .remove(transfer_id)
-            .and_then(|record| record.directory);
+            .and_then(|record| record.directory.clone());
         let Some(directory) = directory else {
             return;
         };
@@ -841,7 +854,7 @@ impl NodeRuntime {
         item: &TransferItem,
         path: &Path,
         generation: u32,
-    ) -> Result<TransferProgress, (String, bool)> {
+    ) -> Result<Option<TransferProgress>, (String, bool)> {
         let file = tokio::fs::File::open(path)
             .await
             .map_err(|error| (format!("读取源文件失败：{error}"), false))?;
@@ -853,11 +866,14 @@ impl NodeRuntime {
         let runtime = self.clone();
         let progress_id = offer.transfer_id.clone();
         let item_id = item.item_id.clone();
+        let sent_bytes = Arc::new(AtomicU64::new(0));
+        let byte_counter = sent_bytes.clone();
         let stream = ReaderStream::with_capacity(file, OUTGOING_HASH_CHUNK_BYTES).scan(
             (0u64, Instant::now()),
             move |(sent, last_report), chunk| {
                 if let Ok(bytes) = &chunk {
                     *sent = sent.saturating_add(bytes.len() as u64);
+                    byte_counter.store(*sent, Ordering::Relaxed);
                     if last_report.elapsed() >= TRANSFER_PROGRESS_INTERVAL {
                         if let Some(progress) = runtime.report_transfer_progress(
                             &progress_id,
@@ -873,45 +889,69 @@ impl NodeRuntime {
                 std::future::ready(Some(chunk))
             },
         );
-        let response = self
-            .upload_http
-            .put(url)
-            .query(&crate::model::TransferAttempt {
-                retry_count: generation,
-            })
-            .header(crate::model::TARGET_HEADER, &offer.target_node_id)
-            .header(reqwest::header::CONTENT_TYPE, item.media_type.clone())
-            .body(reqwest::Body::wrap_stream(stream))
-            .send()
-            .await;
-        match response {
-            Ok(response) if response.status().is_success() => {
-                let progress = response
-                    .json::<TransferProgress>()
-                    .await
-                    .map_err(|error| (format!("接收端未返回传输进度：{error}"), true))?;
-                if progress.transfer_id != offer.transfer_id {
-                    return Err(("接收端返回了其他任务的进度".to_string(), false));
+        let mut request = std::pin::pin!(async {
+            let response = self
+                .upload_http
+                .put(url)
+                .query(&crate::model::TransferAttempt {
+                    retry_count: generation,
+                })
+                .header(crate::model::TARGET_HEADER, &offer.target_node_id)
+                .header(reqwest::header::CONTENT_TYPE, item.media_type.clone())
+                .body(reqwest::Body::wrap_stream(stream))
+                .send()
+                .await;
+            match response {
+                Ok(response) if response.status().is_success() => {
+                    let progress = response
+                        .json::<TransferProgress>()
+                        .await
+                        .map_err(|error| (format!("接收端未返回传输进度：{error}"), true))?;
+                    if progress.transfer_id != offer.transfer_id {
+                        return Err(("接收端返回了其他任务的进度".to_string(), false));
+                    }
+                    Ok(Some(progress))
                 }
-                Ok(progress)
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let retryable = status >= 500 || matches!(status, 408 | 425 | 429);
+                    let message = response
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("error")
+                                .and_then(|error| error.as_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| format!("接收端返回 {status}"));
+                    Err((message, retryable))
+                }
+                Err(error) => Err((format!("传输中断：{error}"), true)),
             }
-            Ok(response) => {
-                let status = response.status().as_u16();
-                let retryable = status >= 500 || matches!(status, 408 | 425 | 429);
-                let message = response
-                    .json::<serde_json::Value>()
-                    .await
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .get("error")
-                            .and_then(|error| error.as_str())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| format!("接收端返回 {status}"));
-                Err((message, retryable))
+        });
+        let mut observed = 0;
+        let mut last_progress = Instant::now();
+        let mut checks = tokio::time::interval(Duration::from_millis(250));
+        checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                result = &mut request => return result,
+                _ = checks.tick() => {
+                    if self.stopping.load(Ordering::SeqCst)
+                        || !self.transfer_upload_active(&offer.transfer_id, generation) {
+                        return Ok(None);
+                    }
+                    let sent = sent_bytes.load(Ordering::Relaxed);
+                    if sent != observed {
+                        observed = sent;
+                        last_progress = Instant::now();
+                    } else if last_progress.elapsed() >= TRANSFER_STREAM_IDLE_TIMEOUT {
+                        return Err(("接收端长时间没有确认传输进展".to_string(), true));
+                    }
+                }
             }
-            Err(error) => Err((format!("传输中断：{error}"), true)),
         }
     }
 
@@ -990,7 +1030,7 @@ impl NodeRuntime {
                 .transfers
                 .read()
                 .get(transfer_id)
-                .is_some_and(|record| record.received_items.contains(&item.item_id))
+                .is_some_and(|record| record.received_items.contains_key(&item.item_id))
             {
                 continue;
             }
@@ -1043,7 +1083,8 @@ impl NodeRuntime {
                     .put_outgoing_item(&base, &entry.offer, item, &path, generation)
                     .await
                 {
-                    Ok(progress) => break progress,
+                    Ok(Some(progress)) => break progress,
+                    Ok(None) => return Ok(()),
                     Err((message, retryable)) => {
                         if !retryable || attempt >= OUTGOING_ITEM_UPLOAD_ATTEMPTS {
                             return Err(self
@@ -1082,10 +1123,12 @@ impl NodeRuntime {
                 }
             }
         }
-        if self
-            .transfer(transfer_id)
-            .is_some_and(|record| record.progress.status == TransferStatus::Completed)
-        {
+        let completed = self
+            .transfers
+            .read()
+            .get(transfer_id)
+            .is_some_and(|record| record.progress.status == TransferStatus::Completed);
+        if completed {
             self.remove_outgoing_staging(transfer_id);
         }
         Ok(())

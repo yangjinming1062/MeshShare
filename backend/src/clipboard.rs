@@ -35,6 +35,12 @@ struct ClipboardRead {
 }
 
 #[cfg(all(feature = "gui", not(target_os = "android")))]
+enum SystemClipboardWrite {
+    Pending(ClipboardSnapshot),
+    Retry(ClipboardSnapshot, u64),
+}
+
+#[cfg(all(feature = "gui", not(target_os = "android")))]
 pub fn start_monitor(runtime: Arc<NodeRuntime>) {
     let changes = ClipboardChanges::new();
     thread::Builder::new()
@@ -71,37 +77,65 @@ fn monitor_loop(runtime: Arc<NodeRuntime>, changes: ClipboardChanges) {
             }
         };
         let mut last_change = None;
+        let mut write_retry = None;
         loop {
             if runtime.stopping.load(std::sync::atomic::Ordering::SeqCst) {
                 break 'monitor;
             }
             let observed_event_id = runtime.clipboard_event_id();
-            if let Some(snapshot) = runtime.take_system_clipboard_write() {
+            if let Some(write) = next_system_clipboard_write(
+                runtime.take_system_clipboard_write(),
+                write_retry.take(),
+                observed_event_id.as_deref(),
+                || changes.current(),
+            ) {
+                let (snapshot, initial_generation, expected_generation) = match write {
+                    SystemClipboardWrite::Pending(snapshot) => (snapshot, changes.current(), None),
+                    SystemClipboardWrite::Retry(snapshot, generation) => {
+                        (snapshot, None, Some(generation))
+                    }
+                };
+                let allow_write = || {
+                    expected_generation.is_none_or(|generation| {
+                        is_current_system_clipboard_retry(
+                            &snapshot,
+                            generation,
+                            runtime.clipboard_event_id().as_deref(),
+                            || changes.current(),
+                        )
+                    })
+                };
                 #[cfg(target_os = "macos")]
                 let result = {
                     let has_image = snapshot.image_png.is_some();
-                    let result =
-                        objc2::rc::autoreleasepool(|_| write_snapshot(&mut clipboard, snapshot));
+                    let result = objc2::rc::autoreleasepool(|_| {
+                        write_snapshot(&mut clipboard, &snapshot, allow_write)
+                    });
                     if has_image {
                         release_image_allocations();
                     }
                     result
                 };
                 #[cfg(not(target_os = "macos"))]
-                let result = write_snapshot(&mut clipboard, snapshot);
+                let result = write_snapshot(&mut clipboard, &snapshot, allow_write);
                 match result {
                     Ok(hash) => {
                         if let Some(hash) = hash {
                             last_hash = hash;
                         }
                         runtime.set_clipboard_available(current_session());
+                        continue;
                     }
                     Err(error) => {
                         eprintln!("写入系统剪贴板失败：{error}");
                         runtime.set_clipboard_unavailable(current_session(), error, true);
+                        if let Some(generation) = initial_generation {
+                            write_retry = Some((snapshot, generation));
+                            runtime.wait_for_system_clipboard_write(Duration::from_millis(350));
+                            continue;
+                        }
                     }
                 }
-                continue;
             }
             if !runtime
                 .sync_enabled
@@ -110,40 +144,27 @@ fn monitor_loop(runtime: Arc<NodeRuntime>, changes: ClipboardChanges) {
                 runtime.wait_for_system_clipboard_write(Duration::from_millis(500));
                 continue;
             }
-            let payload = read_changed_payload(
+            let read_result = read_changed_payload(
                 &mut last_change,
                 || changes.current(),
                 || read_payload(&mut clipboard),
+                |payload| {
+                    if runtime.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                        return false;
+                    }
+                    sync_system_clipboard_payload(
+                        &runtime,
+                        payload,
+                        observed_event_id.as_deref(),
+                        &mut last_hash,
+                    )
+                },
             );
             if runtime.stopping.load(std::sync::atomic::Ordering::SeqCst) {
                 break 'monitor;
             }
-            match payload {
-                Ok(payload) => {
-                    runtime.set_clipboard_available(current_session());
-                    if let Some((text, image)) = payload {
-                        #[cfg(target_os = "macos")]
-                        let large_image = image
-                            .as_ref()
-                            .is_some_and(|image| image.bytes.len() >= 16 * 1024 * 1024);
-                        let hash = system_payload_hash(text.as_deref(), image.as_ref());
-                        if hash != last_hash {
-                            last_hash = hash;
-                            let image_png = image.and_then(encode_image);
-                            runtime.create_local_clipboard(
-                                text,
-                                image_png,
-                                observed_event_id.as_deref(),
-                            );
-                        } else {
-                            drop(image);
-                        }
-                        #[cfg(target_os = "macos")]
-                        if large_image {
-                            release_image_allocations();
-                        }
-                    }
-                }
+            match read_result {
+                Ok(()) => runtime.set_clipboard_available(current_session()),
                 Err(error) => {
                     runtime.set_clipboard_unavailable(current_session(), error, true);
                     // 重建 Clipboard 前退避，避免读取持续失败时空转。
@@ -154,6 +175,67 @@ fn monitor_loop(runtime: Arc<NodeRuntime>, changes: ClipboardChanges) {
             runtime.wait_for_system_clipboard_write(Duration::from_millis(350));
         }
     }
+}
+
+#[cfg(all(feature = "gui", not(target_os = "android")))]
+fn next_system_clipboard_write(
+    pending: Option<ClipboardSnapshot>,
+    retry: Option<(ClipboardSnapshot, u64)>,
+    current_event_id: Option<&str>,
+    current_generation: impl FnOnce() -> Option<u64>,
+) -> Option<SystemClipboardWrite> {
+    if let Some(snapshot) = pending {
+        return Some(SystemClipboardWrite::Pending(snapshot));
+    }
+    let (snapshot, generation) = retry?;
+    is_current_system_clipboard_retry(&snapshot, generation, current_event_id, current_generation)
+        .then_some(SystemClipboardWrite::Retry(snapshot, generation))
+}
+
+#[cfg(all(feature = "gui", not(target_os = "android")))]
+fn is_current_system_clipboard_retry(
+    snapshot: &ClipboardSnapshot,
+    generation: u64,
+    current_event_id: Option<&str>,
+    current_generation: impl FnOnce() -> Option<u64>,
+) -> bool {
+    // 上次写失败后，本机的复制或新的共享事件都应优先处理。
+    Some(snapshot.event_id.as_str()) == current_event_id && current_generation() == Some(generation)
+}
+
+#[cfg(all(feature = "gui", not(target_os = "android")))]
+fn sync_system_clipboard_payload(
+    runtime: &NodeRuntime,
+    (text, image): ClipboardPayload,
+    observed_event_id: Option<&str>,
+    last_hash: &mut String,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    let large_image = image
+        .as_ref()
+        .is_some_and(|image| image.bytes.len() >= 16 * 1024 * 1024);
+    let hash = system_payload_hash(text.as_deref(), image.as_ref());
+    let handled = if hash == *last_hash {
+        drop(image);
+        true
+    } else {
+        let image_png = image.and_then(encode_image);
+        match runtime.create_local_clipboard(text, image_png, observed_event_id) {
+            Ok(_) => {
+                *last_hash = hash;
+                true
+            }
+            Err(error) => {
+                eprintln!("保存系统剪贴板失败：{error:#}");
+                false
+            }
+        }
+    };
+    #[cfg(target_os = "macos")]
+    if large_image {
+        release_image_allocations();
+    }
+    handled
 }
 
 #[cfg(all(feature = "gui", target_os = "macos"))]
@@ -234,22 +316,23 @@ fn read_changed_payload(
     last_change: &mut Option<u64>,
     current_change: impl Fn() -> Option<u64>,
     read: impl FnOnce() -> Result<ClipboardRead, String>,
-) -> Result<Option<ClipboardPayload>, String> {
+    handle: impl FnOnce(ClipboardPayload) -> bool,
+) -> Result<(), String> {
     let change = current_change();
     if change.is_some() && *last_change == change {
-        return Ok(None);
+        return Ok(());
     }
     let result = read();
     // 文字和图片分别读取。如果期间又发生复制，下轮再读同一份快照。
     if change.is_some() && current_change() != change {
-        return Ok(None);
+        return Ok(());
     }
     let result = result?;
-    // 空内容可能处于清空后尚未写入的间隙，部分读取也需要补读。
-    if result.complete && result.payload.is_some() {
+    // 空内容、部分读取和当前快照写入失败都可以在下轮重试。
+    if result.payload.is_some_and(handle) && result.complete {
         *last_change = change;
     }
-    Ok(result.payload)
+    Ok(())
 }
 
 #[cfg(all(feature = "gui", not(target_os = "android")))]
@@ -434,9 +517,10 @@ pub fn payload_hash(text: Option<&str>, image_png: Option<&[u8]>) -> String {
 #[cfg(all(feature = "gui", not(target_os = "android")))]
 fn write_snapshot(
     clipboard: &mut Clipboard,
-    snapshot: ClipboardSnapshot,
+    snapshot: &ClipboardSnapshot,
+    allow_write: impl FnOnce() -> bool,
 ) -> Result<Option<String>, String> {
-    if let Some(encoded) = snapshot.image_png {
+    if let Some(encoded) = snapshot.image_png.as_deref() {
         let bytes = BASE64
             .decode(encoded.as_bytes())
             .map_err(|error| error.to_string())?;
@@ -447,15 +531,22 @@ fn write_snapshot(
             bytes: Cow::Owned(decoded.into_raw()),
         };
         let hash = system_payload_hash(None, Some(&image));
+        // 解码大图期间可能发生新的复制，调用系统写入前再次确认。
+        if !allow_write() {
+            return Ok(None);
+        }
         clipboard
             .set_image(image)
             .map_err(|error| error.to_string())?;
         return Ok(Some(hash));
     }
-    if let Some(text) = snapshot.text {
-        let hash = system_payload_hash(Some(&text), None);
+    if let Some(text) = snapshot.text.as_deref() {
+        let hash = system_payload_hash(Some(text), None);
+        if !allow_write() {
+            return Ok(None);
+        }
         clipboard
-            .set_text(&*text)
+            .set_text(text)
             .map_err(|error| error.to_string())?;
         return Ok(Some(hash));
     }
@@ -475,39 +566,131 @@ mod tests {
 
         let mut seen = Some(12);
         let generation = || Some(13);
-        let partial = read_changed_payload(&mut seen, generation, || {
-            Ok(ClipboardRead {
-                payload: Some((Some("text".into()), None)),
-                complete: false,
-            })
-        })
-        .unwrap()
+        read_changed_payload(
+            &mut seen,
+            generation,
+            || {
+                Ok(ClipboardRead {
+                    payload: Some((Some("text".into()), None)),
+                    complete: false,
+                })
+            },
+            |(text, _)| {
+                assert_eq!(text.as_deref(), Some("text"));
+                true
+            },
+        )
         .unwrap();
-        assert_eq!(partial.0.as_deref(), Some("text"));
         assert_eq!(seen, Some(12));
 
-        let recovered = read_changed_payload(&mut seen, generation, || {
+        read_changed_payload(
+            &mut seen,
+            generation,
+            || {
+                Ok(ClipboardRead {
+                    payload: Some((
+                        Some("text".into()),
+                        Some(ImageData {
+                            width: 1,
+                            height: 1,
+                            bytes: vec![0, 0, 0, 255].into(),
+                        }),
+                    )),
+                    complete: true,
+                })
+            },
+            |(_, image)| {
+                assert!(image.is_some());
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, Some(13));
+        read_changed_payload(
+            &mut seen,
+            generation,
+            || panic!("已完整读取的变更无需重试"),
+            |_| panic!("已处理的剪贴板内容无需发布"),
+        )
+        .unwrap();
+    }
+
+    #[cfg(all(feature = "gui", not(target_os = "android")))]
+    #[test]
+    fn a_failed_clipboard_publication_leaves_the_same_generation_available_for_retry() {
+        use super::{read_changed_payload, ClipboardRead};
+
+        let mut seen = Some(12);
+        let read = || {
             Ok(ClipboardRead {
-                payload: Some((
-                    Some("text".into()),
-                    Some(ImageData {
-                        width: 1,
-                        height: 1,
-                        bytes: vec![0, 0, 0, 255].into(),
-                    }),
-                )),
+                payload: Some((Some("native copy".into()), None)),
                 complete: true,
             })
-        })
-        .unwrap()
+        };
+        read_changed_payload(&mut seen, || Some(13), read, |_| false).unwrap();
+        assert_eq!(seen, Some(12));
+        read_changed_payload(
+            &mut seen,
+            || Some(13),
+            read,
+            |(text, _)| {
+                assert_eq!(text.as_deref(), Some("native copy"));
+                true
+            },
+        )
         .unwrap();
-        assert!(recovered.1.is_some());
         assert_eq!(seen, Some(13));
-        assert!(read_changed_payload(&mut seen, generation, || {
-            panic!("已完整读取的变更无需重试")
-        })
-        .unwrap()
-        .is_none());
+    }
+
+    #[cfg(all(feature = "gui", not(target_os = "android")))]
+    #[test]
+    fn a_failed_system_write_retries_once_if_both_clipboards_are_unchanged() {
+        use super::{
+            is_current_system_clipboard_retry, next_system_clipboard_write, ClipboardSnapshot,
+            SystemClipboardWrite,
+        };
+        use crate::model::Hlc;
+
+        let snapshot = ClipboardSnapshot {
+            event_id: "shared".into(),
+            source_node_id: "peer".into(),
+            source_name: "peer".into(),
+            clock: Hlc {
+                physical_ms: 1,
+                logical: 0,
+                node_id: "peer".into(),
+            },
+            text: Some("shared copy".into()),
+            image_png: None,
+            updated_at_ms: 1,
+        };
+        let retry = || Some((snapshot.clone(), 12));
+        assert!(next_system_clipboard_write(None, retry(), Some("shared"), || Some(13)).is_none());
+        assert!(next_system_clipboard_write(None, retry(), Some("new"), || Some(12)).is_none());
+        assert!(next_system_clipboard_write(None, retry(), Some("shared"), || None).is_none());
+        let Some(SystemClipboardWrite::Retry(selected, generation)) =
+            next_system_clipboard_write(None, retry(), Some("shared"), || Some(12))
+        else {
+            panic!("eligible retry must be selected");
+        };
+        assert_eq!(selected.event_id, "shared");
+        assert!(!is_current_system_clipboard_retry(
+            &selected,
+            generation,
+            Some("shared"),
+            || Some(13),
+        ));
+
+        let fresh = ClipboardSnapshot {
+            event_id: "new".into(),
+            ..snapshot.clone()
+        };
+        let Some(SystemClipboardWrite::Pending(selected)) =
+            next_system_clipboard_write(Some(fresh), retry(), Some("new"), || Some(13))
+        else {
+            panic!("new event must replace pending retry");
+        };
+        assert_eq!(selected.event_id, "new");
     }
 
     #[test]

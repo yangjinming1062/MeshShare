@@ -4,7 +4,8 @@ use super::*;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct TransferHistoryStore {
     pub(super) entries: Vec<TransferHistoryEntry>,
-    pub(super) pending_deletions: HashMap<String, Vec<String>>,
+    #[serde(default, rename = "pending_deletion_revisions")]
+    pub(super) pending_deletions: HashMap<String, Vec<TransferHistoryRevision>>,
 }
 
 impl NodeRuntime {
@@ -60,19 +61,12 @@ impl NodeRuntime {
         }
     }
 
-    fn mobile_history_entry(&self, record: &MobileTransferRecord) -> TransferHistoryEntry {
-        let peer_name = self
-            .mobile_sessions
-            .read()
-            .get(&record.session_id)
-            .map(|session| session.label.clone())
-            .filter(|label| !label.trim().is_empty())
-            .unwrap_or_else(|| "网页会话".to_string());
+    fn mobile_history_entry(record: &MobileTransferRecord) -> TransferHistoryEntry {
         TransferHistoryEntry {
             transfer_id: record.progress.transfer_id.clone(),
             direction: "send".to_string(),
             peer_node_id: record.session_id.clone(),
-            peer_name,
+            peer_name: record.session_label.clone(),
             status: record.progress.status.clone(),
             completed_bytes: record.progress.completed_bytes,
             total_bytes: record.progress.total_bytes,
@@ -106,10 +100,40 @@ impl NodeRuntime {
         }
     }
 
+    /// 更新仍保留的同一代次历史，已清除的记录不重新插入。
+    fn refresh_transfer_history(&self, mut entry: TransferHistoryEntry) {
+        let mut store = self.transfer_history.lock();
+        let Some(index) = store.entries.iter().position(|saved| {
+            saved.session_id == entry.session_id
+                && saved.transfer_id == entry.transfer_id
+                && saved.peer_node_id == entry.peer_node_id
+                && saved.retry_count == entry.retry_count
+        }) else {
+            return;
+        };
+        entry.finished_at_ms = store.entries[index].finished_at_ms;
+        if store.entries[index] != entry {
+            let mut next = store.clone();
+            next.entries[index] = entry;
+            match persist_transfer_history(&self.data_dir, &next) {
+                Ok(()) => *store = next,
+                Err(error) => eprintln!("更新传输历史失败：{error}"),
+            }
+        }
+    }
+
+    pub(super) fn refresh_terminal_transfer_history(&self, record: &TransferRecord) {
+        self.refresh_transfer_history(self.history_entry(record));
+    }
+
     pub(super) fn record_terminal_mobile_transfer(&self, record: &MobileTransferRecord) {
         if is_terminal_transfer(&record.progress.status) {
-            self.push_transfer_history(self.mobile_history_entry(record));
+            self.push_transfer_history(Self::mobile_history_entry(record));
         }
+    }
+
+    pub(super) fn refresh_terminal_mobile_transfer_history(&self, record: &MobileTransferRecord) {
+        self.refresh_transfer_history(Self::mobile_history_entry(record));
     }
 
     pub(super) fn remove_transfer_history_entry(&self, transfer_id: &str) {
@@ -144,26 +168,32 @@ impl NodeRuntime {
         let mut store = self.transfer_history.lock();
         let mut next = store.clone();
         let mut peers = HashSet::new();
-        next.entries.retain(|entry| {
+        let mut retained = Vec::new();
+        for entry in next.entries {
             if session_id.is_some_and(|id| entry.session_id.as_deref() != Some(id)) {
-                return true;
+                retained.push(entry);
+                continue;
             }
             if entry.session_id.is_none() && entry.peer_node_id != self_id {
+                let revision = TransferHistoryRevision {
+                    transfer_id: entry.transfer_id,
+                    retry_count: entry.retry_count,
+                };
                 let queue = next
                     .pending_deletions
                     .entry(entry.peer_node_id.clone())
                     .or_default();
-                if !queue.contains(&entry.transfer_id) {
-                    if queue.len() == MAX_HISTORY_DELETE_BATCH {
-                        queue.remove(0);
-                        eprintln!("对端的历史删除通知达到上限，已丢弃最早一条");
-                    }
-                    queue.push(entry.transfer_id.clone());
+                if !queue.contains(&revision) {
+                    anyhow::ensure!(
+                        queue.len() < MAX_HISTORY_DELETE_BATCH,
+                        "对端有过多尚未确认的历史删除，请连接对端后重试"
+                    );
+                    queue.push(revision);
                 }
-                peers.insert(entry.peer_node_id.clone());
+                peers.insert(entry.peer_node_id);
             }
-            false
-        });
+        }
+        next.entries = retained;
         let cleared = store.entries.len() - next.entries.len();
         if cleared == 0 {
             return Ok(0);
@@ -178,64 +208,107 @@ impl NodeRuntime {
     }
 
     /// 只删除与发送方配对的记录，网页会话记录不参与同步删除。
-    pub fn forget_transfer_history_from_peer(
+    pub(crate) fn forget_transfer_history_from_peer(
         &self,
         peer_id: &str,
-        transfer_ids: &[String],
-    ) -> usize {
-        if transfer_ids.is_empty() {
-            return 0;
+        revisions: &[TransferHistoryRevision],
+    ) -> anyhow::Result<(usize, Vec<TransferHistoryRevision>)> {
+        let self_id = self.node_id();
+        // 终态写入也持有 transfers 锁。可能新建同代次历史时，等待下一次删除重发。
+        let transfers = self.transfers.read();
+        let confirmed = revisions
+            .iter()
+            .filter(|revision| {
+                let Some(record) = transfers.get(&revision.transfer_id) else {
+                    return true;
+                };
+                let offer = record.offer();
+                let paired = (offer.source_node_id == peer_id && offer.target_node_id == self_id)
+                    || (offer.target_node_id == peer_id && offer.source_node_id == self_id);
+                let progress = &record.progress;
+                !paired
+                    || match revision.retry_count.cmp(&progress.retry_count) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Equal => is_terminal_transfer(&progress.status),
+                        std::cmp::Ordering::Greater => {
+                            !transfer::accepts_newer_attempt(&progress.status)
+                        }
+                    }
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if confirmed.is_empty() {
+            return Ok((0, confirmed));
         }
         let mut store = self.transfer_history.lock();
-        let previous = store.clone();
-        let before = store.entries.len();
-        store.entries.retain(|entry| {
+        let mut next = store.clone();
+        next.entries.retain(|entry| {
             !(entry.session_id.is_none()
                 && entry.peer_node_id == peer_id
-                && transfer_ids.contains(&entry.transfer_id))
+                && confirmed.iter().any(|key| {
+                    key.transfer_id == entry.transfer_id && key.retry_count == entry.retry_count
+                }))
         });
-        let removed = before.saturating_sub(store.entries.len());
-        if removed == 0 {
-            return 0;
+        let removed = store.entries.len() - next.entries.len();
+        if removed != 0 {
+            persist_transfer_history(&self.data_dir, &next)?;
+            *store = next;
         }
-        if let Err(error) = persist_transfer_history(&self.data_dir, &store) {
-            *store = previous;
-            eprintln!("保存传输历史同步删除失败：{error}");
-            return 0;
-        }
-        removed
+        Ok((removed, confirmed))
     }
 
     pub fn flush_history_deletions(&self, peer_id: &str) -> bool {
+        let entries = self
+            .transfer_history
+            .lock()
+            .pending_deletions
+            .get(peer_id)
+            .cloned();
+        let Some(entries) = entries else {
+            return false;
+        };
+        let supported = self.peers.read().get(peer_id).map(|peer| {
+            peer.capabilities
+                .iter()
+                .any(|item| item == TRANSFER_HISTORY_CAPABILITY)
+        });
+        let Some(supported) = supported else {
+            return false;
+        };
+        if supported {
+            return self.send_to_peer(peer_id, WireMessage::TransferHistoryDelete { entries });
+        }
+        if let Err(error) = self.confirm_history_deletions(peer_id, &entries) {
+            eprintln!("更新传输历史待投递记录失败：{error}");
+        }
+        false
+    }
+
+    pub(crate) fn confirm_history_deletions(
+        &self,
+        peer_id: &str,
+        confirmed: &[TransferHistoryRevision],
+    ) -> anyhow::Result<()> {
         let mut store = self.transfer_history.lock();
-        let Some(ids) = store.pending_deletions.get(peer_id) else {
-            return false;
+        let Some(pending) = store.pending_deletions.get(peer_id) else {
+            return Ok(());
         };
-        // 已完成 Hello 的节点才有能力声明；离线或队列已满时保留通知。
-        let peers = self.peers.read();
-        let Some(peer) = peers.get(peer_id) else {
-            return false;
-        };
-        let supported = peer
-            .capabilities
+        let remaining = pending
             .iter()
-            .any(|item| item == TRANSFER_HISTORY_CAPABILITY);
-        if supported
-            && !self.send_to_peer(
-                peer_id,
-                WireMessage::TransferHistoryDeleted {
-                    transfer_ids: ids.clone(),
-                },
-            )
-        {
-            return false;
+            .filter(|item| !confirmed.contains(item))
+            .cloned()
+            .collect::<Vec<_>>();
+        if remaining.len() != pending.len() {
+            let mut next = store.clone();
+            if remaining.is_empty() {
+                next.pending_deletions.remove(peer_id);
+            } else {
+                next.pending_deletions.insert(peer_id.to_owned(), remaining);
+            }
+            persist_transfer_history(&self.data_dir, &next)?;
+            *store = next;
         }
-        drop(peers);
-        store.pending_deletions.remove(peer_id);
-        if let Err(error) = persist_transfer_history(&self.data_dir, &store) {
-            eprintln!("保存传输历史失败：{error}");
-        }
-        supported
+        Ok(())
     }
 }
 
@@ -270,8 +343,12 @@ pub(super) fn load_transfer_history(data_dir: &Path) -> TransferHistoryStore {
         if peer_id.is_empty() || peer_id.len() > 256 {
             return false;
         }
-        ids.retain(|id| !id.trim().is_empty() && id.len() <= 256);
-        ids.dedup();
+        let mut seen = HashSet::new();
+        ids.retain(|entry| {
+            !entry.transfer_id.trim().is_empty()
+                && entry.transfer_id.len() <= 256
+                && seen.insert(entry.clone())
+        });
         ids.truncate(MAX_HISTORY_DELETE_BATCH);
         !ids.is_empty()
     });

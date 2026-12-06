@@ -3,13 +3,13 @@
   import { open } from '@tauri-apps/plugin-dialog';
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
-  import { buildOffer, uploadItems, randomId, uploadFileWithRetry } from './upload';
+  import { applyBrowserUploadProgress, buildOffer, FAILED_UPLOAD_POLL_MS, uploadItems, randomId, uploadFileWithRetry, type BrowserUploadRetry } from './upload';
   import { snapshotRead } from './snapshotRead';
   import { filesFromDataTransfer } from './drop';
   import { HEADLESS_CAPABILITY, REMOTE_MANAGEMENT_CAPABILITY, canOpenRemoteSettings, peerTargetBase, peerTargetCandidates, type PeerWebContext } from './peers';
-  import { ApiError, NODE_PROTOCOL_VERSION, responseError, isTransportFailure, withPeerAddress, apiUrl, cancelOutgoingStaging, clearClipboardHistory, clearTransferHistory, completeMobileItem, createMobileSession, createMobileTransfer, sendManagedPathsToMobile, createOutgoingStaging, dismissMobileTransfer, dismissTransfer, getClipboard, isNewerClipboardSnapshot, getClipboardHistory, getClipboardHistoryDetail, getInfo, getMetrics, getMobileSessions, getMobileTransfers, getPeers, getSettings, getTransferHistory, getTransfers, initApi, mobileDownloadUrl, patchSettings, request, requestUpdateCheck, restartService, requestWithTimeout, outgoingPathsApi, restoreClipboardHistory, setApiTarget, startOutgoingStaging, websocketUrl, type ManagedRequestTarget, type RequestTarget } from './api';
-  import { saveMobileResponse, type MobileDirectoryHandle } from './mobileSave';
-  import { mergeTransferProgress, reconcileTransfers } from './transferProgress';
+  import { ApiError, NODE_PROTOCOL_VERSION, isTransportFailure, withPeerAddress, apiUrl, cancelOutgoingStaging, clearClipboardHistory, clearTransferHistory, completeMobileItem, createMobileSession, createMobileTransfer, sendManagedPathsToMobile, createOutgoingStaging, dismissMobileTransfer, dismissTransfer, getClipboard, isNewerClipboardSnapshot, getClipboardHistory, getClipboardHistoryDetail, getInfo, getMetrics, getMobileSessions, getMobileTransfers, getPeers, getSettings, getTransferHistory, getTransfers, initApi, mobileDownloadUrl, patchSettings, request, requestUpdateCheck, restartService, requestWithTimeout, outgoingPathsApi, restoreClipboardHistory, setApiTarget, startOutgoingStaging, websocketUrl, type ManagedRequestTarget, type RequestTarget } from './api';
+  import { fetchAndSaveMobileFile, isSavedMobileFileCurrent, type MobileDirectoryHandle, type SavedMobileFile } from './mobileSave';
+  import { clearResolvedFailure, mergeTransferProgress, reconcileTransfers } from './transferProgress';
   import type { AndroidReceiveStorage, AddressInfo, ClipboardHistoryDetail, ClipboardHistoryItem, ClipboardHistoryMode, ClipboardHistorySettings, ClipboardSnapshot, ClipboardStatus, HardwareMetrics, MobileSession, MobileTransferView, MonitorCapabilities, MonitorTarget, NodeInfo, NodeSettings, PeerInfo, PhoneTransfer, ReceiveMode, ReceiveSettings, TransferFailure, TransferHistoryEntry, TransferItem, TransferOffer, TransferPrepare, TransferProgress, UpdateFrequency, UpdateStatus, WireMessage } from './types';
   import { clipboardHistoryRetentionLabel, isActiveTransferStatus, transferHistoryForSessionView, transferHistoryLocation, transferItemKey, updateFrequencyLabel, webSessionLabel } from './format';
   import type TerminalWorkspace from './components/TerminalWorkspace.svelte';
@@ -165,7 +165,7 @@
   }
   type TransferRoute = { target: string; peer: PeerInfo };
   type UploadFiles = { files: File[]; offer: TransferOffer; completedItemIds: Set<string>; attempts: number; controller?: AbortController };
-  type PendingUpload = TransferRoute & UploadFiles;
+  type PendingUpload = TransferRoute & UploadFiles & BrowserUploadRetry;
   type MobileUpload = UploadFiles & { sessionId: string; readonly base: string; failure?: TransferFailure };
   const pendingUploads = new Map<string, PendingUpload>();
   let remoteMode = false;
@@ -174,21 +174,23 @@
   let localMobileRead: Promise<MobileTransferView[]> | undefined;
   // 用户取消时通知任务所属节点；离开界面只停止页面的准备工作。
   const prepareTasks = new Map<string, { controller: AbortController; cancel: (id: string) => Promise<unknown> }>();
-  let mobileDownloading = new Set<string>();
-  type PendingMobileCompletion = { directory: MobileDirectoryHandle; fileName: string };
-  const pendingMobileCompletions = new Map<string, PendingMobileCompletion>();
+  let mobileDownloads = new Map<string, AbortController>();
+  const mobileDownloadPaused = new Set<string>();
+  const pendingMobileCompletions = new Map<string, Map<string, SavedMobileFile>>();
   let mobileBrowserDownloadStarted = new Set<string>();
   const MAX_UPLOAD_ATTEMPTS = 6;
   const MOBILE_SESSION_KEY = 'meshshare-mobile-session';
   const REMOTE_FILES_CAPABILITY = 'management.files.v1';
   const WS_RECONNECT_BASE_MS = 1500;
   const WS_RECONNECT_MAX_MS = 30000;
+  const NATIVE_TRANSFER_RESYNC_MS = 15_000;
   let mobileReceiveDirectory: MobileDirectoryHandle | null = null;
   let pageStopped = false;
   let wsReconnectTimer: number | undefined;
   let wsReconnectAttempt = 0;
   let wsPingTimer: number | undefined;
   let targetGeneration = 0;
+  let nativeTransferReadAt = -Infinity;
   let rediscoveringGeneration: number | undefined;
   const nodeRead = snapshotRead(refreshTarget);
   const clipboardRead = snapshotRead(readSharedClipboard);
@@ -197,12 +199,15 @@
   const FAILURE_RETENTION_MS = 24 * 60 * 60 * 1000;
   const MAX_FAILURES = 20;
   const dismissedFailures = new Map<string, number>();
+  const transferDetails = new Map<string, number>();
 
   function resetSnapshotReads() {
     nodeRead.reset();
     clipboardRead.reset();
     historyRead.reset();
     clipboardRequest?.abort();
+    nativeTransferReadAt = -Infinity;
+    transferDetails.clear();
   }
 
   $: mobileAddress = mobileAddresses.find((address) => address.url === selectedAddress);
@@ -304,7 +309,11 @@
   }
 
   function observeFailure(progress: TransferProgress) {
-    if (progress.status !== 'failed') return;
+    if (progress.status !== 'failed') {
+      const unresolved = clearResolvedFailure(failures, progress);
+      if (unresolved !== failures) failures = unresolved;
+      return;
+    }
     if (dismissedFailures.has(progress.transfer_id)) return;
     const pending = pendingMobileUploads.get(progress.transfer_id);
     const existing = failures.find((failure) => failure.progress.transfer_id === progress.transfer_id) ?? pending?.failure;
@@ -326,6 +335,8 @@
       if (!current()) return;
       transferHistory = entries;
       transferHistoryReady = true;
+      const unresolved = entries.reduce(clearResolvedFailure, failures);
+      if (unresolved !== failures) failures = unresolved;
     } catch (error) {
       if (current()) console.error('读取传输历史失败', error);
     }
@@ -520,6 +531,7 @@
       if (timer) window.clearInterval(timer);
       for (const { controller } of prepareTasks.values()) controller.abort();
       for (const pending of [...pendingUploads.values(), ...pendingMobileUploads.values()]) pending.controller?.abort();
+      resetMobileDownloads();
       if (wsReconnectTimer) window.clearTimeout(wsReconnectTimer);
       wsReconnectTimer = undefined;
       if (wsPingTimer) window.clearInterval(wsPingTimer);
@@ -607,17 +619,20 @@
   /** 文件由持有源内容的一端推进，节点概览的可用性不影响传输。 */
   async function refreshTransfers(current: () => boolean, target: string) {
     const atRequest = new Map(transfers.map(item => [item.transfer_id, item]));
-    for (const [id, pending] of pendingUploads) {
-      const progress = atRequest.get(id);
-      if (progress && isActiveTransferStatus(progress.status)) void pollTransfer(id, pending);
-    }
-    const [native, views] = await Promise.all([
-      isWeb ? [] : getTransfers(target),
-      refreshMobileTransfers(current, target),
-    ]);
+    const mobileAtRequest = mobileTransfers;
+    for (const pending of pendingUploads.values()) void pollTransfer(pending);
+    const now = performance.now();
+    const readNative = !isWeb && (ws?.readyState !== WebSocket.OPEN || now - nativeTransferReadAt >= NATIVE_TRANSFER_RESYNC_MS);
+    if (readNative) nativeTransferReadAt = now;
+    const [native, views] = await Promise.all([readNative ? getTransfers(target).catch((error) => {
+      if (current() && nativeTransferReadAt === now) nativeTransferReadAt = -Infinity;
+      throw error;
+    }) : undefined, refreshMobileTransfers(current, target)]);
     if (!current()) return;
+    const mobileIds = new Set([...mobileAtRequest, ...views].map(({ progress }) => progress.transfer_id));
     const nextTransfers = isWeb ? [] : [
-      ...native, ...views.map(({ progress }) => ({ ...progress, direction: 'send' as const })),
+      ...(native ?? transfers.filter((item) => !mobileIds.has(item.transfer_id) && !pendingUploads.has(item.transfer_id))),
+      ...views.map(({ progress }) => ({ ...progress, direction: 'send' as const })),
     ];
     transfers = reconcileTransfers(transfers, nextTransfers, (item) => isActiveTransferStatus(item.status)
       && (pendingUploads.has(item.transfer_id) || atRequest.get(item.transfer_id) !== item));
@@ -661,10 +676,15 @@
     if (!current()) return views;
     mobileTransfers = views;
     if (isWeb) {
+      const receiving = new Set(views.filter(({ progress }) => progress.status === 'ready' || progress.status === 'delivered')
+        .map(({ progress }) => progress.transfer_id));
+      for (const id of mobileDownloadPaused) if (!receiving.has(id)) mobileDownloadPaused.delete(id);
+      for (const id of pendingMobileCompletions.keys()) if (!receiving.has(id)) pendingMobileCompletions.delete(id);
       for (const view of views) {
         observeFailure({ ...view.progress, direction: 'receive' });
-        if (mobileReceiveDirectory) void downloadMobileTransfer(view);
-        else {
+        if (mobileReceiveDirectory) {
+          if (view.progress.status === 'ready' && !mobileDownloadPaused.has(view.progress.transfer_id)) void downloadMobileTransfer(view);
+        } else {
           autoStartMobileDownloads(view);
           pruneMobileDownloadKeys(view);
         }
@@ -970,6 +990,7 @@
       return;
     }
     if (type === 'Hello') {
+      nativeTransferReadAt = -Infinity;
       void refresh().catch(() => { /* 定期刷新负责重新发现并报告离线。 */ });
       return;
     }
@@ -995,11 +1016,31 @@
       void historyRead.refresh(true);
       return;
     }
-    // 进度同时携带清单与接收状态。网页只展示页面发起的发送和会话下载。
+    // 网页只展示页面发起的发送和会话下载。
     if (type === 'TransferProgress' && !isWeb) {
-      const progress = payload.progress;
-      const next = recordProgress(progress);
-      if (!isActiveTransferStatus(next.status)) void historyRead.refresh(true);
+      const next = recordProgress(payload.progress);
+      if (!next.offer) void readTransferDetails(next.transfer_id);
+      if (!isActiveTransferStatus(next.status)) void historyRead.refresh(true).catch((error) => console.error('刷新传输历史失败', error));
+    }
+  }
+
+  async function readTransferDetails(id: string) {
+    if (transferDetails.has(id)) return;
+    const generation = targetGeneration;
+    transferDetails.set(id, generation);
+    try {
+      const progress = await requestWithTimeout<TransferProgress>(
+        `/api/v1/transfers/${encodeURIComponent(id)}/status`, {}, activeBaseUrl,
+      );
+      if (!pageStopped && generation === targetGeneration) recordProgress(progress);
+    } catch (error) {
+      // 快照刷新会补齐短暂丢失的清单；已移除的任务无需再读。
+      if (!(error instanceof ApiError && error.status === 404) && generation === targetGeneration) {
+        nativeTransferReadAt = -Infinity;
+        console.warn('读取传输清单失败', error);
+      }
+    } finally {
+      if (transferDetails.get(id) === generation) transferDetails.delete(id);
     }
   }
 
@@ -1028,6 +1069,7 @@
       if (!(error instanceof ApiError && error.status === 404)) throw error;
       if (session === mobileSessionId) {
         mobileSessionId = '';
+        resetMobileDownloads();
         resetTransferHistory();
         window.sessionStorage.removeItem(MOBILE_SESSION_KEY);
       }
@@ -1086,7 +1128,7 @@
       await chooseReceiveDirectory(mode, scope);
       return;
     }
-    await saveReceiveSettings(scope, mode, path);
+    await saveReceiveSettings(scope, mode);
   }
 
   async function chooseReceiveDirectory(mode?: ReceiveMode, scope = settingsScope(true)) {
@@ -1121,12 +1163,7 @@
   async function saveReceiveSettings(scope: SettingsScope, mode: ReceiveMode | undefined, defaultPath?: string | null) {
     await saveSettings(
       scope,
-      async (target) => {
-        // 只改目录时，保留选择期间其他客户端已经保存的接收方式。
-        const nextMode = mode ?? (await getSettings(target)).receive_settings.mode;
-        if (!scope.isCurrent()) return;
-        return patchSettings({ receive_settings: { mode: nextMode, default_path: defaultPath ?? null } }, target);
-      },
+      (target) => patchSettings({ receive_settings: { mode, default_path: defaultPath } }, target),
       ({ receive_settings: saved }) => mode === undefined || (saved.default_path && saved.default_path !== scope.snapshot.receive_settings.default_path)
         ? '默认接收目录已保存'
         : saved.mode === 'auto' ? '已启用自动接收' : '已设为每次确认',
@@ -1461,7 +1498,7 @@
     let picked: string | string[] | null = null;
     try {
       picked = folder
-        ? await open({ directory: true, multiple: false, title: '选择要发送的文件夹' })
+        ? await open({ directory: true, multiple: false, title: '选择要发送的文件夹（跳过空子目录）' })
         : await open({ multiple: true, title: '选择要发送的文件' });
     } catch (error) {
       showTransientNotice(error instanceof Error ? error.message : '无法打开文件选择器', 6000);
@@ -1624,7 +1661,15 @@
       return;
     }
     const generation = targetGeneration;
-    const files = event.dataTransfer ? await filesFromDataTransfer(event.dataTransfer) : [];
+    let files: File[];
+    try {
+      files = event.dataTransfer ? await filesFromDataTransfer(event.dataTransfer) : [];
+    } catch (error) {
+      if (!pageStopped && generation === targetGeneration) {
+        showTransientNotice(error instanceof Error ? error.message : '无法读取拖入文件', 6000);
+      }
+      return;
+    }
     if (!files.length || generation !== targetGeneration || pageStopped) return;
     if ('peer' in recipient) await sendFiles(recipient.peer, files);
     else await sendFilesToMobile(recipient.mobile, files);
@@ -1713,7 +1758,7 @@
     dismissedFailures.clear();
     mobileSessions = [];
     mobileTransfers = [];
-    mobileBrowserDownloadStarted = new Set();
+    resetMobileDownloads();
     mobileAddresses = [];
     selectedAddress = '';
     mobileQr = null;
@@ -2005,14 +2050,16 @@
     selectedPeer = null;
     const offer = buildOffer(source, peer.node_id, files);
     try {
-      const pending: PendingUpload = { target: candidates[0], peer, files, offer, completedItemIds: new Set(), attempts: 0 };
+      const pending: PendingUpload = {
+        target: candidates[0], peer, files, offer, completedItemIds: new Set(),
+        attempts: 0, retryCount: 0, nextPollAt: 0,
+      };
       const created = await createTransferOnCandidates(offer, pending);
       if (created.status === 'failed') {
         throw new Error(created.error ?? '无法创建传输');
       }
       pendingUploads.set(offer.transfer_id, pending);
-      transfers = [{ ...created, offer: created.offer ?? offer, direction: 'send' }, ...transfers];
-      void pollTransfer(offer.transfer_id, pending);
+      updateBrowserUpload(pending, { ...created, offer: created.offer ?? offer });
       showTransientNotice('已发送传输请求', 3600);
     } catch (error) {
       const message = describeTransferFailure(error, peer.node_name, candidates.join('、'));
@@ -2058,6 +2105,7 @@
       await uploadItems(pending.offer, pending.files, controller.signal, (item, file) => route((base, nodeId) =>
         uploadFileWithRetry(apiUrl(path + '/items/' + encodeURIComponent(item.item_id) + attemptQuery, base), file, item.media_type, nodeId, controller.signal)
       ), pending.completedItemIds);
+      controller.signal.throwIfAborted();
       pending.attempts = 0;
       if (visible()) showTransientNotice(mobile ? '文件已准备好，网页端可以下载' : '文件发送完成');
     } catch (error) {
@@ -2080,74 +2128,68 @@
     }
   }
 
-  async function acceptMobileTransfer(view: MobileTransferView) {
-    if (!mobileSessionId) return;
-    const sessionId = mobileSessionId;
-    try {
-      await request(`/api/v1/mobile/transfers/${encodeURIComponent(view.progress.transfer_id)}/accept`, {
-        method: 'POST',
-        body: JSON.stringify({ session_id: sessionId }),
-      });
-    } catch (error) {
-      showTransientNotice(error instanceof Error ? error.message : '无法接收文件', 6000);
-      return;
-    }
-    showTransientNotice('已接受，正在等待发送方上传', 3000);
-    await refresh();
-  }
-
   function autoStartMobileDownloads(view: MobileTransferView) {
     if (view.progress.status !== 'ready' || mobileReceiveDirectory) return;
+    const provided = new Set([...view.downloaded_item_ids, ...(view.retryable_download_item_ids ?? [])]);
+    const startedCount = mobileBrowserDownloadStarted.size;
     for (const item of view.progress.offer?.items ?? []) {
-      if (view.downloaded_item_ids.includes(item.item_id)) continue;
+      if (provided.has(item.item_id)) continue;
       startMobileBrowserDownload(view, item, true);
     }
+    if (mobileBrowserDownloadStarted.size !== startedCount) mobileBrowserDownloadStarted = mobileBrowserDownloadStarted;
   }
 
   function pruneMobileDownloadKeys(view: MobileTransferView) {
-    const downloaded = view.downloaded_item_ids;
-    if (!downloaded.length) return;
-    const started = new Set(mobileBrowserDownloadStarted);
+    const id = view.progress.transfer_id;
     let changed = false;
-    for (const item of view.progress.offer?.items ?? []) {
-      if (downloaded.includes(item.item_id) && started.delete(transferItemKey(view.progress.transfer_id, item.item_id))) changed = true;
+    for (const item of [...view.downloaded_item_ids, ...(view.retryable_download_item_ids ?? [])]) {
+      if (mobileBrowserDownloadStarted.delete(transferItemKey(id, item))) changed = true;
     }
-    if (changed) mobileBrowserDownloadStarted = started;
+    if (changed) mobileBrowserDownloadStarted = mobileBrowserDownloadStarted;
   }
 
-  async function rejectMobileTransfer(view: MobileTransferView) {
-    if (!mobileSessionId) return;
-    await request(`/api/v1/mobile/transfers/${encodeURIComponent(view.progress.transfer_id)}/reject`, {
-      method: 'POST',
-      body: JSON.stringify({ session_id: mobileSessionId }),
-    }).catch((error) => { showTransientNotice(error instanceof Error ? error.message : '无法拒绝文件', 6000); });
-    await refresh();
+  async function changeMobileTransfer(view: MobileTransferView, action: 'accept' | 'reject' | 'cancel') {
+    const id = view.progress.transfer_id;
+    const running = action === 'cancel' && mobileDownloads.get(id);
+    if (running) {
+      running.abort(new Error('已停止保存，可继续接收剩余文件'));
+      return;
+    }
+    if (!mobileSessionId || transferActionBusy) return;
+    transferActionBusy = id;
+    try {
+      await requestWithTimeout(`/api/v1/mobile/transfers/${encodeURIComponent(id)}/${action}`, {
+        method: 'POST', body: JSON.stringify({ session_id: mobileSessionId }),
+      }, activeBaseUrl);
+      if (action === 'accept') showTransientNotice('已接受，正在等待发送方上传', 3000);
+    } catch (error) {
+      showTransientNotice(error instanceof Error ? error.message : '无法更新网页传输', 6000);
+    } finally {
+      transferActionBusy = '';
+      void refresh().catch(() => {});
+    }
   }
 
-  async function cancelMobileTransfer(view: MobileTransferView) {
-    if (!mobileSessionId) return;
-    await request(`/api/v1/mobile/transfers/${encodeURIComponent(view.progress.transfer_id)}/cancel`, {
-      method: 'POST',
-      body: JSON.stringify({ session_id: mobileSessionId }),
-    }).catch((error) => { showTransientNotice(error instanceof Error ? error.message : '无法取消文件', 6000); });
-    await refresh();
+  function updateBrowserUpload(pending: PendingUpload, progress: TransferProgress) {
+    const next = recordProgress({ ...progress, direction: 'send' });
+    if (applyBrowserUploadProgress(pending, next, performance.now())) {
+      void uploadPendingFiles(pending, pending.retryCount);
+    }
+    if (!isActiveTransferStatus(next.status) && next.status !== 'failed') forgetPendingTransfer(pending.offer.transfer_id);
   }
 
-  /** 页面直发的状态由接收节点持有；一次只轮询同一任务一次，下次刷新继续。 */
-  async function pollTransfer(id: string, route: TransferRoute) {
-    if (watching.has(id)) return;
+  /** 页面持有源文件期间继续查询接收端，失败任务降低轮询频率。 */
+  async function pollTransfer(pending: PendingUpload) {
+    const id = pending.offer.transfer_id;
+    if (pending.controller || watching.has(id) || pending.nextPollAt > performance.now()) return;
     watching.add(id);
     try {
-      const progress = await onTransferRoute(route, (base, nodeId) => requestWithTimeout<TransferProgress>(
+      const progress = await onTransferRoute(pending, (base, nodeId) => requestWithTimeout<TransferProgress>(
         `/api/v1/transfers/${encodeURIComponent(id)}/status`, { headers: { 'X-MeshShare-Target': nodeId } }, base,
       ));
-      const pending = pendingUploads.get(id);
-      if (pageStopped || !pending) return;
-      const next = recordProgress({ ...progress, direction: 'send' });
-      if (next.status === 'accepted' || next.status === 'uploading') await uploadPendingFiles(pending, next.retry_count);
-      if (!isActiveTransferStatus(next.status) && next.status !== 'failed') forgetPendingTransfer(id);
+      if (!pageStopped && pendingUploads.get(id) === pending) updateBrowserUpload(pending, progress);
     } catch {
-      // 接收节点暂时不可达时保留页面持有的源文件。
+      if (pending.nextPollAt) pending.nextPollAt = performance.now() + FAILED_UPLOAD_POLL_MS;
     } finally {
       watching.delete(id);
     }
@@ -2182,12 +2224,11 @@
         ));
         if (generation !== targetGeneration) return;
         if (pending) {
-          pending.controller?.abort();
-          pending.attempts = 0;
-          pending.completedItemIds = new Set();
-          recordProgress({ ...progress, offer: pending.offer, direction: 'send' });
-          void pollTransfer(id, pending);
-        } else await refresh();
+          updateBrowserUpload(pending, progress);
+        } else {
+          nativeTransferReadAt = -Infinity;
+          await refresh();
+        }
       }
       failures = failures.filter((item) => item.progress.transfer_id !== id);
     } catch (error) {
@@ -2197,11 +2238,12 @@
     }
   }
 
-  class MobileCompletionError extends Error {
-    constructor(message: string) {
-      super(message);
-      this.name = 'MobileCompletionError';
-    }
+  function resetMobileDownloads() {
+    for (const controller of mobileDownloads.values()) controller.abort();
+    mobileDownloads = new Map();
+    mobileDownloadPaused.clear();
+    pendingMobileCompletions.clear();
+    mobileBrowserDownloadStarted = new Set();
   }
   type MobilePickerWindow = Window & {
     showDirectoryPicker?: (options?: { mode?: 'readwrite' }) => Promise<MobileDirectoryHandle>;
@@ -2221,6 +2263,7 @@
       if (!picker) return;
       const directory = await picker.call(window, { mode: 'readwrite' });
       mobileReceiveDirectory = directory;
+      mobileDownloadPaused.clear();
       showTransientNotice(directory.name ? `已选择存储目录：${directory.name}` : '已选择存储目录');
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
@@ -2228,68 +2271,60 @@
     }
   }
 
-  async function downloadMobileItem(view: MobileTransferView, item: TransferItem) {
-    if (!mobileSessionId) throw new Error('网页会话已过期');
-    const completionKey = transferItemKey(view.progress.transfer_id, item.item_id);
-    let saved = pendingMobileCompletions.get(completionKey);
-    if (!saved) {
-      const directory = mobileReceiveDirectory;
-      if (!directory) throw new Error('请先选择接收目录');
-      const response = await fetch(mobileDownloadUrl(view.progress.transfer_id, item.item_id, mobileSessionId));
-      if (!response.ok) throw await responseError(response);
-      saved = await saveMobileResponse(directory, item.relative_path, response, item.size, item.sha256);
-    } else {
-      // 文件已落盘，只需补发完成通知。
-      try {
-        await saved.directory.getFileHandle(saved.fileName);
-      } catch {
-        pendingMobileCompletions.delete(completionKey);
-        return downloadMobileItem(view, item);
-      }
-    }
-
-    try {
-      await completeMobileItem(view.progress.transfer_id, item.item_id, mobileSessionId);
-      pendingMobileCompletions.delete(completionKey);
-    } catch (error) {
-      pendingMobileCompletions.set(completionKey, saved);
-      const message = error instanceof Error ? error.message : '文件完成通知失败';
-      throw new MobileCompletionError(`${message}，文件已保存，可稍后重试完成通知`);
-    }
-  }
-
   async function downloadMobileTransfer(view: MobileTransferView) {
-    if (mobileDownloading.has(view.progress.transfer_id) || !mobileReceiveDirectory) return;
-    if (view.progress.status !== 'ready') return;
-    mobileDownloading = new Set(mobileDownloading).add(view.progress.transfer_id);
+    const id = view.progress.transfer_id;
+    const directory = mobileReceiveDirectory;
+    const session = mobileSessionId;
+    const offer = view.progress.offer;
+    if (!directory || !session || !offer || mobileDownloads.has(id)) return;
+    if (view.progress.status !== 'ready' && view.progress.status !== 'delivered') return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    mobileDownloads = new Map(mobileDownloads).set(id, controller);
+    const savedFiles = pendingMobileCompletions.get(id) ?? new Map<string, SavedMobileFile>();
+    pendingMobileCompletions.set(id, savedFiles);
+    let confirming = false;
     try {
       const downloaded = new Set(view.downloaded_item_ids);
-      for (const item of view.progress.offer?.items ?? []) {
-        if (downloaded.has(item.item_id)) continue;
-        await downloadMobileItem(view, item);
+      for (const item of offer.items) {
+        signal.throwIfAborted();
+        if (downloaded.has(item.item_id)) {
+          savedFiles.delete(item.item_id);
+          continue;
+        }
+        const saved = savedFiles.get(item.item_id);
+        if (!saved || !await isSavedMobileFileCurrent(saved, item.size, item.sha256, signal)) {
+          const file = await fetchAndSaveMobileFile(mobileDownloadUrl(id, item.item_id, session),
+            directory, item.relative_path, item.size, item.sha256, signal);
+          savedFiles.set(item.item_id, file);
+        }
+        confirming = true;
+        await completeMobileItem(id, item.item_id, session, signal);
+        confirming = false;
+        savedFiles.delete(item.item_id);
       }
+      mobileDownloadPaused.delete(id);
       showTransientNotice('文件已保存到接收目录');
-      await refresh();
     } catch (error) {
-      const message = error instanceof Error ? error.message : '网页端文件保存失败';
-      showTransientNotice(message, 6000);
-      if (error instanceof MobileCompletionError) {
-        await refresh();
-        return;
+      if (mobileDownloads.get(id) === controller) {
+        mobileDownloadPaused.add(id);
+        const cause = signal.aborted ? signal.reason : error;
+        const message = cause instanceof Error ? cause.message : '网页端文件保存失败';
+        showTransientNotice(confirming && !signal.aborted ? message + '，可稍后重试完成通知' : message, 6000);
       }
-      await request(`/api/v1/mobile/transfers/${encodeURIComponent(view.progress.transfer_id)}/fail`, {
-        method: 'POST',
-        body: JSON.stringify({ error: message }),
-      }).catch(() => undefined);
     } finally {
-      mobileDownloading.delete(view.progress.transfer_id);
-      mobileDownloading = mobileDownloading;
+      if (mobileDownloads.get(id) === controller) {
+        mobileDownloads.delete(id);
+        mobileDownloads = mobileDownloads;
+        if (!savedFiles.size) pendingMobileCompletions.delete(id);
+        void refresh().catch(() => {});
+      }
     }
   }
 
   function startMobileBrowserDownload(view: MobileTransferView, item: TransferItem, auto = false) {
-    if (!mobileSessionId || !['ready', 'completed'].includes(view.progress.status)) return;
-    if (view.downloaded_item_ids.includes(item.item_id) && (auto || !view.retryable_download_item_ids?.includes(item.item_id))) return;
+    if (!mobileSessionId || !['ready', 'delivered'].includes(view.progress.status)) return;
+    if (!auto && view.downloaded_item_ids.includes(item.item_id)) return;
     const key = transferItemKey(view.progress.transfer_id, item.item_id);
     if (auto && mobileBrowserDownloadStarted.has(key)) return;
     const anchor = document.createElement('a');
@@ -2300,8 +2335,11 @@
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
-    mobileBrowserDownloadStarted = new Set(mobileBrowserDownloadStarted).add(key);
-    showTransientNotice(`正在下载 ${item.name}`, 3000);
+    mobileBrowserDownloadStarted.add(key);
+    if (!auto) {
+      mobileBrowserDownloadStarted = mobileBrowserDownloadStarted;
+      showTransientNotice(`已发起下载 ${item.name}`, 3000);
+    }
   }
 
   async function acceptTransfer(transfer: TransferProgress) {
@@ -2399,11 +2437,18 @@
 
   async function rejectTransfer(transfer: TransferProgress) {
     if (transferActionBusy) return;
+    const generation = targetGeneration;
     transferActionBusy = transfer.transfer_id;
     try {
-      await request(`/api/v1/transfers/${encodeURIComponent(transfer.transfer_id)}/reject`, { method: 'POST' }).catch(() => undefined);
+      const progress = await requestWithTimeout<TransferProgress>(
+        `/api/v1/transfers/${encodeURIComponent(transfer.transfer_id)}/reject`, { method: 'POST' }, activeBaseUrl,
+      );
+      if (generation === targetGeneration) recordProgress(progress);
+    } catch (error) {
+      if (generation === targetGeneration) showTransientNotice(error instanceof Error ? error.message : '无法拒绝传输', 6000);
     } finally {
       transferActionBusy = '';
+      if (generation === targetGeneration) void refresh().catch(() => {});
     }
   }
 
@@ -2437,15 +2482,15 @@
         canChooseDirectory={mobileDirectoryPickerAvailable()}
         receiveDirectoryName={mobileReceiveDirectory?.name}
         actionBusyId={transferActionBusy}
-        downloadingIds={[...mobileDownloading]}
+        downloadingIds={[...mobileDownloads.keys()]}
         startedDownloadKeys={[...mobileBrowserDownloadStarted]}
         onSendFile={(peer) => startChoose(peer)}
         onSendFolder={(peer) => startChoose(peer, true)}
         receiveStorage={androidReceiveStorage}
         onRequestReceiveStorage={requestAndroidReceiveStorage}
-        onAcceptTransfer={(transfer) => transfer.web ? acceptMobileTransfer(transfer.web) : acceptTransfer(transfer)}
-        onRejectTransfer={(transfer) => transfer.web ? rejectMobileTransfer(transfer.web) : rejectTransfer(transfer)}
-        onCancelTransfer={(transfer) => transfer.web ? cancelMobileTransfer(transfer.web) : cancelTransfer(transfer)}
+        onAcceptTransfer={(transfer) => transfer.web ? changeMobileTransfer(transfer.web, 'accept') : acceptTransfer(transfer)}
+        onRejectTransfer={(transfer) => transfer.web ? changeMobileTransfer(transfer.web, 'reject') : rejectTransfer(transfer)}
+        onCancelTransfer={(transfer) => transfer.web ? changeMobileTransfer(transfer.web, 'cancel') : cancelTransfer(transfer)}
         onCancelPrepare={cancelPrepare}
         onSaveToDirectory={(transfer) => transfer.web && downloadMobileTransfer(transfer.web)}
         onStartDownload={(transfer, item) => transfer.web && startMobileBrowserDownload(transfer.web, item)}

@@ -1,5 +1,31 @@
 import { ApiError, isRetryableHttpStatus, responseError } from './api.ts';
-import type { NodeInfo, TransferItem, TransferOffer } from './types';
+import type { NodeInfo, TransferItem, TransferOffer, TransferProgress } from './types';
+
+export const FAILED_UPLOAD_POLL_MS = 15_000;
+
+export type BrowserUploadRetry = {
+  retryCount: number;
+  attempts: number;
+  nextPollAt: number;
+  controller?: AbortController;
+};
+
+/** 接收节点拥有重试代次，页面继续复用它已确认的条目。 */
+export function applyBrowserUploadProgress(
+  upload: BrowserUploadRetry,
+  progress: Pick<TransferProgress, 'retry_count' | 'status'>,
+  now: number,
+): boolean {
+  const generation = progress.retry_count ?? 0;
+  if (generation < upload.retryCount) return false;
+  if (generation > upload.retryCount) {
+    upload.controller?.abort();
+    upload.retryCount = generation;
+    upload.attempts = 0;
+  }
+  upload.nextPollAt = progress.status === 'failed' ? now + FAILED_UPLOAD_POLL_MS : 0;
+  return progress.status === 'accepted' || progress.status === 'uploading';
+}
 
 export function randomId(): string {
   // 非安全上下文（局域网 HTTP）也需要生成传输标识。

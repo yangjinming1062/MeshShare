@@ -18,11 +18,7 @@ pub(crate) enum Input {
 
 pub(crate) enum Output {
     Data(Vec<u8>),
-    Exit {
-        // 界面显示结束原因；入站 SSH 只需要 EOF。
-        #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-        reason: String,
-    },
+    Exit { reason: String },
 }
 
 pub(crate) struct SessionIo {

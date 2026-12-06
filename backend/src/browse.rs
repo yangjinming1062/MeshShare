@@ -80,17 +80,54 @@ pub fn list(path: &Path, offset: usize, limit: usize) -> Result<BrowseListing, B
     let total = entries.len();
     let start = offset.min(total);
     let end = start.saturating_add(limit).min(total);
-    entries.truncate(end);
-    entries.drain(..start);
+    if start < end {
+        let order = |left: &ScannedEntry, right: &ScannedEntry| left.key.cmp(&right.key);
+        if end < total {
+            entries.select_nth_unstable_by(end, order);
+        }
+        let entries = &mut entries[..end];
+        if start > 0 {
+            entries.select_nth_unstable_by(start, order);
+        }
+        entries[start..].sort_unstable_by(order);
+    }
     Ok(BrowseListing {
         path: display_absolute_path(&canonical),
         parent: canonical.parent().map(display_absolute_path),
-        entries,
+        entries: entries
+            .into_iter()
+            .skip(start)
+            .take(end - start)
+            .map(ScannedEntry::details)
+            .collect(),
         truncated: scan_capped || total > end,
     })
 }
 
-fn collect_entries(directory: &Path) -> Result<(Vec<BrowseEntry>, bool), BrowseError> {
+struct ScannedEntry {
+    key: (bool, String, String),
+    path: PathBuf,
+    symlink: bool,
+}
+
+impl ScannedEntry {
+    fn details(self) -> BrowseEntry {
+        let metadata = std::fs::metadata(&self.path).ok();
+        BrowseEntry {
+            name: self.key.2,
+            path: display_absolute_path(&self.path),
+            directory: !self.key.0,
+            symlink: self.symlink,
+            size: metadata
+                .as_ref()
+                .filter(|value| value.is_file())
+                .map_or(0, std::fs::Metadata::len),
+            modified_ms: metadata.as_ref().and_then(file_modified_ms),
+        }
+    }
+}
+
+fn collect_entries(directory: &Path) -> Result<(Vec<ScannedEntry>, bool), BrowseError> {
     let read = std::fs::read_dir(directory).map_err(map_io_error)?;
     let mut entries = Vec::new();
     let mut capped = false;
@@ -101,37 +138,25 @@ fn collect_entries(directory: &Path) -> Result<(Vec<BrowseEntry>, bool), BrowseE
         }
         // 单个条目读不到（权限、临时文件消失）不应让整页失败。
         let Ok(item) = item else { continue };
-        let symlink = item
-            .file_type()
-            .map(|kind| kind.is_symlink())
-            .unwrap_or(false);
+        let kind = item.file_type().ok();
+        let symlink = kind.is_some_and(|kind| kind.is_symlink());
         let path = item.path();
         // 非 UTF-8 名称无法在 JSON 里往返寻址，跳过而不是返回占位字符。
         let (Ok(name), Some(_)) = (item.file_name().into_string(), path.to_str()) else {
             continue;
         };
         // 跟随符号链接取目标类型，指向目录的链接才能被进入；断链按普通文件处理。
-        let metadata = std::fs::metadata(&path).ok();
-        entries.push(BrowseEntry {
-            name,
-            path: display_absolute_path(&path),
-            directory: metadata.as_ref().is_some_and(|value| value.is_dir()),
+        let directory = if symlink || kind.is_none() {
+            std::fs::metadata(&path).is_ok_and(|value| value.is_dir())
+        } else {
+            kind.is_some_and(|kind| kind.is_dir())
+        };
+        entries.push(ScannedEntry {
+            key: (!directory, name.to_lowercase(), name),
+            path,
             symlink,
-            size: metadata
-                .as_ref()
-                .filter(|value| value.is_file())
-                .map(std::fs::Metadata::len)
-                .unwrap_or(0),
-            modified_ms: metadata.as_ref().and_then(file_modified_ms),
         });
     }
-    entries.sort_by_cached_key(|entry| {
-        (
-            !entry.directory,
-            entry.name.to_lowercase(),
-            entry.name.clone(),
-        )
-    });
     Ok((entries, capped))
 }
 

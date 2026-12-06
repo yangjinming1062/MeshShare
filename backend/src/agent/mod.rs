@@ -24,7 +24,7 @@ pub use skill::handle_installer_command;
 pub(crate) use workspace::{Manifest, Snapshot, SyncPlan, Workspace, MAX_MANIFEST_BYTES};
 
 const CLI_VERSION: u32 = 1;
-pub(crate) const CAPABILITY: &str = "agent.workspace.v1";
+pub(crate) const CAPABILITY: &str = "agent.workspace.v2";
 const MAX_CONFIG_BYTES: usize = 128 * 1024;
 pub(crate) const API: &str = "/api/v1/agent";
 pub(crate) const LOCAL_HTTPS: &str = "/api/v1/agent/local-https";
@@ -185,6 +185,7 @@ fn recover(root: &Path) -> Result<()> {
         let workspace = entry.path();
         if workspace.join("grant.json").try_exists()? {
             crate::fsutil::remove_dir_if_exists(&workspace.join("runs"))?;
+            workspace::remove_interrupted_uploads(&workspace)?;
         } else {
             crate::fsutil::remove_dir_if_exists(&workspace)?;
         }

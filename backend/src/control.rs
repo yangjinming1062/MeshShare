@@ -1,7 +1,7 @@
 #[cfg(feature = "gui")]
 use crate::autostart;
 use crate::model::{
-    ClipboardHistoryMode, ClipboardHistorySettings, ClipboardStatus, ReceiveSettings,
+    ClipboardHistoryMode, ClipboardHistorySettings, ClipboardStatus, ReceiveMode, ReceiveSettings,
     TransferProgress, WireMessage,
 };
 use crate::runtime::{validate_receive_directory, NodeRuntime, UpdateFrequency};
@@ -41,20 +41,36 @@ pub struct ClipboardHistoryPatch {
     pub value: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct MonitorSettingsPatch {
-    pub visible: Option<bool>,
-    pub locked: Option<bool>,
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorSettingsPatch {
+    Visible(bool),
+    Locked(bool),
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct SettingsPatch {
-    pub clipboard_sync_enabled: Option<bool>,
-    pub autostart_enabled: Option<bool>,
-    pub update_frequency: Option<UpdateFrequency>,
-    pub receive_settings: Option<ReceiveSettings>,
-    pub clipboard_history_settings: Option<ClipboardHistoryPatch>,
-    pub monitor: Option<MonitorSettingsPatch>,
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiveSettingsPatch {
+    mode: Option<ReceiveMode>,
+    #[serde(default, deserialize_with = "receive_path")]
+    default_path: Option<Option<PathBuf>>,
+}
+
+fn receive_path<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<PathBuf>>, D::Error> {
+    Option::<PathBuf>::deserialize(input).map(Some)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsPatch {
+    ClipboardSyncEnabled(bool),
+    AutostartEnabled(bool),
+    UpdateFrequency(UpdateFrequency),
+    ReceiveSettings(ReceiveSettingsPatch),
+    ClipboardHistorySettings(ClipboardHistoryPatch),
+    Monitor(MonitorSettingsPatch),
 }
 
 /// Tauri 命令与远程 HTTP API 共用的控制面。
@@ -173,49 +189,38 @@ impl ControlPlane {
     }
 
     pub async fn apply_patch(&self, patch: SettingsPatch) -> Result<SettingsSnapshot, String> {
-        if self.runtime.is_headless() && patch.monitor.is_some() {
-            return Err("无界面服务没有监控窗口".into());
-        }
-        if let Some(value) = patch.clipboard_sync_enabled {
-            self.runtime
-                .sync_enabled
-                .store(value, std::sync::atomic::Ordering::SeqCst);
-            #[cfg(feature = "gui")]
-            if let Some(app) = self.app.as_ref() {
-                crate::sync_tray_labels(app);
+        match patch {
+            SettingsPatch::ClipboardSyncEnabled(value) => {
+                self.runtime
+                    .sync_enabled
+                    .store(value, std::sync::atomic::Ordering::SeqCst);
+                #[cfg(feature = "gui")]
+                if let Some(app) = self.app.as_ref() {
+                    crate::sync_tray_labels(app);
+                }
+            }
+            SettingsPatch::AutostartEnabled(value) => self.set_autostart(value).await?,
+            SettingsPatch::UpdateFrequency(value) => self.set_update_frequency(value)?,
+            SettingsPatch::ReceiveSettings(settings) => {
+                self.runtime
+                    .patch_receive_settings(settings.mode, settings.default_path)
+                    .map_err(|error| error.to_string())?;
+            }
+            SettingsPatch::ClipboardHistorySettings(settings) => {
+                self.runtime
+                    .set_clipboard_history_settings(settings.mode, settings.value)
+                    .map_err(|error| error.to_string())?;
+            }
+            SettingsPatch::Monitor(_) if self.runtime.is_headless() => {
+                return Err("无界面服务没有监控窗口".into());
+            }
+            SettingsPatch::Monitor(MonitorSettingsPatch::Visible(value)) => {
+                self.set_monitor_visible(value)?
+            }
+            SettingsPatch::Monitor(MonitorSettingsPatch::Locked(value)) => {
+                self.set_monitor_locked(value)?
             }
         }
-
-        if let Some(value) = patch.autostart_enabled {
-            self.set_autostart(value).await?;
-        }
-
-        if let Some(frequency) = patch.update_frequency {
-            self.set_update_frequency(frequency)?;
-        }
-
-        if let Some(settings) = patch.receive_settings {
-            let directory = settings.default_path.map(PathBuf::from);
-            self.runtime
-                .set_receive_settings(settings.mode, directory)
-                .map_err(|error| error.to_string())?;
-        }
-
-        if let Some(settings) = patch.clipboard_history_settings {
-            self.runtime
-                .set_clipboard_history_settings(settings.mode, settings.value)
-                .map_err(|error| error.to_string())?;
-        }
-
-        if let Some(monitor) = patch.monitor {
-            if let Some(visible) = monitor.visible {
-                self.set_monitor_visible(visible)?;
-            }
-            if let Some(locked) = monitor.locked {
-                self.set_monitor_locked(locked)?;
-            }
-        }
-
         Ok(self.snapshot().await)
     }
 

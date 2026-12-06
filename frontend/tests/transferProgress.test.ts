@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { reconcileTransfers, mergeTransferProgress, newestFinishedTransfer } from '../src/transferProgress.ts';
-import type { TransferHistoryEntry, TransferOffer, TransferProgress } from '../src/types';
+import { clearResolvedFailure, reconcileTransfers, mergeTransferProgress, newestFinishedTransfer } from '../src/transferProgress.ts';
+import type { TransferFailure, TransferHistoryEntry, TransferOffer, TransferProgress } from '../src/types';
 
 const establishing: TransferProgress = {
   transfer_id: 'id',
@@ -64,6 +64,27 @@ test('the first loaded history is a baseline and a finished retry counts as new'
   assert.equal(newestFinishedTransfer([failed], [{ ...failed }]), undefined);
   assert.equal(newestFinishedTransfer([failed], [retried]), retried);
   assert.equal(newestFinishedTransfer([retried], [failed]), undefined);
+});
+
+test('an authoritative terminal result clears a local failure from the same attempt', () => {
+  const failed = { ...establishing, status: 'failed' as const, completed_bytes: 8 };
+  const row = [{ progress: failed, failed_at_ms: 1, retryable: true }];
+  for (const status of ['rejected', 'cancelled'] as const) {
+    const result = { ...establishing, status };
+    for (const merged of [mergeTransferProgress(failed, result), mergeTransferProgress(result, failed)]) {
+      assert.equal(merged.status, status);
+      assert.equal(merged.completed_bytes, 0);
+      assert.deepEqual(clearResolvedFailure(row, merged), []);
+    }
+  }
+});
+
+test('a receiver-side retry clears only older failures for the matching task', () => {
+  const failure: TransferFailure = { progress: { ...establishing, status: 'failed', retry_count: 1 }, failed_at_ms: 1, retryable: true };
+  const unrelated: TransferFailure = { ...failure, progress: { ...failure.progress, transfer_id: 'unrelated' } };
+  const rows = [failure, unrelated];
+  assert.equal(clearResolvedFailure(rows, { ...establishing, status: 'accepted' }), rows);
+  assert.deepEqual(clearResolvedFailure(rows, { ...establishing, status: 'accepted', retry_count: 2 }), [unrelated]);
 });
 
 test('refresh merges newer events and retains active page uploads absent from the node', () => {

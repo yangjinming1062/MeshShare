@@ -3,7 +3,7 @@ use crate::model::{
     AddressInfo, ClipboardSnapshot, HardwareMetrics, NodeInfo, PeerInfo, TransferAction,
     TransferStatus, WireMessage, METRICS_NETWORK_CAPABILITY, METRICS_SYSTEM_CAPABILITY,
 };
-use crate::runtime::{is_allowed_peer_address, valid_history_delete_ids, NodeRuntime, PeerSession};
+use crate::runtime::{is_allowed_peer_address, valid_history_deletions, NodeRuntime};
 use axum::{
     extract::{
         ws::{Message, WebSocket},
@@ -12,9 +12,8 @@ use axum::{
     http::{header, HeaderMap},
     response::IntoResponse,
 };
-use futures_util::{stream::SplitSink, SinkExt, StreamExt};
-use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::sync::broadcast;
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 pub(super) const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_METRIC_GPU_COUNT: usize = 64;
@@ -26,12 +25,19 @@ const MAX_METRIC_DISK_NAME_LENGTH: usize = 256;
 const MAX_METRIC_DISK_PATH_LENGTH: usize = 1_024;
 const MAX_METRIC_FILESYSTEM_LENGTH: usize = 128;
 
-async fn send_message(writer: &mut SplitSink<WebSocket, Message>, message: WireMessage) -> bool {
+async fn send_wire<Frame, Writer>(
+    writer: &mut Writer,
+    text: fn(String) -> Frame,
+    message: WireMessage,
+) -> bool
+where
+    Writer: Sink<Frame> + Unpin,
+{
     let Ok(body) = serde_json::to_string(&message) else {
         return false;
     };
     matches!(
-        tokio::time::timeout(Duration::from_secs(10), writer.send(Message::Text(body))).await,
+        tokio::time::timeout(Duration::from_secs(10), writer.send(text(body))).await,
         Ok(Ok(()))
     )
 }
@@ -60,114 +66,140 @@ async fn handle_socket(
     remote_address: Option<SocketAddr>,
     native_peer: bool,
 ) {
-    let (mut sender, mut receiver) = socket.split();
-    let (outgoing_tx, mut outgoing_rx) = crate::runtime::peer_channel(64);
-    let mut ui_events: Option<broadcast::Receiver<WireMessage>> = None;
-    let mut clipboard_changes = runtime.subscribe_clipboard();
+    let (mut sender, reader) = socket.split();
+    let mut receiver = reader.filter_map(|frame| {
+        std::future::ready(match frame {
+            Ok(Message::Text(body)) => Some(serde_json::from_str(&body).map_err(|_| ())),
+            Ok(Message::Close(_)) | Err(_) => Some(Err(())),
+            _ => None,
+        })
+    });
     let hello = WireMessage::Hello {
         node: runtime.node_info(),
     };
-    if !send_message(&mut sender, hello).await {
+    if !send_wire(&mut sender, Message::Text, hello).await {
         return;
     }
-    let mut peer_session = None;
-    let mut clipboard_resync = tokio::time::interval(Duration::from_secs(1));
-    // 客户端必须尽快表明身份。未认证的连接一旦保留，
-    // 接收任务与广播订阅就会一直挂着，
-    // 而该连接永远不会成为可用的对端通道。
-    let handshake_deadline = tokio::time::sleep(PEER_HANDSHAKE_TIMEOUT);
-    tokio::pin!(handshake_deadline);
-
-    loop {
-        let peer_id = peer_session.as_ref().map(PeerSession::node_id);
-        let ui_client = ui_events.is_some();
-        tokio::select! {
-            _ = &mut handshake_deadline, if peer_id.is_none() && !ui_client => break,
-            incoming = receiver.next() => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        let Ok(message) = serde_json::from_str::<WireMessage>(&text) else {
+    match tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, receiver.next()).await {
+        Ok(Some(Ok(WireMessage::Hello { node }))) if native_peer => {
+            if let Some(peer) = incoming_peer_from_hello(node, &runtime, remote_address) {
+                run_native_peer(&runtime, peer, sender, receiver, Message::Text, false).await;
+            }
+        }
+        Ok(Some(Ok(WireMessage::Ping { at_ms }))) => {
+            let mut events = runtime.subscribe();
+            let mut clipboard = runtime.subscribe_clipboard();
+            if !send_wire(&mut sender, Message::Text, WireMessage::Pong { at_ms }).await {
+                return;
+            }
+            let mut status = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                let message = tokio::select! {
+                    _ = status.tick() => {
+                        if runtime.stopping.load(std::sync::atomic::Ordering::SeqCst) {
                             break;
-                        };
-                        match message {
-                            WireMessage::Ping { at_ms } if peer_id.is_none() => {
-                                // UI 通道用 Ping 表明身份，并继续接收本地事件。
-                                ui_events.get_or_insert_with(|| runtime.subscribe());
-                                if !send_message(&mut sender, WireMessage::Pong { at_ms }).await {
-                                    break;
-                                }
-                            }
-                            WireMessage::Hello { .. } if !native_peer || ui_client => break,
-                            WireMessage::Hello { node } if peer_id.is_none() => {
-                                let Some(peer) = incoming_peer_from_hello(node, &runtime, remote_address) else {
-                                    break;
-                                };
-                                let Some(session) = runtime.attach_peer_session(peer, outgoing_tx.clone()) else {
-                                    break;
-                                };
-                                sync_peer_state(&runtime, session.node_id()).await;
-                                peer_session = Some(session);
-                            }
-                            message => {
-                                let is_hello = matches!(&message, WireMessage::Hello { .. });
-                                if handle_wire_message(message, &runtime, peer_id).await.is_none() && is_hello {
-                                    break;
-                                }
-                            }
                         }
+                        continue;
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) => break,
-                }
-            }
-            _ = clipboard_changes.changed(), if ui_client => {
-                let id = clipboard_changes.borrow_and_update().clone();
-                if let Some(event_id) = id {
-                    if !send_message(&mut sender, WireMessage::ClipboardChanged { event_id }).await { break; }
-                }
-            }
-            outbound = outgoing_rx.recv() => {
-                let Some(message) = outbound else { break };
-                if !send_message(&mut sender, message).await { break; }
-            }
-            _ = clipboard_resync.tick() => {
-                if runtime.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    inbound = receiver.next() => match inbound {
+                        Some(Ok(WireMessage::Ping { at_ms })) => WireMessage::Pong { at_ms },
+                        Some(Ok(WireMessage::Hello { .. }) | Err(())) | None => break,
+                        _ => continue,
+                    },
+                    event = events.recv() => match event {
+                        Ok(event) => event,
+                        Err(_) => break,
+                    },
+                    _ = clipboard.changed() => {
+                        let event_id = clipboard.borrow_and_update().clone();
+                        let Some(event_id) = event_id else { continue };
+                        WireMessage::ClipboardChanged { event_id }
+                    }
+                };
+                if !send_wire(&mut sender, Message::Text, message).await {
                     break;
-                }
-                if let Some(peer_id) = peer_id {
-                    if runtime
-                        .peers
-                        .read()
-                        .get(peer_id)
-                        .is_some_and(|peer| {
-                            crate::clock::now_millis().saturating_sub(peer.last_seen_ms) > 30_000
-                        })
-                    {
-                        break;
-                    }
-                    let _ = runtime.flush_clipboard_resync(peer_id);
-                    let _ = runtime.flush_history_deletions(peer_id);
-                }
-            }
-            event = async {
-                match &mut ui_events {
-                    Some(events) => events.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                match event {
-                    Ok(message) => {
-                        if !send_message(&mut sender, message).await {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
+        _ => {}
     }
+}
+
+pub(crate) async fn run_native_peer<Frame, Writer, Reader>(
+    runtime: &Arc<NodeRuntime>,
+    peer: PeerInfo,
+    mut writer: Writer,
+    mut reader: Reader,
+    text: fn(String) -> Frame,
+    send_hello: bool,
+) -> bool
+where
+    Writer: Sink<Frame> + Unpin,
+    Reader: Stream<Item = Result<WireMessage, ()>> + Unpin,
+{
+    let (outgoing, mut replies) = crate::runtime::peer_channel(64);
+    let Some(session) = runtime.attach_peer_session(peer, outgoing) else {
+        return false;
+    };
+    if send_hello
+        && !send_wire(
+            &mut writer,
+            text,
+            WireMessage::Hello {
+                node: runtime.node_info(),
+            },
+        )
+        .await
+    {
+        return false;
+    }
+    let peer_id = session.node_id();
+    let initial_sync = sync_peer_state(runtime, peer_id);
+    tokio::pin!(initial_sync);
+    let mut syncing = true;
+    let mut maintenance = tokio::time::interval(Duration::from_secs(1));
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_pong = tokio::time::Instant::now();
+    while !runtime.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+        let message = tokio::select! {
+            _ = &mut initial_sync, if syncing => {
+                syncing = false;
+                continue;
+            }
+            _ = maintenance.tick() => {
+                runtime.flush_clipboard_resync(peer_id);
+                runtime.flush_history_deletions(peer_id);
+                continue;
+            }
+            _ = heartbeat.tick() => {
+                if last_pong.elapsed() > Duration::from_secs(30) {
+                    break;
+                }
+                WireMessage::Ping { at_ms: crate::clock::now_millis() }
+            }
+            message = replies.recv() => {
+                let Some(message) = message else { break };
+                message
+            }
+            inbound = reader.next() => {
+                let Some(Ok(message)) = inbound else { break };
+                if matches!(&message, WireMessage::Pong { .. }) {
+                    last_pong = tokio::time::Instant::now();
+                }
+                let hello = matches!(&message, WireMessage::Hello { .. });
+                if handle_wire_message(message, runtime, Some(peer_id)).await.is_none() && hello {
+                    break;
+                }
+                continue;
+            }
+        };
+        if !send_wire(&mut writer, text, message).await {
+            break;
+        }
+    }
+    true
 }
 
 pub(super) fn incoming_peer_from_hello(
@@ -232,6 +264,11 @@ pub(crate) async fn sync_peer_state(runtime: &Arc<NodeRuntime>, node_id: &str) {
             .await;
     }
     replay_active_offers(runtime, node_id).await;
+    for progress in runtime.receiver_reconciliation(node_id) {
+        let _ = runtime
+            .send_to_peer_with_retry(node_id, WireMessage::TransferProgress { progress })
+            .await;
+    }
     let _ = runtime.flush_history_deletions(node_id);
 }
 
@@ -262,9 +299,9 @@ pub(crate) async fn handle_wire_message(
             }
             current_peer.map(str::to_string)
         }
-        WireMessage::Pong { .. } | WireMessage::ClipboardChanged { .. } => {
-            current_peer.map(str::to_string)
-        }
+        WireMessage::Pong { .. }
+        | WireMessage::ClipboardChanged { .. }
+        | WireMessage::TransferHistoryDeleted { .. } => current_peer.map(str::to_string),
         WireMessage::ClipboardUpdate { event } => {
             let peer_id = current_peer?;
             receive_clipboard(runtime, peer_id, event.into_snapshot(String::new())).await;
@@ -283,34 +320,15 @@ pub(crate) async fn handle_wire_message(
             {
                 return Some(peer_id.to_string());
             }
-            let transfer_id = offer.transfer_id.clone();
-            if let Ok((progress, added)) = runtime.receive_offer(offer) {
+            if let Ok((progress, _)) = runtime.receive_offer(offer) {
                 let _ = runtime
                     .send_to_peer_with_retry(
                         peer_id,
                         WireMessage::TransferProgress {
-                            progress: progress.clone(),
+                            progress: progress.without_offer(),
                         },
                     )
                     .await;
-                if added
-                    && matches!(
-                        progress.status,
-                        TransferStatus::Accepted | TransferStatus::Uploading
-                    )
-                {
-                    let _ = runtime
-                        .send_to_peer_with_retry(
-                            peer_id,
-                            WireMessage::TransferAction {
-                                transfer_id,
-                                action: TransferAction::Accept,
-                                reason: None,
-                                retry_count: progress.retry_count,
-                            },
-                        )
-                        .await;
-                }
             }
             Some(peer_id.to_string())
         }
@@ -341,18 +359,36 @@ pub(crate) async fn handle_wire_message(
             runtime.apply_peer_progress(peer, progress, None);
             Some(peer.to_string())
         }
-        WireMessage::TransferHistoryDeleted { transfer_ids } => {
+        WireMessage::TransferHistoryDelete { entries } => {
             let peer_id = current_peer?;
-            if valid_history_delete_ids(&transfer_ids) {
-                let mut seen = HashSet::new();
-                let ids = transfer_ids
-                    .into_iter()
-                    .filter(|id| seen.insert(id.clone()))
-                    .collect::<Vec<_>>();
-                if runtime.forget_transfer_history_from_peer(peer_id, &ids) > 0 {
-                    // 界面连接会收到这条事件并立即重新读取历史。
-                    runtime
-                        .publish_event(WireMessage::TransferHistoryDeleted { transfer_ids: ids });
+            if valid_history_deletions(&entries) {
+                match runtime.forget_transfer_history_from_peer(peer_id, &entries) {
+                    Ok((removed, confirmed)) => {
+                        if removed > 0 {
+                            runtime.publish_event(WireMessage::TransferHistoryDeleted {
+                                transfer_ids: confirmed
+                                    .iter()
+                                    .map(|entry| entry.transfer_id.clone())
+                                    .collect(),
+                            });
+                        }
+                        if !confirmed.is_empty() {
+                            runtime.send_to_peer(
+                                peer_id,
+                                WireMessage::TransferHistoryDeleteAck { entries: confirmed },
+                            );
+                        }
+                    }
+                    Err(error) => eprintln!("保存对端传输历史删除失败：{error}"),
+                }
+            }
+            Some(peer_id.to_string())
+        }
+        WireMessage::TransferHistoryDeleteAck { entries } => {
+            let peer_id = current_peer?;
+            if valid_history_deletions(&entries) {
+                if let Err(error) = runtime.confirm_history_deletions(peer_id, &entries) {
+                    eprintln!("确认传输历史删除失败：{error}");
                 }
             }
             Some(peer_id.to_string())

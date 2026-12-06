@@ -364,6 +364,53 @@ async fn clipboard_snapshot_read_omits_only_the_known_version() {
 }
 
 #[tokio::test]
+async fn clipboard_save_reports_current_storage_failure_before_publishing() {
+    let data_dir =
+        std::env::temp_dir().join(format!("meshshare-clipboard-write-{}", Uuid::new_v4()));
+    let runtime = NodeRuntime::new(data_dir.clone(), 0, "test".into()).unwrap();
+    let state = super::AppState {
+        control: super::ControlPlane::runtime_only(runtime.clone()),
+        runtime: runtime.clone(),
+    };
+    let current = data_dir.join("clipboard-current.json");
+    std::fs::create_dir(&current).unwrap();
+    let publish = || {
+        super::post_clipboard(
+            super::State(state.clone()),
+            super::Json(super::ClipboardRequest {
+                text: Some("clipboard input".into()),
+                image_png: None,
+                source_name: None,
+            }),
+        )
+    };
+    let error = publish().await.unwrap_err();
+    assert_eq!(error.status, super::StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(runtime.clipboard_snapshot().is_none());
+    assert!(runtime
+        .clipboard_history_list(None)
+        .unwrap()
+        .items
+        .is_empty());
+
+    std::fs::remove_dir(&current).unwrap();
+    let super::Json(saved) = publish().await.unwrap();
+    assert_eq!(
+        runtime.clipboard_snapshot().unwrap().event_id,
+        saved.event_id
+    );
+    drop(state);
+    drop(runtime);
+    let reopened = NodeRuntime::new(data_dir.clone(), 0, "test".into()).unwrap();
+    assert_eq!(
+        reopened.clipboard_snapshot().unwrap().event_id,
+        saved.event_id
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[tokio::test]
 async fn settings_and_remote_accept_endpoints_update_runtime_state() {
     let data_dir = std::env::temp_dir().join(format!("meshshare-settings-api-{}", Uuid::new_v4()));
     let static_root = data_dir.join("web");
@@ -455,26 +502,78 @@ async fn settings_and_remote_accept_endpoints_update_runtime_state() {
         .sync_enabled
         .load(std::sync::atomic::Ordering::SeqCst));
 
-    let patched = runtime
+    let settings_url = format!("http://{address}/api/v1/settings");
+    let mixed = runtime
         .http
-        .patch(format!("http://{address}/api/v1/settings"))
+        .patch(&settings_url)
         .json(&serde_json::json!({
             "clipboard_sync_enabled": false,
-            "update_frequency": "daily",
-            "clipboard_history_settings": { "mode": "count", "value": 2 },
-            "monitor": { "visible": false }
+            "receive_settings": {"mode": "auto", "default_path": data_dir.join("gone")}
         }))
         .send()
         .await
-        .expect("patch settings")
-        .error_for_status()
-        .expect("patched settings response")
-        .json::<serde_json::Value>()
+        .unwrap();
+    assert_eq!(mixed.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(runtime
+        .sync_enabled
+        .load(std::sync::atomic::Ordering::SeqCst));
+
+    for change in [
+        serde_json::json!({"clipboard_sync_enabled": false}),
+        serde_json::json!({"update_frequency": "daily"}),
+        serde_json::json!({"clipboard_history_settings": { "mode": "count", "value": 2 }}),
+        serde_json::json!({"monitor": { "visible": false }}),
+        serde_json::json!({"receive_settings": { "default_path": destination }}),
+        serde_json::json!({"receive_settings": { "mode": "auto" }}),
+        serde_json::json!({"receive_settings": { "default_path": data_dir.join("web") }}),
+    ] {
+        runtime
+            .http
+            .patch(&settings_url)
+            .json(&change)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let patched: serde_json::Value = runtime
+        .http
+        .get(&settings_url)
+        .send()
         .await
-        .expect("decode patched settings");
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(patched["clipboard_sync_enabled"], false);
     assert_eq!(patched["update_frequency"], "daily");
     assert_eq!(patched["monitor"]["visible"], false);
+    assert_eq!(patched["receive_settings"]["mode"], "auto");
+    assert_eq!(
+        runtime
+            .http
+            .patch(&settings_url)
+            .json(&serde_json::json!({"receive_settings": {"default_path": null}}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    runtime
+        .http
+        .patch(&settings_url)
+        .json(&serde_json::json!({
+            "receive_settings": {"mode": "confirm", "default_path": null}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     assert_eq!(runtime.clipboard_history_settings().count, 2);
     assert!(!runtime.monitor_visible());
 
@@ -708,7 +807,7 @@ async fn outgoing_progress_tracks_the_receivers_decision_for_each_offer() {
         assert!(matches!(
             &reply,
             WireMessage::TransferProgress { progress }
-                if progress.status == expected_status && !progress.awaiting_offer_reply
+                if progress.status == expected_status && !progress.awaiting_offer_reply && progress.offer.is_none()
         ));
         handle_wire_message(reply, &sender, Some(&receiver_id)).await;
         let progress = sender.transfer(&id).expect("outgoing task").progress;
@@ -1273,7 +1372,7 @@ async fn stale_transfer_progress_cannot_regress_a_terminal_state() {
 }
 
 #[tokio::test]
-async fn retry_progress_can_reopen_only_with_next_generation() {
+async fn retry_progress_reopens_with_newer_generation_after_disconnection() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-retry-progress-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&data_dir).expect("create test directory");
@@ -1308,7 +1407,7 @@ async fn retry_progress_can_reopen_only_with_next_generation() {
         WireMessage::TransferProgress {
             progress: TransferProgress {
                 transfer_id: "retry-progress".to_string(),
-                retry_count: 1,
+                retry_count: 3,
                 status: TransferStatus::Accepted,
                 awaiting_offer_reply: false,
                 completed_bytes: 0,
@@ -1327,7 +1426,7 @@ async fn retry_progress_can_reopen_only_with_next_generation() {
     .await;
     let record = runtime.transfer("retry-progress").expect("find transfer");
     assert_eq!(record.progress.status, TransferStatus::Accepted);
-    assert_eq!(record.progress.retry_count, 1);
+    assert_eq!(record.progress.retry_count, 3);
     let _ = std::fs::remove_dir_all(data_dir);
 }
 
@@ -1403,6 +1502,131 @@ async fn rejecting_mobile_transfer_removes_staged_directory() {
     server_task.abort();
     let _ = server_task.await;
     let _ = std::fs::remove_dir_all(data_dir);
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn interrupted_mobile_upload_cleans_partial_and_allows_retry() {
+    let data = tempfile::tempdir().unwrap();
+    let runtime = NodeRuntime::new(data.path().into(), 0, "test".into()).unwrap();
+    let control = super::ControlPlane::runtime_only(runtime.clone());
+    let state = super::AppState {
+        control,
+        runtime: runtime.clone(),
+    };
+    let session = runtime.create_mobile_session("phone".into()).unwrap();
+    let mut offer = test_offer(&runtime, "phone-upload");
+    offer.source_node_id = runtime.node_id();
+    offer.items[0].size = 3;
+    offer.items[0].sha256 = format!("{:x}", Sha256::digest(b"abc"));
+    offer.total_bytes = 3;
+    let item_id = offer.items[0].item_id.clone();
+    runtime
+        .create_mobile_transfer(&session.session_id, offer)
+        .unwrap();
+    runtime
+        .set_mobile_transfer_status(
+            "phone-upload",
+            &session.session_id,
+            TransferStatus::Accepted,
+        )
+        .unwrap();
+    let directory = runtime
+        .mobile_transfer("phone-upload")
+        .unwrap()
+        .staged_directory;
+    let (streamed, observed) = tokio::sync::oneshot::channel();
+    let stream = futures_util::stream::once(async move {
+        let _ = streamed.send(());
+        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"a"))
+    })
+    .chain(futures_util::stream::pending());
+    let argument = || super::AxumPath(("phone-upload".to_owned(), item_id.clone()));
+    let task = tokio::spawn(super::upload_mobile_item(
+        argument(),
+        super::State(state.clone()),
+        axum::body::Body::from_stream(stream),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), observed)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(std::fs::read_dir(directory).unwrap().next().is_none());
+    assert_eq!(
+        runtime
+            .mobile_transfer("phone-upload")
+            .unwrap()
+            .progress
+            .status,
+        TransferStatus::Uploading
+    );
+    let reply = super::upload_mobile_item(
+        argument(),
+        super::State(state),
+        axum::body::Body::from("abc"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply, super::StatusCode::NO_CONTENT);
+    assert_eq!(
+        runtime
+            .mobile_transfer("phone-upload")
+            .unwrap()
+            .progress
+            .status,
+        TransferStatus::Ready
+    );
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn direct_upload_keeps_body_interrupt_retryable_and_reports_content_overrun() {
+    let data = tempfile::tempdir().unwrap();
+    let runtime = NodeRuntime::new(data.path().into(), 0, "test".into()).unwrap();
+    let control = super::ControlPlane::runtime_only(runtime.clone());
+    let state = super::AppState {
+        control,
+        runtime: runtime.clone(),
+    };
+    let offer = test_offer(&runtime, "bad-upload");
+    let item_id = offer.items[0].item_id.clone();
+    runtime.add_transfer(offer);
+    runtime
+        .set_transfer_acceptance("bad-upload", data.path().into())
+        .unwrap();
+    let send_item = |body| {
+        super::upload_item(
+            super::AxumPath(("bad-upload".into(), item_id.clone())),
+            super::Query(crate::model::TransferAttempt { retry_count: 0 }),
+            super::State(state.clone()),
+            body,
+        )
+    };
+    let interrupt = futures_util::stream::once(async {
+        Err::<axum::body::Bytes, _>(std::io::Error::other("interrupted body"))
+    });
+    let error = send_item(axum::body::Body::from_stream(interrupt))
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, super::StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(
+        runtime.transfer("bad-upload").unwrap().progress.status,
+        TransferStatus::Uploading
+    );
+
+    let error = send_item(axum::body::Body::from("a")).await.unwrap_err();
+    assert_eq!(error.status, super::StatusCode::PAYLOAD_TOO_LARGE);
+    let progress = runtime.transfer("bad-upload").unwrap().progress;
+    assert_eq!(progress.status, TransferStatus::Failed);
+    assert!(progress.error.is_some());
+    assert!(
+        std::fs::read_dir(data.path().join("desktop-transfer-temp-files"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1662,7 +1886,7 @@ async fn direct_offer_for_a_different_node_is_not_registered() {
 }
 
 #[tokio::test]
-async fn browser_download_completes_and_keeps_staged_items_retryable() {
+async fn browser_download_is_delivered_until_explicitly_confirmed() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-browser-download-{}", Uuid::new_v4()));
     let static_root = data_dir.join("web");
@@ -1776,7 +2000,7 @@ async fn browser_download_completes_and_keeps_staged_items_retryable() {
             );
             assert_eq!(
                 runtime.mobile_transfer(id).unwrap().progress.status,
-                TransferStatus::Completed
+                TransferStatus::Delivered
             );
             assert!(staged.exists());
         }
@@ -1786,6 +2010,24 @@ async fn browser_download_completes_and_keeps_staged_items_retryable() {
             .find(|view| view.progress.transfer_id == id)
             .unwrap();
         assert_eq!(view.retryable_download_item_ids, ["item"]);
+        assert!(view.downloaded_item_ids.is_empty());
+        let completion = runtime
+            .http
+            .post(format!(
+                "http://{address}/api/v1/mobile/transfers/{id}/items/item/complete"
+            ))
+            .json(&MobileSessionRequest {
+                session_id: session.session_id.clone(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(completion.status(), super::StatusCode::NO_CONTENT);
+        assert_eq!(
+            runtime.mobile_transfer(id).unwrap().progress.status,
+            TransferStatus::Completed
+        );
+        assert!(!staged.exists());
     }
     runtime
         .stopping
@@ -1862,11 +2104,11 @@ async fn checksum_failure_removes_partial_file_and_fails_transfer() {
             .is_none(),
         "checksum failure must remove partial files"
     );
-    assert_eq!(
-        std::fs::read_to_string(data_dir.join("desktop-transfer-temp-files.json"))
-            .expect("read desktop temp registry")
-            .trim(),
-        "[]"
+    assert!(
+        std::fs::read_dir(data_dir.join("desktop-transfer-temp-files"))
+            .expect("read desktop temp markers")
+            .next()
+            .is_none()
     );
     runtime
         .stopping
@@ -1887,15 +2129,19 @@ fn cancelled_upload_guard_removes_registered_temp_file() {
         .expect("register temp file");
     std::fs::write(&temp, b"partial").expect("write partial file");
 
-    let guard = super::DesktopTempFileGuard::new(runtime.clone(), temp.clone());
+    let guard = super::UploadFile {
+        registry: Some(runtime.clone()),
+        path: temp.clone(),
+        linked_target: None,
+    };
     drop(guard);
 
     assert!(!temp.exists());
-    assert_eq!(
-        std::fs::read_to_string(data_dir.join("desktop-transfer-temp-files.json"))
-            .expect("read temp registry")
-            .trim(),
-        "[]"
+    assert!(
+        std::fs::read_dir(data_dir.join("desktop-transfer-temp-files"))
+            .expect("read desktop temp markers")
+            .next()
+            .is_none()
     );
     let _ = std::fs::remove_dir_all(data_dir);
 }
@@ -1915,7 +2161,11 @@ fn cancelled_upload_guard_removes_incomplete_hard_link_commit() {
     std::fs::write(&temp, b"partial").expect("write partial file");
     std::fs::hard_link(&temp, &target).expect("link partial file");
 
-    let mut guard = super::DesktopTempFileGuard::new(runtime.clone(), temp.clone());
+    let mut guard = super::UploadFile {
+        registry: Some(runtime.clone()),
+        path: temp.clone(),
+        linked_target: None,
+    };
     guard.linked_target = Some(target.clone());
     drop(guard);
 
@@ -1973,7 +2223,7 @@ fn concurrent_file_commits_never_replace_target() {
 }
 
 #[tokio::test]
-async fn multi_file_upload_preserves_relative_paths_and_completes_once() {
+async fn multi_file_retry_verifies_lost_receipt_in_previous_directory() {
     let data_dir = std::env::temp_dir().join(format!("meshshare-multi-upload-{}", Uuid::new_v4()));
     let static_root = data_dir.join("web");
     let destination = data_dir.join("received");
@@ -2048,6 +2298,9 @@ async fn multi_file_upload_preserves_relative_paths_and_completes_once() {
         node.fail_transfer("multi-upload", "确认丢失".into(), TransferStatus::Failed)
             .unwrap();
     }
+    // 原目录短暂不可访问，接收方需重新选择目录。原目录恢复后，旧条目仍在原地。
+    let offline_directory = data_dir.join("temporarily-unavailable");
+    std::fs::rename(&destination, &offline_directory).unwrap();
     let retry = sender
         .http
         .post(format!("{base}/retry"))
@@ -2056,10 +2309,39 @@ async fn multi_file_upload_preserves_relative_paths_and_completes_once() {
         .unwrap()
         .error_for_status()
         .unwrap()
-        .json()
+        .json::<TransferProgress>()
         .await
         .unwrap();
-    assert!(sender.apply_peer_progress(&runtime.node_id(), retry, None));
+    assert_eq!(retry.retry_count, 1);
+    assert_eq!(retry.status, TransferStatus::Waiting);
+    assert_eq!(
+        sender
+            .transfer("multi-upload")
+            .unwrap()
+            .progress
+            .retry_count,
+        0
+    );
+    std::fs::rename(&offline_directory, &destination).unwrap();
+    let new_destination = data_dir.join("new-receive-directory");
+    std::fs::create_dir(&new_destination).unwrap();
+    runtime
+        .set_receive_settings(ReceiveMode::Auto, Some(new_destination.clone()))
+        .unwrap();
+    runtime
+        .set_transfer_acceptance("multi-upload", new_destination.clone())
+        .unwrap();
+    let (outbound, mut replay) = crate::runtime::peer_channel(8);
+    assert!(runtime.add_peer_channel(sender.node_id(), outbound));
+    super::socket::sync_peer_state(&runtime, &sender.node_id()).await;
+    let message = replay
+        .recv()
+        .await
+        .expect("replay receiver progress on reconnect");
+    assert!(
+        matches!(&message, WireMessage::TransferProgress { progress } if progress.retry_count == 1 && progress.offer.is_none())
+    );
+    handle_wire_message(message, &sender, Some(&runtime.node_id())).await;
     sender.begin_transfer_upload("multi-upload", None).unwrap();
     assert!(runtime
         .confirm_received_item("multi-upload", "first", 0)
@@ -2076,6 +2358,7 @@ async fn multi_file_upload_preserves_relative_paths_and_completes_once() {
             .json()
             .await
             .unwrap();
+        assert!(progress.offer.is_none());
         assert_eq!(progress.retry_count, 1);
         if item_id == "first" {
             assert_eq!(progress.status, TransferStatus::Uploading);
@@ -2101,9 +2384,11 @@ async fn multi_file_upload_preserves_relative_paths_and_completes_once() {
         first
     );
     assert_eq!(
-        std::fs::read(destination.join("folder/two.txt")).expect("read second file"),
+        std::fs::read(new_destination.join("folder/two.txt")).expect("read second file"),
         second
     );
+    assert!(!new_destination.join("folder/one.txt").exists());
+    assert!(!destination.join("folder/two.txt").exists());
     runtime
         .stopping
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2724,8 +3009,11 @@ async fn transfer_history_deleted_message_requires_identified_peer() {
     assert_eq!(runtime.transfer_history_snapshot(None).len(), 1);
 
     assert!(handle_wire_message(
-        WireMessage::TransferHistoryDeleted {
-            transfer_ids: vec!["peer-history".to_string()],
+        WireMessage::TransferHistoryDelete {
+            entries: vec![crate::model::TransferHistoryRevision {
+                transfer_id: "peer-history".into(),
+                retry_count: 0
+            }],
         },
         &runtime,
         None,
@@ -2735,8 +3023,11 @@ async fn transfer_history_deleted_message_requires_identified_peer() {
     assert_eq!(runtime.transfer_history_snapshot(None).len(), 1);
 
     assert!(handle_wire_message(
-        WireMessage::TransferHistoryDeleted {
-            transfer_ids: vec!["peer-history".to_string()],
+        WireMessage::TransferHistoryDelete {
+            entries: vec![crate::model::TransferHistoryRevision {
+                transfer_id: "peer-history".into(),
+                retry_count: 0
+            }],
         },
         &runtime,
         Some("peer-a"),

@@ -125,6 +125,10 @@ fn item(path: &str, bytes: &[u8]) -> Value {
     json!({ "path": path, "size": bytes.len(), "digest": hash(bytes), "executable": false })
 }
 
+fn frame(body: &[u8]) -> Vec<u8> {
+    [hash(body).as_bytes(), body].concat()
+}
+
 fn project() -> Value {
     let tasks = if cfg!(windows) {
         let shell = std::env::var_os("SystemRoot")
@@ -233,17 +237,16 @@ async fn sync_is_resumable_and_commits_only_verified_portable_paths() {
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert!(!fixture.workspace().join("current.json").exists());
 
-    let upload_url = format!("{revision_route}/{digest}");
     let response = fixture
-        .request(Method::PUT, &upload_url)
-        .body("wrong bytes")
+        .request(Method::PUT, &revision_route)
+        .body([digest.as_bytes(), b"wrong bytes"].concat())
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let response = fixture
-        .request(Method::PUT, &upload_url)
-        .body(body.as_slice())
+        .request(Method::PUT, &revision_route)
+        .body(frame(body))
         .send()
         .await
         .unwrap();
@@ -324,8 +327,8 @@ async fn tasks_use_the_committed_source_and_return_evidence_or_cancellation() {
         .unwrap();
     let revision = format!("/sync/{}", plan.revision);
     fixture
-        .request(Method::PUT, &format!("{revision}/{}", hash(body)))
-        .body(body.as_slice())
+        .request(Method::PUT, &revision)
+        .body(frame(body))
         .send()
         .await
         .unwrap()
@@ -428,6 +431,281 @@ async fn tasks_use_the_committed_source_and_return_evidence_or_cancellation() {
     })
     .await;
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+}
+
+async fn plan(fixture: &Fixture, manifest: &Value) -> SyncPlan {
+    fixture
+        .request(Method::POST, "/sync")
+        .json(manifest)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn receipt(fixture: &Fixture, revision: &str) -> Value {
+    let job_id = Uuid::new_v4();
+    fixture
+        .request(Method::POST, "/jobs")
+        .json(&RunRequest {
+            job_id,
+            revision: revision.into(),
+            task: "verify".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for(fixture, &format!("/jobs/{job_id}"), |view| {
+        view["state"] != "running"
+    })
+    .await
+}
+
+#[tokio::test]
+async fn interrupted_batch_keeps_verified_blobs_and_competing_plans() {
+    use tokio_util::bytes::Bytes;
+    let fixture = Fixture::new().await;
+    let first = b"first contents";
+    let second = b"second contents";
+    let manifest = json!({ "files": [item("first.txt", first), item("second.txt", second)] });
+    let version = plan(&fixture, &manifest).await;
+    let route = format!("/sync/{}", version.revision);
+    let (release, pause) = tokio::sync::oneshot::channel();
+    let data = futures_util::stream::iter([Ok::<_, io::Error>(Bytes::from(frame(first)))]).chain(
+        futures_util::stream::once(async move {
+            pause.await.map_err(io::Error::other)?;
+            Ok(Bytes::from(
+                [hash(second).as_bytes(), &second[..1]].concat(),
+            ))
+        }),
+    );
+    let upload = fixture.request(Method::PUT, &route);
+    let upload = tokio::spawn(async move {
+        upload
+            .body(reqwest::Body::wrap_stream(data))
+            .send()
+            .await
+            .unwrap()
+    });
+    let published = fixture.workspace().join("blobs").join(hash(first));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !published.is_file() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first full frame should commit while the next frame is paused");
+    let competing = plan(&fixture, &json!({"files":[item("renamed.txt", first)]})).await;
+    assert_ne!(version.revision, competing.revision);
+    assert!(competing.missing.is_empty());
+    release.send(()).unwrap();
+    assert_eq!(upload.await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(plan(&fixture, &manifest).await.missing, vec![hash(second)]);
+    std::fs::File::options()
+        .write(true)
+        .open(&published)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(946_684_800))
+        .unwrap();
+    let published_at = published.metadata().unwrap().modified().unwrap();
+    let wrong_contents = [hash(first).as_bytes(), &second[..first.len()]].concat();
+    let wrong = fixture
+        .request(Method::PUT, &route)
+        .body(wrong_contents)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::CONFLICT);
+    fixture
+        .request(Method::PUT, &route)
+        .body([frame(first), frame(second)].concat())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        published.metadata().unwrap().modified().unwrap(),
+        published_at
+    );
+    for revision in [&version.revision, &competing.revision] {
+        fixture
+            .request(Method::POST, &format!("/sync/{revision}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn concurrent_batches_wait_for_the_same_blob_writer() {
+    use futures_util::{poll, stream};
+    use tokio::sync::oneshot;
+    use tokio_util::bytes::Bytes;
+
+    let fixture = Fixture::new().await;
+    let contents = b"shared contents";
+    let digest = hash(contents);
+    let first = plan(&fixture, &json!({"files":[item("first.txt", contents)]})).await;
+    let second = plan(&fixture, &json!({"files":[item("second.txt", contents)]})).await;
+    assert_eq!(first.missing.as_slice(), std::slice::from_ref(&digest));
+    assert_eq!(second.missing.as_slice(), std::slice::from_ref(&digest));
+    let (workspace, _) = fixture
+        .node
+        .agent
+        .authorize(fixture.id, &fixture.token)
+        .unwrap()
+        .unwrap();
+    let first = workspace.upload_plan(&first.revision).unwrap();
+    let second = workspace.upload_plan(&second.revision).unwrap();
+    let (staged, staging) = oneshot::channel();
+    let (release, pause) = oneshot::channel();
+    let data = stream::iter([Ok::<_, io::Error>(Bytes::from(digest.clone()))]).chain(stream::once(
+        async move {
+            staged.send(()).unwrap();
+            pause.await.unwrap();
+            Ok(Bytes::from_static(contents))
+        },
+    ));
+    let first = tokio::spawn({
+        let workspace = workspace.clone();
+        async move { receive_blobs(&workspace, &first, Body::from_stream(data)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), staging)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let writer = workspace.blob_writer_lock(&digest);
+    let active = Arc::strong_count(&writer);
+    {
+        let mut cancelled = std::pin::pin!(receive_blobs(
+            &workspace,
+            &second,
+            Body::from(frame(contents)),
+        ));
+        assert!(poll!(cancelled.as_mut()).is_pending());
+        assert_eq!(Arc::strong_count(&writer), active + 1);
+    }
+    assert_eq!(Arc::strong_count(&writer), active);
+    let mut waiting = std::pin::pin!(receive_blobs(
+        &workspace,
+        &second,
+        Body::from(frame(contents)),
+    ));
+    assert!(poll!(waiting.as_mut()).is_pending());
+    assert_eq!(Arc::strong_count(&writer), active + 1);
+    assert!(!workspace.blob_path(&digest).exists());
+
+    release.send(()).unwrap();
+    assert_eq!(first.await.unwrap().unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(waiting.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        std::fs::read(workspace.blob_path(&digest)).unwrap(),
+        contents
+    );
+}
+
+#[tokio::test]
+async fn damaged_blob_cannot_start_a_task_and_is_requested_again() {
+    let fixture = Fixture::new().await;
+    let original = b"test contents";
+    let damaged = b"lost contents";
+    assert_eq!(original.len(), damaged.len());
+    let manifest = json!({"files":[item("input.txt", original)]});
+    let version = plan(&fixture, &manifest).await;
+    let route = format!("/sync/{}", version.revision);
+    fixture
+        .request(Method::PUT, &route)
+        .body(frame(original))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    fixture
+        .request(Method::POST, &route)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    std::fs::write(
+        fixture.workspace().join("blobs").join(hash(original)),
+        damaged,
+    )
+    .unwrap();
+    let failed = receipt(&fixture, &version.revision).await;
+    assert_eq!(failed["state"], "failed");
+    assert!(failed["error"].as_str().unwrap().contains("input.txt"));
+    assert_eq!(
+        plan(&fixture, &manifest).await.missing,
+        vec![hash(original)]
+    );
+    fixture
+        .request(Method::PUT, &route)
+        .body(frame(original))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    fixture
+        .request(Method::POST, &route)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        receipt(&fixture, &version.revision).await["state"],
+        "succeeded"
+    );
+}
+
+#[tokio::test]
+async fn missing_required_artifact_is_reported_even_with_exit_zero() {
+    let fixture = Fixture::new().await;
+    let mut profile = project();
+    profile["tasks"]["verify"]["artifacts"]["result"] = json!("missing.txt");
+    crate::fsutil::atomic_write_json(
+        &fixture.workspace().join("grant.json"),
+        &json!({"project": profile, "token_hash": hash(fixture.token.as_bytes())}),
+    )
+    .unwrap();
+    let original = b"fixture contents";
+    let version = plan(&fixture, &json!({"files":[item("input.txt", original)]})).await;
+    let route = format!("/sync/{}", version.revision);
+    fixture
+        .request(Method::PUT, &route)
+        .body(frame(original))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    fixture
+        .request(Method::POST, &route)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let failed = receipt(&fixture, &version.revision).await;
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["exit_code"], 0);
+    assert!(failed["artifact_errors"]["result"]
+        .as_str()
+        .unwrap()
+        .contains("missing.txt"));
 }
 
 async fn wait_for(fixture: &Fixture, route: &str, matches: impl Fn(&Value) -> bool) -> Value {

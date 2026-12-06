@@ -88,8 +88,12 @@
   $: hiddenPending = pending.length - shownPending.length;
   $: pendingBytes = pending.reduce((sum, transfer) => sum + (transfer.offer?.total_bytes ?? transfer.total_bytes), 0);
   $: pendingItems = pending.reduce((sum, transfer) => sum + (transfer.offer?.items.length ?? transfer.total_items), 0);
-  $: activeTransfers = transfers.filter((transfer) => isActiveTransferStatus(transfer.status) && !pending.some((item) => item.transfer_id === transfer.transfer_id));
-  $: historyEntries = transferHistory.filter((entry) => !failures.some((failure) => failure.progress.transfer_id === entry.transfer_id));
+  $: pendingIds = new Set(pending.map((transfer) => transfer.transfer_id));
+  $: failedIds = new Set(failures.map((failure) => failure.progress.transfer_id));
+  $: activeTransfers = transfers.filter((transfer) => isActiveTransferStatus(transfer.status) && !pendingIds.has(transfer.transfer_id));
+  $: historyEntries = transferHistory.filter((entry) => !failedIds.has(entry.transfer_id));
+  $: downloading = new Set(downloadingIds);
+  $: startedDownloads = new Set(startedDownloadKeys);
   $: activeIncoming = transfers
     .filter((transfer) => transfer.direction !== 'send' && (transfer.status === 'accepted' || transfer.status === 'uploading' || transfer.status === 'ready'))
     .sort((left, right) => (right.offer?.created_at_ms ?? 0) - (left.offer?.created_at_ms ?? 0));
@@ -102,7 +106,7 @@
       .filter((id): id is string => !!id),
   );
   $: recentDownloads = mode === 'web' ? transfers.filter((transfer) =>
-    transfer.status === 'completed' && transfer.web?.retryable_download_item_ids?.length,
+    transfer.status === 'delivered' && transfer.web?.retryable_download_item_ids?.length,
   ) : [];
   $: acceptLabel = mode === 'android'
     ? '接收'
@@ -141,27 +145,15 @@
     highlightTimer = window.setTimeout(clearHistoryHighlight, 2400);
   }
 
-  function downloaded(transfer: PhoneTransfer, item: TransferItem): boolean {
-    return transfer.web?.downloaded_item_ids.includes(item.item_id) ?? false;
-  }
-
-  function canRetryDownload(transfer: PhoneTransfer, item: TransferItem): boolean {
-    return transfer.web?.retryable_download_item_ids?.includes(item.item_id) ?? false;
-  }
-
-  function downloadStarted(transfer: PhoneTransfer, item: TransferItem): boolean {
-    return startedDownloadKeys.includes(transferItemKey(transfer.transfer_id, item.item_id));
-  }
-
   function transferTitle(transfer: PhoneTransfer): string {
     if (transfer.direction === 'send') return '发送到 ' + (transfer.peer_name ?? '设备');
     return '来自 ' + (transfer.offer?.source_name ?? '设备');
   }
 
-  function transferState(transfer: PhoneTransfer): string {
-    if (downloadingIds.includes(transfer.transfer_id)) return '正在保存';
-    if (transfer.status === 'ready' && mode === 'web' && receiveDirectoryName === undefined) {
-      const inFlight = (transfer.offer?.items ?? []).some((item) => downloadStarted(transfer, item) && !downloaded(transfer, item));
+  function transferState(transfer: PhoneTransfer, saving: boolean, started: Set<string>, directoryName?: string): string {
+    if (saving) return '正在保存';
+    if (transfer.status === 'ready' && transfer.web && directoryName === undefined) {
+      const inFlight = (transfer.offer?.items ?? []).some((item) => started.has(transferItemKey(transfer.transfer_id, item.item_id)));
       if (inFlight) return '正在下载';
     }
     return transferStatusText(transfer, mode === 'android' ? 'android' : 'web');
@@ -169,24 +161,27 @@
 </script>
 
 {#snippet activeActions(transfer: PhoneTransfer, compact: boolean)}
-  {#if mode === 'web' && transfer.status === 'ready'}
+  {@const saving = downloading.has(transfer.transfer_id)}
+  {#if mode === 'web' && (transfer.status === 'ready' || transfer.status === 'delivered')}
     {#if receiveDirectoryName !== undefined}
-      <button type="button" class="btn btn-primary" class:btn-sm={compact} on:click={() => onSaveToDirectory(transfer)} disabled={downloadingIds.includes(transfer.transfer_id)}>
+      <button type="button" class="btn btn-primary" class:btn-sm={compact} on:click={() => onSaveToDirectory(transfer)} disabled={saving || actionBusyId === transfer.transfer_id}>
         保存到已选目录
       </button>
     {:else}
+      {@const saved = new Set(transfer.web?.downloaded_item_ids)}
+      {@const provided = new Set(transfer.web?.retryable_download_item_ids)}
       {#each transfer.offer?.items ?? [] as item (item.item_id)}
-        {#if !downloaded(transfer, item) || canRetryDownload(transfer, item)}
+        {#if !saved.has(item.item_id)}
           <button type="button" class="btn btn-primary" class:btn-sm={compact} on:click={() => onStartDownload(transfer, item)}>
-            {downloadStarted(transfer, item) || downloaded(transfer, item) ? '重新下载 ' + item.name : '下载 ' + item.name}
+            {provided.has(item.item_id) || startedDownloads.has(transferItemKey(transfer.transfer_id, item.item_id)) ? '重新下载 ' + item.name : '下载 ' + item.name}
           </button>
         {/if}
       {/each}
     {/if}
   {/if}
-  {#if transfer.status === 'accepted' || transfer.status === 'uploading' || (mode === 'web' && transfer.status === 'ready')}
+  {#if saving || transfer.status === 'accepted' || transfer.status === 'uploading' || (mode === 'web' && transfer.status === 'ready')}
     <button type="button" class="btn btn-ghost btn-sm" on:click={() => onCancelTransfer(transfer)}>
-      {mode === 'android' ? '取消接收' : '取消'}
+      {saving ? '停止保存' : mode === 'android' ? '取消接收' : '取消'}
     </button>
   {/if}
 {/snippet}
@@ -227,7 +222,7 @@
         {:else if inbox}
           <div class="inbox-title">
             <strong aria-live="polite">来自 {inbox.offer?.source_name ?? '电脑'}</strong>
-            <span class="muted">{transferItemsLabel(inbox)} · {transferState(inbox)}</span>
+            <span class="muted">{transferItemsLabel(inbox)} · {transferState(inbox, downloading.has(inbox.transfer_id), startedDownloads, receiveDirectoryName)}</span>
           </div>
         {/if}
       </div>
@@ -299,7 +294,7 @@
               <strong>{transferTitle(transfer)}</strong>
               <span title={transferItemsLabel(transfer)}>{transferItemsLabel(transfer)}</span>
             </div>
-            <TransferProgressBar ratio={transferRatio(transfer)} label="传输进度" status={transferState(transfer)} />
+            <TransferProgressBar ratio={transferRatio(transfer)} label="传输进度" status={transferState(transfer, downloading.has(transfer.transfer_id), startedDownloads, receiveDirectoryName)} />
             <div class="transfer-actions">
               {@render activeActions(transfer, true)}
             </div>
@@ -315,11 +310,12 @@
           {#each recentDownloads as transfer (transfer.transfer_id)}
             <article class="transfer-card">
               <span class="transfer-icon" aria-hidden="true"><Icon name="arrow-down" size={14} /></span>
-              <div class="transfer-copy"><strong>{transferTitle(transfer)}</strong></div>
+              <div class="transfer-copy">
+                <strong>{transferTitle(transfer)}</strong>
+                <span>{transferState(transfer, downloading.has(transfer.transfer_id), startedDownloads)}</span>
+              </div>
               <div class="transfer-actions">
-                {#each (transfer.offer?.items ?? []).filter((item) => canRetryDownload(transfer, item)) as item (item.item_id)}
-                  <button type="button" class="btn btn-sm" on:click={() => onStartDownload(transfer, item)}>重新下载 {item.name}</button>
-                {/each}
+                {@render activeActions(transfer, true)}
               </div>
             </article>
           {/each}

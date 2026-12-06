@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use std::path::{Path, PathBuf};
 
 pub(super) const ANDROID_DEFAULT_NODE_NAME: &str = "移动设备";
@@ -136,80 +137,125 @@ pub(super) fn activate_receive_directory_access(config: &PersistedConfig) -> Opt
     }
 }
 
-pub(super) fn desktop_temp_registry_path(data_dir: &Path) -> PathBuf {
-    data_dir.join(DESKTOP_TEMP_REGISTRY_FILE)
+pub(super) fn is_desktop_temp_file_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.to_str().is_some()
+        && !path
+            .components()
+            .any(|component| component == Component::ParentDir)
+        && path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .is_some_and(|name| name.contains(".meshshare-") && name.ends_with(".part"))
 }
 
-pub(super) fn is_desktop_temp_file_path(path: &Path) -> bool {
-    if !path.is_absolute() {
-        return false;
-    }
-    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-        return false;
+pub(super) fn desktop_temp_marker(data_dir: &Path, path: &Path) -> PathBuf {
+    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
+    data_dir
+        .join(DESKTOP_TEMP_MARKER_DIR)
+        .join(format!("{digest:x}.json"))
+}
+
+fn cleanup_desktop_temp_file(path: &Path) -> std::io::Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
-    name.contains(".meshshare-") && name.ends_with(".part")
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(std::io::Error::other("登记路径不是普通文件"));
+    }
+    crate::fsutil::remove_file_if_exists(path)
 }
 
 pub(super) fn load_and_cleanup_desktop_temp_files(
     data_dir: &Path,
 ) -> anyhow::Result<HashSet<PathBuf>> {
-    let registry_path = desktop_temp_registry_path(data_dir);
-    let contents = match std::fs::read(&registry_path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let directory = data_dir.join(DESKTOP_TEMP_MARKER_DIR);
+    match std::fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
-    };
-    let registered = if contents.is_empty() {
-        Vec::new()
-    } else {
-        serde_json::from_slice::<Vec<PathBuf>>(&contents)
-            .map_err(|error| anyhow::anyhow!("桌面临时文件登记损坏：{error}"))?
-    };
-    if registered.is_empty() {
-        return Ok(HashSet::new());
     }
-    if registered.len() > MAX_DESKTOP_TEMP_FILES {
-        return Err(anyhow::anyhow!("桌面临时文件登记超过数量上限"));
-    }
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&directory)?.is_dir(),
+        "桌面临时文件登记位置不是目录"
+    );
+
     let mut remaining = HashSet::new();
-    for path in registered {
-        if !is_desktop_temp_file_path(&path) {
-            eprintln!("忽略无效的桌面临时文件登记：{}", path.display());
+    for entry in std::fs::read_dir(&directory)? {
+        let entry = entry?;
+        let marker = entry.path();
+        if !entry.file_type()?.is_file() {
             continue;
         }
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                eprintln!("读取桌面临时文件失败 {}：{error}", path.display());
-                remaining.insert(path);
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some((digest, temporary_id)) = name.split_once(".json.tmp-") {
+            if digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                && Uuid::parse_str(temporary_id).is_ok()
+            {
+                crate::fsutil::remove_file_if_exists(&marker)?;
+            }
+            continue;
+        }
+        if marker.extension().and_then(|value| value.to_str()) != Some("json")
+            || entry.metadata()?.len() > 64 * 1024
+        {
+            continue;
+        }
+        let path = match serde_json::from_slice::<PathBuf>(&std::fs::read(&marker)?) {
+            Ok(path)
+                if is_desktop_temp_file_path(&path)
+                    && desktop_temp_marker(data_dir, &path) == marker =>
+            {
+                path
+            }
+            _ => {
+                eprintln!("忽略无效的桌面临时文件登记：{}", marker.display());
                 continue;
             }
         };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            eprintln!("跳过非普通桌面临时文件：{}", path.display());
-            remaining.insert(path);
-            continue;
-        }
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
+        match cleanup_desktop_temp_file(&path) {
+            Ok(()) => crate::fsutil::remove_file_if_exists(&marker)?,
             Err(error) => {
                 eprintln!("清理桌面临时文件失败 {}：{error}", path.display());
                 remaining.insert(path);
             }
         }
     }
-    persist_desktop_temp_files(data_dir, &remaining)?;
-    Ok(remaining)
-}
 
-pub(super) fn persist_desktop_temp_files(
-    data_dir: &Path,
-    files: &HashSet<PathBuf>,
-) -> anyhow::Result<()> {
-    let mut entries = files.iter().cloned().collect::<Vec<_>>();
-    entries.sort();
-    crate::fsutil::atomic_write_json(&desktop_temp_registry_path(data_dir), &entries)
+    // 旧版本的一份批量登记只在启动时读。清理失败的路径仍登记在原文件中。
+    let legacy = data_dir.join(DESKTOP_TEMP_REGISTRY_FILE);
+    let contents = match std::fs::read(&legacy) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(remaining),
+        Err(error) => return Err(error.into()),
+    };
+    let registered: Vec<PathBuf> = if contents.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_slice(&contents).context("桌面临时文件登记损坏")?
+    };
+    anyhow::ensure!(
+        registered.len() <= MAX_DESKTOP_TEMP_FILES,
+        "桌面临时文件登记超过数量上限"
+    );
+    let mut legacy_remaining = Vec::new();
+    for path in registered {
+        if !is_desktop_temp_file_path(&path) {
+            eprintln!("忽略无效的桌面临时文件登记：{}", path.display());
+            continue;
+        }
+        if let Err(error) = cleanup_desktop_temp_file(&path) {
+            eprintln!("清理桌面临时文件失败 {}：{error}", path.display());
+            remaining.insert(path.clone());
+            legacy_remaining.push(path);
+        }
+    }
+    crate::fsutil::atomic_write_json(&legacy, &legacy_remaining)?;
+    Ok(remaining)
 }
 
 pub(super) fn persist_config(data_dir: &Path, config: &PersistedConfig) -> anyhow::Result<()> {
@@ -424,36 +470,57 @@ impl NodeRuntime {
         receive_settings_view(&self.config.lock())
     }
 
+    #[cfg(test)]
     pub fn set_receive_settings(
         &self,
         mode: ReceiveMode,
         directory: Option<PathBuf>,
     ) -> anyhow::Result<ReceiveSettings> {
+        self.patch_receive_settings(Some(mode), Some(directory))
+    }
+
+    pub fn patch_receive_settings(
+        &self,
+        mode: Option<ReceiveMode>,
+        directory: Option<Option<PathBuf>>,
+    ) -> anyhow::Result<ReceiveSettings> {
+        anyhow::ensure!(mode.is_some() || directory.is_some(), "请选择接收设置");
         let canonical_directory = directory
-            .as_deref()
-            .map(validate_receive_directory)
+            .map(|path| path.as_deref().map(validate_receive_directory).transpose())
             .transpose()?;
-        if mode == ReceiveMode::Auto && canonical_directory.is_none() {
-            anyhow::bail!("自动接收必须设置默认目录");
-        }
+        #[cfg(target_os = "macos")]
+        let mut activate = None;
         let config = self.update_config(|config| {
-            config.receive_mode = mode;
-            config.receive_directory = canonical_directory
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned());
-            #[cfg(target_os = "macos")]
-            {
-                config.receive_directory_bookmark = canonical_directory
-                    .as_deref()
-                    .and_then(|path| crate::macos::security_scope::create_bookmark(path).ok());
-                if let Some(bookmark) = config.receive_directory_bookmark.as_deref() {
-                    if let Err(error) = crate::macos::security_scope::activate_bookmark(bookmark) {
-                        eprintln!("激活接收目录授权失败：{error}");
-                    }
+            if let Some(mode) = mode {
+                config.receive_mode = mode;
+            }
+            if let Some(directory) = canonical_directory {
+                config.receive_directory = directory
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned());
+                #[cfg(target_os = "macos")]
+                {
+                    config.receive_directory_bookmark = directory
+                        .as_deref()
+                        .and_then(|path| crate::macos::security_scope::create_bookmark(path).ok());
+                    activate = config.receive_directory_bookmark.clone();
                 }
+            }
+            if config.receive_mode == ReceiveMode::Auto {
+                let directory = config
+                    .receive_directory
+                    .as_deref()
+                    .context("自动接收必须设置默认目录")?;
+                validate_receive_directory(Path::new(directory))?;
             }
             Ok(())
         })?;
+        #[cfg(target_os = "macos")]
+        if let Some(bookmark) = activate {
+            if let Err(error) = crate::macos::security_scope::activate_bookmark(&bookmark) {
+                eprintln!("激活接收目录授权失败：{error}");
+            }
+        }
         Ok(receive_settings_view(&config))
     }
 

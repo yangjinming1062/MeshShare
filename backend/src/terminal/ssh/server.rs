@@ -330,7 +330,14 @@ async fn relay_channel(
                             .await?;
                     }
                 }
-                Output::Exit { .. } => break,
+                Output::Exit { reason } => {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        writer.extended_data_bytes(OUTPUT_EXIT_REASON, reason.into_bytes()),
+                    )
+                    .await??;
+                    break;
+                }
             }
         }
         Ok::<_, anyhow::Error>(())

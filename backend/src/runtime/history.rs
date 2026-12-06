@@ -4,6 +4,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use image::imageops::FilterType;
 use image::ImageFormat;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -613,63 +614,113 @@ enum ClipboardSource<'a> {
     Peer(&'a str),
 }
 
+#[derive(Default)]
+pub(super) struct RecentClipboardEvents {
+    ids: HashSet<Arc<str>>,
+    order: VecDeque<(Instant, Arc<str>)>,
+}
+
+impl RecentClipboardEvents {
+    fn evict_first(&mut self) {
+        if let Some((_, id)) = self.order.pop_front() {
+            self.ids.remove(&id);
+        }
+    }
+
+    fn contains(&mut self, id: &str) -> bool {
+        while self
+            .order
+            .front()
+            .is_some_and(|(seen, _)| seen.elapsed() >= Duration::from_secs(600))
+        {
+            self.evict_first();
+        }
+        self.ids.contains(id)
+    }
+
+    fn record(&mut self, id: &str) {
+        if self.order.len() >= MAX_SEEN_CLIPBOARD_EVENTS {
+            self.evict_first();
+        }
+        let id: Arc<str> = id.into();
+        self.ids.insert(id.clone());
+        self.order.push_back((Instant::now(), id));
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ClipboardWriteError {
+    Invalid(String),
+    Storage(anyhow::Error),
+}
+
+struct AcceptedClipboard {
+    snapshot: ClipboardSnapshot,
+    history: anyhow::Result<()>,
+}
+
 impl NodeRuntime {
     pub(crate) fn receive_clipboard(&self, peer_id: &str, mut snapshot: ClipboardSnapshot) -> bool {
         if snapshot.source_name.len() <= 256 && snapshot.source_name.trim().is_empty() {
             snapshot.source_name = self.peer_name(peer_id).unwrap_or_else(|| "远端设备".into());
         }
-        let _guard = self.clipboard_update.lock();
-        self.accept_clipboard_locked(snapshot, ClipboardSource::Peer(peer_id))
-            .is_some()
+        let result = self.accept_clipboard_locked(
+            &mut self.clipboard_update.lock(),
+            snapshot,
+            None,
+            ClipboardSource::Peer(peer_id),
+        );
+        match result {
+            Ok(Some(accepted)) => {
+                if let Err(error) = accepted.history {
+                    eprintln!("当前剪贴板已更新，保存历史失败：{error:#}");
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                eprintln!("处理对端剪贴板失败：{error:#}");
+                false
+            }
+        }
     }
 
     fn accept_clipboard_locked(
         &self,
+        recent: &mut RecentClipboardEvents,
         snapshot: ClipboardSnapshot,
+        image: Option<&[u8]>,
         source: ClipboardSource<'_>,
-    ) -> Option<ClipboardSnapshot> {
+    ) -> anyhow::Result<Option<AcceptedClipboard>> {
         let newer = match self.clipboard.lock().snapshot.as_ref() {
             // 当前事件在重启或去重窗口过期后仍只应用一次。
-            Some(current) if current.event_id == snapshot.event_id => return None,
+            Some(current) if current.event_id == snapshot.event_id => return Ok(None),
             Some(current) => snapshot.clock.compare(&current.clock).is_gt(),
             None => true,
         };
         let now = now_millis();
-        let mut seen = self.seen_events.lock();
-        seen.retain(|_, timestamp| now.saturating_sub(*timestamp) < 10 * 60 * 1000);
-        if seen.contains_key(&snapshot.event_id) {
-            return None;
+        if recent.contains(&snapshot.event_id) {
+            return Ok(None);
         }
-        let image = match validated_clipboard_image(&snapshot) {
-            Ok(image) => image,
-            Err(error) => {
-                eprintln!("忽略无效剪贴板内容：{error}");
-                return None;
-            }
+        let decoded = if matches!(source, ClipboardSource::Peer(_)) {
+            validated_clipboard_image(&snapshot)?
+        } else {
+            None
         };
-        // 只有校验通过的负载才登记为已见，避免非法内容占用去重标识。
-        seen.insert(snapshot.event_id.clone(), now);
-        while seen.len() > MAX_SEEN_CLIPBOARD_EVENTS {
-            let Some(oldest) = seen
-                .iter()
-                .min_by_key(|(_, timestamp)| **timestamp)
-                .map(|(event_id, _)| event_id.clone())
-            else {
-                break;
-            };
-            seen.remove(&oldest);
+        let image = image.or(decoded.as_deref());
+        if newer {
+            persist_clipboard_current(&self.data_dir, &snapshot).context("保存当前剪贴板失败")?;
         }
-        drop(seen);
-        if let Err(error) = self.upsert_clipboard_history_locked(&snapshot, image.as_deref(), now) {
-            eprintln!("保存剪贴板历史失败：{error}");
+        let history = self.upsert_clipboard_history_locked(&snapshot, image, now);
+        if !newer && history.is_err() {
+            return history.context("保存剪贴板历史失败").map(|()| None);
         }
+        // 当前快照或旧事件的历史已写入，此时可以去重。
+        recent.record(&snapshot.event_id);
         if !newer {
-            return None;
+            return Ok(None);
         }
         self.clock.observe(&snapshot.clock);
-        if let Err(error) = persist_clipboard_current(&self.data_dir, &snapshot) {
-            eprintln!("保存当前剪贴板失败：{error}");
-        }
         {
             let mut clipboard = self.clipboard.lock();
             clipboard.snapshot = Some(snapshot.clone());
@@ -700,7 +751,7 @@ impl NodeRuntime {
                 },
             ),
         }
-        Some(snapshot)
+        Ok(Some(AcceptedClipboard { snapshot, history }))
     }
 
     fn upsert_clipboard_history_locked(
@@ -750,62 +801,103 @@ impl NodeRuntime {
         text: Option<String>,
         image_png: Option<Vec<u8>>,
         observed_event_id: Option<&str>,
-    ) -> Option<ClipboardSnapshot> {
-        let _guard = self.clipboard_update.lock();
+    ) -> anyhow::Result<Option<ClipboardSnapshot>> {
+        let mut recent = self.clipboard_update.lock();
         if self.clipboard_event_id().as_deref() != observed_event_id {
-            return None;
+            return Ok(None);
         }
         let source_name = self.node.read().node_name.clone();
-        let snapshot = self.local_clipboard_snapshot(text, image_png, source_name)?;
-        self.accept_clipboard_locked(snapshot, ClipboardSource::System)
+        match self.write_local_clipboard_locked(
+            &mut recent,
+            text,
+            image_png,
+            source_name,
+            ClipboardSource::System,
+        ) {
+            Ok(accepted) => {
+                if let Err(error) = accepted.history {
+                    eprintln!("当前剪贴板已更新，保存历史失败：{error:#}");
+                }
+                Ok(Some(accepted.snapshot))
+            }
+            Err(ClipboardWriteError::Invalid(_)) => Ok(None),
+            Err(ClipboardWriteError::Storage(error)) => Err(error),
+        }
     }
 
-    pub fn create_local_clipboard_named(
+    pub(crate) fn create_local_clipboard_named(
         &self,
         text: Option<String>,
         image_png: Option<Vec<u8>>,
         source_name: String,
-    ) -> Option<ClipboardSnapshot> {
-        let _guard = self.clipboard_update.lock();
-        let snapshot = self.local_clipboard_snapshot(text, image_png, source_name)?;
-        self.accept_clipboard_locked(snapshot, ClipboardSource::Local)
+    ) -> Result<ClipboardSnapshot, ClipboardWriteError> {
+        let accepted = self.write_local_clipboard_locked(
+            &mut self.clipboard_update.lock(),
+            text,
+            image_png,
+            source_name,
+            ClipboardSource::Local,
+        )?;
+        accepted
+            .history
+            .context("当前剪贴板已更新，保存历史失败")
+            .map_err(ClipboardWriteError::Storage)?;
+        Ok(accepted.snapshot)
     }
 
-    fn local_clipboard_snapshot(
+    fn write_local_clipboard_locked(
         &self,
+        recent: &mut RecentClipboardEvents,
         text: Option<String>,
         image_png: Option<Vec<u8>>,
         source_name: String,
-    ) -> Option<ClipboardSnapshot> {
+        source: ClipboardSource<'_>,
+    ) -> Result<AcceptedClipboard, ClipboardWriteError> {
+        let invalid = |message: &str| ClipboardWriteError::Invalid(message.into());
         if !self.sync_enabled.load(Ordering::SeqCst) {
-            return None;
+            return Err(invalid("剪贴板同步已暂停"));
         }
         if source_name.len() > 256
             || text
                 .as_ref()
                 .is_some_and(|value| value.len() > crate::model::CLIPBOARD_TEXT_LIMIT)
         {
-            return None;
+            return Err(invalid("剪贴板来源或大小无效"));
         }
-        let image_png = image_png
-            .filter(|value| value.len() <= crate::model::CLIPBOARD_IMAGE_LIMIT)
-            .map(|value| BASE64.encode(value));
+        let image_png =
+            image_png.filter(|value| value.len() <= crate::model::CLIPBOARD_IMAGE_LIMIT);
+        if image_png
+            .as_deref()
+            .is_some_and(|image| !crate::clipboard::is_valid_png(image))
+        {
+            return Err(invalid("剪贴板图片不是有效的 PNG"));
+        }
         if text.is_none() && image_png.is_none() {
-            return None;
+            return Err(invalid("剪贴板内容为空"));
         }
-        Some(ClipboardSnapshot {
+        let snapshot = ClipboardSnapshot {
             event_id: Uuid::new_v4().to_string(),
             source_node_id: self.node_id(),
             source_name,
             clock: self.clock.tick(),
             text: text.map(Into::into),
-            image_png: image_png.map(Into::into),
+            image_png: image_png
+                .as_deref()
+                .map(|bytes| BASE64.encode(bytes).into()),
             updated_at_ms: now_millis(),
-        })
+        };
+        self.accept_clipboard_locked(recent, snapshot, image_png.as_deref(), source)
+            .map_err(ClipboardWriteError::Storage)?
+            .ok_or_else(|| invalid("剪贴板已被更新，请重试"))
     }
 
-    pub fn restore_clipboard_history(&self, event_id: &str) -> Option<ClipboardSnapshot> {
-        let detail = self.clipboard_history_detail(event_id)?;
+    pub(crate) fn restore_clipboard_history(
+        &self,
+        event_id: &str,
+    ) -> Result<Option<ClipboardSnapshot>, ClipboardWriteError> {
+        let Some(detail) = self.clipboard_history_detail(event_id) else {
+            return Ok(None);
+        };
         let image = detail
             .snapshot
             .image_png
@@ -820,6 +912,7 @@ impl NodeRuntime {
             image,
             source_name,
         )
+        .map(Some)
     }
 
     pub fn clipboard_snapshot(&self) -> Option<ClipboardSnapshot> {

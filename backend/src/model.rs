@@ -421,6 +421,8 @@ pub enum TransferStatus {
     Uploading,
     Ready,
     Rejected,
+    /// 节点已提供完整浏览器下载，仍没有本地保存确认。
+    Delivered,
     Completed,
     Failed,
     Cancelled,
@@ -456,6 +458,13 @@ pub struct TransferProgress {
     pub offer: Option<Arc<TransferOffer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
+}
+
+impl TransferProgress {
+    pub(crate) fn without_offer(mut self) -> Self {
+        self.offer = None;
+        self
+    }
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -497,6 +506,13 @@ pub struct TransferHistoryEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub finished_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct TransferHistoryRevision {
+    pub transfer_id: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub retry_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,9 +571,16 @@ pub enum WireMessage {
     MetricsUpdate {
         metrics: HardwareMetrics,
     },
-    /// 对端清空传输历史时同步删除本机上与它配对的记录。
+    /// 通知本机界面重新读取传输历史。
     TransferHistoryDeleted {
         transfer_ids: Vec<String>,
+    },
+    TransferHistoryDelete {
+        entries: Vec<TransferHistoryRevision>,
+    },
+    /// 对端已提交这些历史删除，发送方可以移除待投递记录。
+    TransferHistoryDeleteAck {
+        entries: Vec<TransferHistoryRevision>,
     },
 }
 

@@ -223,14 +223,16 @@ pub(super) async fn discover(runtime: Arc<NodeRuntime>) {
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut discovery = TailnetDiscovery::default();
     let mut last_error = None;
+    let mut endpoints = BTreeSet::new();
     loop {
         interval.tick().await;
         if runtime.stopping.load(Ordering::SeqCst) {
             break;
         }
         let listeners = listening_ipv4s(&runtime.node_info());
-        let mut endpoints = BTreeSet::new();
-        if !listeners.is_empty() {
+        if listeners.is_empty() {
+            endpoints.clear();
+        } else {
             match read_status().await {
                 Ok(status) => {
                     endpoints = status.online_endpoints(&listening_ipv4s(&runtime.node_info()));
@@ -249,7 +251,7 @@ pub(super) async fn discover(runtime: Arc<NodeRuntime>) {
             break;
         }
         discovery
-            .refresh(&runtime, &client, endpoints, PROBE_ROUND_BUDGET)
+            .refresh(&runtime, &client, endpoints.clone(), PROBE_ROUND_BUDGET)
             .await;
     }
     discovery.retain_endpoints(&runtime, &BTreeSet::new());

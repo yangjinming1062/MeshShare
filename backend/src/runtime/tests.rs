@@ -2,19 +2,20 @@ use super::{
     bind_addresses, bindable_addresses, default_node_name, interface_rank, is_cellular_interface,
     is_placeholder_node_name, load_or_create_config, load_or_create_config_with_hostname,
     mobile_ca_url, network_addresses, network_addresses_for_bound, peer_channel,
-    prune_clipboard_history_records_with_limit, sync_node_name, valid_history_delete_ids,
+    prune_clipboard_history_records_with_limit, sync_node_name, valid_history_deletions,
     ClipboardSnapshotRead, NodeProfile, NodeRuntime, PeerEndpoint, PeerEndpointSource,
-    UpdateFrequency, CLIPBOARD_HISTORY_FILE, CLIPBOARD_PAYLOAD_DIR, DESKTOP_TEMP_REGISTRY_FILE,
-    MAX_MOBILE_TRANSFER_RECORDS, TRANSFER_ACCEPTED_IDLE_TIMEOUT_MS, TRANSFER_ACTIVITY_TIMEOUT_MS,
-    TRANSFER_HISTORY_FILE, TRANSFER_HISTORY_LIMIT,
+    UpdateFrequency, CLIPBOARD_HISTORY_FILE, CLIPBOARD_PAYLOAD_DIR, DESKTOP_TEMP_MARKER_DIR,
+    DESKTOP_TEMP_REGISTRY_FILE, MAX_MOBILE_TRANSFER_RECORDS, TRANSFER_ACCEPTED_IDLE_TIMEOUT_MS,
+    TRANSFER_ACTIVITY_TIMEOUT_MS, TRANSFER_HISTORY_FILE, TRANSFER_HISTORY_LIMIT,
 };
 use crate::model::{
     AddressInfo, ClipboardEvent, ClipboardHistoryMode, ClipboardSnapshot, DiskMetrics,
     GpuMemoryKind, GpuMetrics, HardwareMetrics, Hlc, LoadAverage, NodeInfo, PeerInfo, ReceiveMode,
-    TransferItem, TransferOffer, TransferProgress, TransferStatus, WireMessage,
-    CLIPBOARD_TEXT_LIMIT, CLIPBOARD_VIEW_CAPABILITY, MAX_HISTORY_DELETE_BATCH, MAX_MOBILE_SESSIONS,
-    MAX_TRANSFER_RECORDS, METRICS_GPU_VIEW_CAPABILITY, METRICS_NETWORK_CAPABILITY,
-    METRICS_SYSTEM_CAPABILITY, METRICS_SYSTEM_VIEW_CAPABILITY, TRANSFER_HISTORY_CAPABILITY,
+    TransferHistoryRevision, TransferItem, TransferOffer, TransferProgress, TransferStatus,
+    WireMessage, CLIPBOARD_TEXT_LIMIT, CLIPBOARD_VIEW_CAPABILITY, MAX_HISTORY_DELETE_BATCH,
+    MAX_MOBILE_SESSIONS, MAX_TRANSFER_RECORDS, METRICS_GPU_VIEW_CAPABILITY,
+    METRICS_NETWORK_CAPABILITY, METRICS_SYSTEM_CAPABILITY, METRICS_SYSTEM_VIEW_CAPABILITY,
+    TRANSFER_HISTORY_CAPABILITY,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -22,6 +23,13 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
+
+fn history_revision(transfer_id: &str) -> TransferHistoryRevision {
+    TransferHistoryRevision {
+        transfer_id: transfer_id.to_owned(),
+        retry_count: 0,
+    }
+}
 
 fn test_peer(node_id: &str, capabilities: Vec<String>) -> PeerInfo {
     PeerInfo {
@@ -508,7 +516,7 @@ fn auto_receive_settings_are_persisted_and_used_for_new_transfers() {
 }
 
 #[tokio::test]
-async fn auto_receive_publishes_one_progress_with_the_manifest() {
+async fn auto_receive_publishes_one_compact_progress() {
     let path = temp_data_dir();
     let destination = path.join("received");
     std::fs::create_dir_all(&destination).expect("create receive directory");
@@ -524,12 +532,18 @@ async fn auto_receive_publishes_one_progress_with_the_manifest() {
     assert!(matches!(
         first,
         WireMessage::TransferProgress { progress }
-            if progress.status == TransferStatus::Accepted && progress.offer.is_some()
+            if progress.status == TransferStatus::Accepted && progress.offer.is_none()
     ));
     assert!(matches!(
         events.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
+    assert!(runtime
+        .transfer("auto-order")
+        .unwrap()
+        .progress
+        .offer
+        .is_some());
     let _ = std::fs::remove_dir_all(path);
 }
 
@@ -1326,7 +1340,7 @@ fn outgoing_progress_uses_receiver_ack_as_new_baseline() {
         .transfer("send-live")
         .expect("find outgoing transfer");
     assert_eq!(record.committed_bytes, 10);
-    assert!(record.received_items.contains("first"));
+    assert!(record.received_items.contains_key("first"));
     assert!(runtime
         .report_transfer_progress("send-live", "first", 5, 0)
         .is_none());
@@ -1553,6 +1567,47 @@ fn peer_reopened_transfer_clears_local_failure_history() {
     assert!(runtime.transfer_history_snapshot(None).is_empty());
     let _ = std::fs::remove_dir_all(path);
 }
+
+#[test]
+fn peer_completion_updates_history_without_recreating_a_cleared_attempt() {
+    let path = temp_data_dir();
+    let runtime = NodeRuntime::new(path.clone(), 0, "test".into()).unwrap();
+    for (id, generation, clear) in [
+        ("cleared", 0, true),
+        ("completed", 0, false),
+        ("retried", 3, false),
+    ] {
+        let mut progress =
+            runtime.add_outgoing_transfer(outgoing_history_offer(&runtime, id, "peer"));
+        runtime
+            .fail_transfer(id, "上传响应丢失".into(), TransferStatus::Failed)
+            .unwrap();
+        if clear {
+            runtime.clear_transfer_history(None).unwrap();
+        }
+        progress.status = TransferStatus::Completed;
+        progress.retry_count = generation;
+        progress.completed_items = progress.total_items;
+        progress.completed_bytes = progress.total_bytes;
+        assert!(runtime.apply_peer_progress("peer", progress, None));
+    }
+    let restored = NodeRuntime::new(path.clone(), 0, "test".into()).unwrap();
+    let history = restored.transfer_history_snapshot(None);
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        (history[0].transfer_id.as_str(), history[0].retry_count),
+        ("retried", 3)
+    );
+    assert_eq!(
+        (history[1].transfer_id.as_str(), history[1].retry_count),
+        ("completed", 0)
+    );
+    assert!(history
+        .iter()
+        .all(|entry| entry.status == TransferStatus::Completed && entry.error.is_none()));
+    let _ = std::fs::remove_dir_all(path);
+}
+
 #[test]
 fn clear_transfer_history_persists_paired_deletions() {
     let path = temp_data_dir();
@@ -1565,7 +1620,7 @@ fn clear_transfer_history_persists_paired_deletions() {
     assert!(runtime.transfer_history_snapshot(None).is_empty());
     let pending = runtime.transfer_history.lock().pending_deletions.clone();
     assert_eq!(pending.len(), 2);
-    assert_eq!(pending["peer-a"], ["from-a"]);
+    assert_eq!(pending["peer-a"], [history_revision("from-a")]);
     let restored = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("restore runtime");
     assert!(restored.transfer_history_snapshot(None).is_empty());
@@ -1604,8 +1659,22 @@ fn mobile_transfer_history_is_scoped_to_session() {
             )
             .expect("stage mobile item");
         runtime
+            .mark_mobile_item_downloaded(transfer_id, &format!("{transfer_id}-item"), true)
+            .expect("provide browser download");
+        assert_eq!(
+            runtime.transfer_history_snapshot(Some(session_id))[0].status,
+            TransferStatus::Delivered
+        );
+        runtime
             .mark_mobile_item_downloaded(transfer_id, &format!("{transfer_id}-item"), false)
             .expect("complete mobile download");
+        runtime
+            .mark_mobile_item_downloaded(transfer_id, &format!("{transfer_id}-item"), true)
+            .expect("allow stale browser download completion");
+        assert_eq!(
+            runtime.transfer_history_snapshot(Some(session_id))[0].status,
+            TransferStatus::Completed
+        );
     }
     let all = runtime.transfer_history_snapshot(None);
     assert_eq!(all.len(), 2);
@@ -1623,6 +1692,42 @@ fn mobile_transfer_history_is_scoped_to_session() {
 }
 
 #[test]
+fn completing_a_browser_download_keeps_cleared_history_absent() {
+    let path = temp_data_dir();
+    let runtime = NodeRuntime::new(path.clone(), 0, "test".into()).unwrap();
+    let session = runtime.create_mobile_session("phone".into()).unwrap();
+    runtime
+        .create_mobile_transfer(&session.session_id, mobile_offer(&runtime, "download", 4))
+        .unwrap();
+    runtime
+        .set_mobile_transfer_status("download", &session.session_id, TransferStatus::Accepted)
+        .unwrap();
+    runtime
+        .stage_mobile_item("download", 0, "download-item", 4, "hash".into())
+        .unwrap();
+    runtime
+        .mark_mobile_item_downloaded("download", "download-item", true)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .clear_transfer_history(Some(&session.session_id))
+            .unwrap(),
+        1
+    );
+    runtime
+        .mark_mobile_item_downloaded("download", "download-item", false)
+        .unwrap();
+    assert_eq!(
+        runtime.mobile_transfer("download").unwrap().progress.status,
+        TransferStatus::Completed
+    );
+    assert!(runtime
+        .transfer_history_snapshot(Some(&session.session_id))
+        .is_empty());
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
 fn history_deletions_queue_for_offline_peer_and_flush_on_reconnect() {
     let path = temp_data_dir();
     let runtime = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into())
@@ -1636,7 +1741,7 @@ fn history_deletions_queue_for_offline_peer_and_flush_on_reconnect() {
             .pending_deletions
             .get("peer-offline")
             .cloned(),
-        Some(vec!["offline-one".to_string()])
+        Some(vec![history_revision("offline-one")])
     );
     let restored = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("restore runtime");
@@ -1647,7 +1752,7 @@ fn history_deletions_queue_for_offline_peer_and_flush_on_reconnect() {
             .pending_deletions
             .get("peer-offline")
             .cloned(),
-        Some(vec!["offline-one".to_string()])
+        Some(vec![history_revision("offline-one")])
     );
     let (tx, mut rx) = peer_channel(8);
     restored.set_peer(named_peer(
@@ -1657,12 +1762,20 @@ fn history_deletions_queue_for_offline_peer_and_flush_on_reconnect() {
     ));
     restored.add_peer_channel("peer-offline".to_string(), tx);
     assert!(restored.flush_history_deletions("peer-offline"));
-    match rx.try_recv().expect("peer receives history deletion") {
-        WireMessage::TransferHistoryDeleted { transfer_ids } => {
-            assert_eq!(transfer_ids, vec!["offline-one".to_string()]);
-        }
-        _ => panic!("unexpected message"),
-    }
+    let WireMessage::TransferHistoryDelete { entries } =
+        rx.try_recv().expect("peer receives history deletion")
+    else {
+        panic!("unexpected message");
+    };
+    assert_eq!(entries, [history_revision("offline-one")]);
+    assert!(restored.flush_history_deletions("peer-offline"));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(WireMessage::TransferHistoryDelete { .. })
+    ));
+    restored
+        .confirm_history_deletions("peer-offline", &entries)
+        .unwrap();
     assert!(restored
         .transfer_history
         .lock()
@@ -1705,8 +1818,10 @@ fn history_deletion_from_peer_only_removes_paired_entries() {
         .mark_mobile_item_downloaded("mobile-one", "mobile-one-item", false)
         .expect("complete mobile download");
     assert_eq!(
-        runtime.forget_transfer_history_from_peer("peer-a", &["from-a".to_string()]),
-        1
+        runtime
+            .forget_transfer_history_from_peer("peer-a", &[history_revision("from-a")])
+            .unwrap(),
+        (1, vec![history_revision("from-a")])
     );
     let remaining = runtime.transfer_history_snapshot(None);
     assert_eq!(remaining.len(), 2);
@@ -1715,16 +1830,78 @@ fn history_deletion_from_peer_only_removes_paired_entries() {
         .iter()
         .any(|entry| entry.transfer_id == "mobile-one"));
     assert_eq!(
-        runtime.forget_transfer_history_from_peer(&session.session_id, &["mobile-one".to_string()]),
-        0
+        runtime
+            .forget_transfer_history_from_peer(
+                &session.session_id,
+                &[history_revision("mobile-one")]
+            )
+            .unwrap(),
+        (0, vec![history_revision("mobile-one")])
     );
-    assert!(!valid_history_delete_ids(&[]));
-    assert!(!valid_history_delete_ids(&[" ".to_string()]));
-    assert!(valid_history_delete_ids(&["ok".to_string()]));
-    let too_many = vec!["x".to_string(); MAX_HISTORY_DELETE_BATCH + 1];
-    assert!(!valid_history_delete_ids(&too_many));
+    assert!(!valid_history_deletions(&[]));
+    assert!(!valid_history_deletions(&[history_revision(" ")]));
+    assert!(valid_history_deletions(&[history_revision("ok")]));
+    let too_many = vec![history_revision("x"); MAX_HISTORY_DELETE_BATCH + 1];
+    assert!(!valid_history_deletions(&too_many));
     let _ = std::fs::remove_dir_all(path);
 }
+
+#[tokio::test]
+async fn history_delete_ack_waits_for_reconciled_attempt() {
+    let path = temp_data_dir();
+    let runtime = NodeRuntime::new(path.clone(), 0, "test".into()).unwrap();
+    let peer = "peer";
+    let mut progress =
+        runtime.add_outgoing_transfer(outgoing_history_offer(&runtime, "late", peer));
+    runtime.mark_transfer_accepted("late", 0).unwrap();
+    complete_incoming(&runtime, "already-finished", peer);
+    let (tx, mut rx) = peer_channel(4);
+    runtime.set_peer(test_peer(
+        peer,
+        vec![TRANSFER_HISTORY_CAPABILITY.to_string()],
+    ));
+    assert!(runtime.add_peer_channel(peer.to_string(), tx));
+    let late = TransferHistoryRevision {
+        transfer_id: "late".into(),
+        retry_count: 2,
+    };
+    let finished = history_revision("already-finished");
+    let delete = WireMessage::TransferHistoryDelete {
+        entries: vec![late.clone(), finished.clone()],
+    };
+    crate::server::handle_wire_message(delete.clone(), &runtime, Some(peer)).await;
+    assert!(
+        matches!(rx.try_recv(), Ok(WireMessage::TransferHistoryDeleteAck { entries }) if entries == [finished])
+    );
+    assert!(runtime.transfer_history_snapshot(None).is_empty());
+
+    progress.status = TransferStatus::Completed;
+    progress.retry_count = late.retry_count;
+    progress.completed_items = progress.total_items;
+    progress.completed_bytes = progress.total_bytes;
+    assert!(runtime.apply_peer_progress(peer, progress.clone(), None));
+    assert_eq!(
+        runtime.transfer_history_snapshot(None)[0].retry_count,
+        late.retry_count
+    );
+    crate::server::handle_wire_message(
+        WireMessage::TransferHistoryDelete {
+            entries: vec![late.clone()],
+        },
+        &runtime,
+        Some(peer),
+    )
+    .await;
+    assert!(
+        matches!(rx.try_recv(), Ok(WireMessage::TransferHistoryDeleteAck { entries }) if entries == [late])
+    );
+    assert!(runtime.apply_peer_progress(peer, progress, None));
+    assert!(runtime.transfer_history_snapshot(None).is_empty());
+    let restored = NodeRuntime::new(path.clone(), 0, "test".into()).unwrap();
+    assert!(restored.transfer_history_snapshot(None).is_empty());
+    let _ = std::fs::remove_dir_all(path);
+}
+
 #[test]
 fn duplicate_transfer_offer_does_not_reset_progress() {
     let path = temp_data_dir();
@@ -2031,10 +2208,17 @@ fn mobile_transfer_requires_acceptance_and_becomes_ready_after_staging() {
     );
     let manifest = ready.progress.offer.as_ref().expect("staged manifest");
     assert_eq!(manifest.items[0].sha256, "hash");
-    let completed = runtime
+    runtime
         .mark_mobile_item_downloaded("mobile-transfer", "item", false)
         .expect("mark downloaded");
-    assert_eq!(completed.progress.status, TransferStatus::Completed);
+    assert_eq!(
+        runtime
+            .mobile_transfer_view("mobile-transfer")
+            .unwrap()
+            .progress
+            .status,
+        TransferStatus::Completed
+    );
     assert!(runtime
         .mobile_item_path("mobile-transfer", "item")
         .is_some());
@@ -2163,9 +2347,24 @@ fn startup_removes_registered_desktop_temp_files() {
             .register_desktop_temp_file(&temp)
             .expect("register desktop temp file");
     }
+    let legacy_temp = received.join("old.meshshare-test.part");
+    std::fs::write(&legacy_temp, b"old").expect("write legacy temp");
+    let existing = received.join("existing.txt");
+    std::fs::write(&existing, b"keep").expect("write real destination file");
+    crate::fsutil::atomic_write_json(
+        &path.join(DESKTOP_TEMP_REGISTRY_FILE),
+        &[&legacy_temp, &existing],
+    )
+    .expect("write legacy registry");
     let _restored = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("restore runtime");
     assert!(!temp.exists());
+    assert!(!legacy_temp.exists());
+    assert!(existing.exists());
+    assert!(std::fs::read_dir(path.join(DESKTOP_TEMP_MARKER_DIR))
+        .unwrap()
+        .next()
+        .is_none());
     let registry = std::fs::read_to_string(path.join(DESKTOP_TEMP_REGISTRY_FILE))
         .expect("read desktop temp registry");
     assert_eq!(registry.trim(), "[]");
@@ -2665,6 +2864,7 @@ fn system_clipboard_keeps_latest_pending_snapshot_and_discards_stale_reads() {
             None,
             observed_event_id.as_deref()
         )
+        .expect("check system clipboard generation")
         .is_none());
     let pending = runtime
         .take_system_clipboard_write()
@@ -2674,12 +2874,54 @@ fn system_clipboard_keeps_latest_pending_snapshot_and_discards_stale_reads() {
 
     let copied = runtime
         .create_local_clipboard(Some("fresh copy".to_string()), None, Some(&newest.event_id))
+        .expect("save fresh system clipboard read")
         .expect("publish fresh system clipboard read");
     assert_eq!(
         runtime.clipboard_event_id().as_deref(),
         Some(copied.event_id.as_str())
     );
     assert!(runtime.take_system_clipboard_write().is_none());
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+#[cfg(not(target_os = "android"))]
+fn system_clipboard_distinguishes_current_and_history_write_failures() {
+    let path = temp_data_dir();
+    let runtime = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into())
+        .expect("create runtime");
+    let current_path = path.join(super::CLIPBOARD_CURRENT_FILE);
+    std::fs::create_dir(&current_path).expect("block current clipboard write");
+    assert!(runtime
+        .create_local_clipboard(Some("system copy".into()), None, None)
+        .is_err());
+    assert!(runtime.clipboard_event_id().is_none());
+
+    std::fs::remove_dir(&current_path).expect("unblock current clipboard write");
+    let saved = runtime
+        .create_local_clipboard(Some("system copy".into()), None, None)
+        .expect("save retried system clipboard read")
+        .expect("publish retried system clipboard read");
+    assert_eq!(
+        super::load_clipboard_current(&path).unwrap().event_id,
+        saved.event_id
+    );
+
+    let history_path = path.join(CLIPBOARD_HISTORY_FILE);
+    std::fs::remove_file(&history_path).expect("remove history index");
+    std::fs::create_dir(&history_path).expect("block history write");
+    let updated = runtime
+        .create_local_clipboard(
+            Some("another system copy".into()),
+            None,
+            Some(&saved.event_id),
+        )
+        .expect("persist current clipboard despite history failure")
+        .expect("publish system clipboard despite history failure");
+    assert_eq!(
+        super::load_clipboard_current(&path).unwrap().event_id,
+        updated.event_id
+    );
     let _ = std::fs::remove_dir_all(path);
 }
 
@@ -2930,7 +3172,7 @@ fn clipboard_preview_does_not_block_snapshots_or_cache_a_replaced_image() {
             .create_local_clipboard_named(Some("new".into()), None, "local".into())
             .unwrap();
         // 模拟事件 ID 已离开短期去重表后被复用，旧快照版本仍应失效。
-        runtime.seen_events.lock().remove(&image.event_id);
+        *runtime.clipboard_update.lock() = Default::default();
         text.event_id.clone_from(&image.event_id);
         text.clock = runtime.clock.tick();
         assert!(runtime.receive_clipboard("peer", text.clone()));
@@ -3059,8 +3301,8 @@ fn clipboard_history_write_failure_keeps_previous_record_and_payload() {
     let result =
         runtime.create_local_clipboard_named(Some("new".to_string()), None, "local".to_string());
     assert!(
-        result.is_some(),
-        "failed history write must not block publication"
+        matches!(result, Err(super::ClipboardWriteError::Storage(_))),
+        "current clipboard is saved, but the caller must see the history failure"
     );
     assert_eq!(
         super::load_clipboard_current(&path)
@@ -3265,12 +3507,16 @@ async fn accepted_outgoing_transfer_streams_staged_items_without_page_state() {
     std::fs::create_dir_all(staged.parent().expect("staging directory"))
         .expect("create staging directory");
     std::fs::write(&staged, &payload).expect("write staged payload");
-    sender.mark_outgoing_item_staged(&offer.transfer_id, &item.item_id, item.sha256.clone());
-    sender.mark_outgoing_item_staged(
-        &offer.transfer_id,
-        &remaining.item_id,
-        remaining.sha256.clone(),
-    );
+    sender
+        .mark_outgoing_item_staged(&offer.transfer_id, &item.item_id, item.sha256.clone())
+        .unwrap();
+    sender
+        .mark_outgoing_item_staged(
+            &offer.transfer_id,
+            &remaining.item_id,
+            remaining.sha256.clone(),
+        )
+        .unwrap();
 
     receiver.add_transfer(offer.clone());
     let destination = receiver_dir.join("received");
@@ -3394,7 +3640,11 @@ async fn outgoing_staging_endpoints_verify_source_bytes() {
         .await
         .expect("stage wrong bytes");
     assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
-    assert!(!runtime.is_outgoing_item_ready(&offer.transfer_id, &item.item_id));
+    assert!(!runtime
+        .outgoing_staging_item(&offer.transfer_id, &item.item_id)
+        .unwrap()
+        .1
+        .is_none());
 
     let staged = runtime
         .http
@@ -3404,7 +3654,11 @@ async fn outgoing_staging_endpoints_verify_source_bytes() {
         .await
         .expect("stage bytes");
     assert!(staged.status().is_success());
-    assert!(runtime.is_outgoing_item_ready(&offer.transfer_id, &item.item_id));
+    assert!(runtime
+        .outgoing_staging_item(&offer.transfer_id, &item.item_id)
+        .unwrap()
+        .1
+        .is_none());
     let repeated = runtime
         .http
         .put(item_url.as_str())
@@ -3523,7 +3777,9 @@ async fn outgoing_staging_survives_until_upload_starts() {
         runtime.outgoing_staging_counts(&offer.transfer_id),
         Some((0, 1))
     );
-    runtime.mark_outgoing_item_staged(&offer.transfer_id, &item.item_id, item.sha256.clone());
+    runtime
+        .mark_outgoing_item_staged(&offer.transfer_id, &item.item_id, item.sha256.clone())
+        .unwrap();
     assert_eq!(
         runtime.outgoing_staging_counts(&offer.transfer_id),
         Some((1, 1))
@@ -3533,7 +3789,11 @@ async fn outgoing_staging_survives_until_upload_starts() {
     assert!(runtime
         .cancel_unstarted_staging(&offer.transfer_id)
         .is_err());
-    assert!(runtime.is_outgoing_item_ready(&offer.transfer_id, &item.item_id));
+    assert!(runtime
+        .outgoing_staging_item(&offer.transfer_id, &item.item_id)
+        .unwrap()
+        .1
+        .is_none());
     runtime
         .stopping
         .store(true, std::sync::atomic::Ordering::SeqCst);

@@ -1,19 +1,21 @@
 use super::*;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct TransferRecord {
     pub progress: TransferProgress,
-    pub accepted_destination: Option<PathBuf>,
-    pub received_items: HashSet<String>,
+    pub accepted_destination: Option<Arc<PathBuf>>,
+    /// 本机已提交的条目保存当时的接收根目录，发送侧确认项只有 ID。
+    pub received_items: HashMap<String, Option<Arc<PathBuf>>>,
     /// 记录首个已提交项目的目录和顶层名称，定位时须与当前接收目录相符。
-    pub(super) received_location: Option<(PathBuf, String)>,
+    pub(super) received_location: Option<(Arc<PathBuf>, String)>,
     /// 创建时快照的对端显示名。对端随后离线时历史仍能显示设备名。
     pub peer_name: Option<String>,
     /// 发送方向用户选择的根路径；接收与暂存发送为空。
     pub source_paths: Vec<String>,
     /// 已提交条目的累计字节；进度展示在此基础上叠加当前条目的在途字节。
     pub committed_bytes: u64,
-    item_indices: Arc<HashMap<String, usize>>,
+    item_indices: HashMap<String, usize>,
     pub updated_at_ms: i64,
 }
 
@@ -24,18 +26,13 @@ impl TransferRecord {
         peer_name: Option<String>,
     ) -> Self {
         let offer = progress.offer.as_ref().expect("节点传输需要清单");
-        let item_indices = offer
-            .items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| (item.item_id.clone(), index))
-            .collect();
+        let item_indices = manifest_item_indices(offer);
         Self {
             progress,
-            accepted_destination,
+            accepted_destination: accepted_destination.map(Arc::new),
             peer_name,
-            item_indices: Arc::new(item_indices),
-            received_items: HashSet::new(),
+            item_indices,
+            received_items: HashMap::new(),
             received_location: None,
             source_paths: Vec::new(),
             committed_bytes: 0,
@@ -137,17 +134,19 @@ impl NodeRuntime {
             {
                 return false;
             }
-            record.received_items.insert(id.to_string());
+            record.received_items.insert(id.to_string(), None);
             record.committed_bytes = record.committed_bytes.max(next.completed_bytes);
         }
         let was_terminal = is_terminal_transfer(&record.progress.status);
+        let same_attempt = record.progress.retry_count == next.retry_count;
         next.offer = record.progress.offer.take();
         next.direction = record.progress.direction.clone();
         next.awaiting_offer_reply = false;
         record.progress = next;
         record.updated_at_ms = now_millis();
         match (was_terminal, is_terminal_transfer(&record.progress.status)) {
-            (false, true) => self.record_terminal_transfer(record),
+            (true, true) if same_attempt => self.refresh_terminal_transfer_history(record),
+            (_, true) => self.record_terminal_transfer(record),
             (true, false) => self.remove_transfer_history_entry(&record.progress.transfer_id),
             _ => {}
         }
@@ -157,6 +156,7 @@ impl NodeRuntime {
         true
     }
 
+    #[cfg(test)]
     pub fn transfer(&self, transfer_id: &str) -> Option<TransferRecord> {
         self.transfers.read().get(transfer_id).cloned()
     }
@@ -171,9 +171,9 @@ impl NodeRuntime {
         if !matches!(record.progress.status, TransferStatus::Waiting) {
             return None;
         }
-        record.accepted_destination = Some(destination.clone());
         record.updated_at_ms = now_millis();
         record.progress.destination = Some(crate::fsutil::display_absolute_path(&destination));
+        record.accepted_destination = Some(Arc::new(destination));
         record.progress.status = TransferStatus::Accepted;
         Some(record.progress.clone())
     }
@@ -202,23 +202,24 @@ impl NodeRuntime {
             Arc::make_mut(offer).items[index].sha256 = digest;
         }
         let item = &offer.items[index];
-        if record.received_items.insert(item_id.to_string()) {
+        let directory = record.accepted_destination.clone()?;
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            record.received_items.entry(item_id.to_owned())
+        {
+            entry.insert(Some(directory.clone()));
             record.committed_bytes = record.committed_bytes.saturating_add(bytes);
             record.progress.completed_items = record.progress.completed_items.saturating_add(1);
-            let directory = record.accepted_destination.as_ref();
             let saved_directory = record
                 .received_location
                 .as_ref()
                 .map(|(directory, _)| directory);
-            if directory != saved_directory {
-                record.received_location = directory.and_then(|directory| {
-                    let std::path::Component::Normal(name) =
-                        Path::new(&item.relative_path).components().next()?
-                    else {
-                        return None;
-                    };
-                    Some((directory.clone(), name.to_string_lossy().into_owned()))
-                });
+            if Some(&directory) != saved_directory {
+                if let Some(Component::Normal(name)) =
+                    Path::new(&item.relative_path).components().next()
+                {
+                    record.received_location =
+                        Some((directory, name.to_string_lossy().into_owned()));
+                }
             }
         }
 
@@ -247,7 +248,8 @@ impl NodeRuntime {
     ) -> Option<TransferProgress> {
         let mut transfers = self.transfers.write();
         let record = transfers.get_mut(transfer_id)?;
-        if record.progress.retry_count != generation || !record.received_items.contains(item_id) {
+        if record.progress.retry_count != generation || !record.received_items.contains_key(item_id)
+        {
             return None;
         }
         match record.progress.status {
@@ -285,6 +287,7 @@ impl NodeRuntime {
             record.progress.status,
             TransferStatus::Completed
                 | TransferStatus::Ready
+                | TransferStatus::Delivered
                 | TransferStatus::Rejected
                 | TransferStatus::Failed
                 | TransferStatus::Cancelled
@@ -376,6 +379,18 @@ impl NodeRuntime {
             .collect::<Vec<_>>();
         transfers.sort_unstable_by(|a, b| a.transfer_id.cmp(&b.transfer_id));
         transfers
+    }
+
+    pub(crate) fn receiver_reconciliation(&self, peer_id: &str) -> Vec<TransferProgress> {
+        self.transfers
+            .read()
+            .values()
+            .filter(|record| {
+                record.progress.direction.as_deref() == Some("receive")
+                    && record.offer().source_node_id == peer_id
+            })
+            .map(|record| record.progress.clone().without_offer())
+            .collect()
     }
 
     pub fn prune_transfers(&self) {
@@ -528,26 +543,28 @@ impl NodeRuntime {
             return Err(anyhow::anyhow!("桌面临时文件路径无效"));
         }
         let mut files = self.desktop_temp_files.lock();
-        if files.contains(path) {
-            return Ok(());
-        }
-        if files.len() >= MAX_DESKTOP_TEMP_FILES {
-            return Err(anyhow::anyhow!("桌面临时文件登记数量已达到上限"));
-        }
-        let mut next = files.clone();
-        next.insert(path.to_path_buf());
-        persist_desktop_temp_files(&self.data_dir, &next)?;
-        *files = next;
+        anyhow::ensure!(!files.contains(path), "桌面临时文件已登记");
+        anyhow::ensure!(
+            files.len() < MAX_DESKTOP_TEMP_FILES,
+            "桌面临时文件登记数量已达到上限"
+        );
+        crate::fsutil::atomic_write_private(
+            &desktop_temp_marker(&self.data_dir, path),
+            &serde_json::to_vec(path)?,
+        )?;
+        files.insert(path.to_path_buf());
         Ok(())
     }
 
     pub fn unregister_desktop_temp_file(&self, path: &Path) {
         let mut files = self.desktop_temp_files.lock();
-        if !files.remove(path) {
-            return;
-        }
-        if let Err(error) = persist_desktop_temp_files(&self.data_dir, &files) {
-            eprintln!("保存桌面临时文件登记失败：{error}");
+        if files.contains(path) {
+            match crate::fsutil::remove_file_if_exists(&desktop_temp_marker(&self.data_dir, path)) {
+                Ok(()) => {
+                    files.remove(path);
+                }
+                Err(error) => eprintln!("清理桌面临时文件登记失败：{error}"),
+            }
         }
     }
 
@@ -592,7 +609,7 @@ impl NodeRuntime {
         let record = transfers.get_mut(transfer_id)?;
         if record.progress.retry_count != generation
             || !record.progress.status.accepts_upload()
-            || record.received_items.contains(item_id)
+            || record.received_items.contains_key(item_id)
         {
             return None;
         }
@@ -608,25 +625,13 @@ impl NodeRuntime {
             ..record.progress.clone()
         })
     }
-
-    pub fn touch_transfer_activity(&self, transfer_id: &str, generation: u32) -> bool {
-        let mut transfers = self.transfers.write();
-        let Some(record) = transfers.get_mut(transfer_id) else {
-            return false;
-        };
-        if record.progress.retry_count != generation || !record.progress.status.accepts_upload() {
-            return false;
-        }
-        record.updated_at_ms = now_millis();
-        true
-    }
 }
 
 fn valid_progress_transition(current: &TransferProgress, next: &TransferProgress) -> bool {
     use TransferStatus::*;
     if next.total_bytes != current.total_bytes
         || next.total_items != current.total_items
-        || !(current.completed_bytes..=current.total_bytes).contains(&next.completed_bytes)
+        || next.completed_bytes > current.total_bytes
         || !(current.completed_items..=current.total_items).contains(&next.completed_items)
         || (matches!(next.status, Completed | Ready)
             && (next.completed_bytes != next.total_bytes
@@ -646,10 +651,12 @@ fn valid_progress_transition(current: &TransferProgress, next: &TransferProgress
     {
         return false;
     }
-    if current.retry_count != next.retry_count {
-        return current.status == Failed
-            && current.retry_count.checked_add(1) == Some(next.retry_count)
-            && matches!(next.status, Waiting | Accepted | Uploading);
+    if next.retry_count < current.retry_count || next.status == Delivered {
+        return false;
+    }
+    if next.retry_count > current.retry_count {
+        // 接收节点是代次的所有者。一次断线可能漏掉多次重试。
+        return accepts_newer_attempt(&current.status);
     }
     match current.status {
         Waiting => true,
@@ -659,8 +666,13 @@ fn valid_progress_transition(current: &TransferProgress, next: &TransferProgress
             Uploading | Completed | Ready | Failed | Cancelled
         ),
         Ready => matches!(next.status, Ready | Completed | Cancelled),
-        Rejected | Failed | Cancelled | Completed => next.status == current.status,
+        Failed => matches!(next.status, Failed | Completed | Rejected | Cancelled),
+        Rejected | Cancelled | Completed | Delivered => next.status == current.status,
     }
+}
+
+pub(super) fn accepts_newer_attempt(status: &TransferStatus) -> bool {
+    is_active_transfer(status) || *status == TransferStatus::Failed
 }
 
 pub(super) fn evict_terminal_transfer_if_needed(

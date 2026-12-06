@@ -21,6 +21,8 @@ function rotateRight(value: number, amount: number) {
 export class Sha256 {
   private readonly state = new Uint32Array(INITIAL_STATE);
   private readonly buffer = new Uint8Array(64);
+  private readonly bufferView = new DataView(this.buffer.buffer);
+  private readonly words = new Uint32Array(64);
   private bufferLength = 0;
   private bytesHashed = 0;
   private finished = false;
@@ -35,13 +37,16 @@ export class Sha256 {
       this.bufferLength += copied;
       offset += copied;
       if (this.bufferLength === 64) {
-        this.processBlock(this.buffer);
+        this.processBlock(this.bufferView);
         this.bufferLength = 0;
       }
     }
-    while (offset + 64 <= data.byteLength) {
-      this.processBlock(data.subarray(offset, offset + 64));
-      offset += 64;
+    if (offset + 64 <= data.byteLength) {
+      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      while (offset + 64 <= data.byteLength) {
+        this.processBlock(view, offset);
+        offset += 64;
+      }
     }
     if (offset < data.byteLength) {
       this.buffer.set(data.subarray(offset), 0);
@@ -56,23 +61,21 @@ export class Sha256 {
       this.bufferLength += 1;
       if (this.bufferLength > 56) {
         this.buffer.fill(0, this.bufferLength);
-        this.processBlock(this.buffer);
+        this.processBlock(this.bufferView);
         this.bufferLength = 0;
       }
       this.buffer.fill(0, this.bufferLength, 56);
-      const view = new DataView(this.buffer.buffer);
-      view.setUint32(56, Math.floor(bitLength / 0x100000000));
-      view.setUint32(60, bitLength >>> 0);
-      this.processBlock(this.buffer);
+      this.bufferView.setUint32(56, Math.floor(bitLength / 0x100000000));
+      this.bufferView.setUint32(60, bitLength >>> 0);
+      this.processBlock(this.bufferView);
       this.finished = true;
     }
     return Array.from(this.state, (value) => value.toString(16).padStart(8, '0')).join('');
   }
 
-  private processBlock(block: Uint8Array) {
-    const words = new Uint32Array(64);
-    const view = new DataView(block.buffer, block.byteOffset, block.byteLength);
-    for (let index = 0; index < 16; index += 1) words[index] = view.getUint32(index * 4);
+  private processBlock(view: DataView, offset = 0) {
+    const words = this.words;
+    for (let index = 0; index < 16; index += 1) words[index] = view.getUint32(offset + index * 4);
     for (let index = 16; index < 64; index += 1) {
       const previous = words[index - 15];
       const prior = words[index - 2];

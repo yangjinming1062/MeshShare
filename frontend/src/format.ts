@@ -117,8 +117,8 @@ export function formatConnectedSince(since: number): string {
 }
 
 export function transferItemsLabel(transfer: TransferProgress): string {
-  const names = transfer.offer?.items.map((item) => item.name) ?? [];
-  if (names.length) return names.slice(0, 2).join('、') + (names.length > 2 ? ' 等 ' + names.length + ' 项' : '');
+  const items = transfer.offer?.items;
+  if (items?.length) return items.slice(0, 2).map((item) => item.name).join('、') + (items.length > 2 ? ' 等 ' + items.length + ' 项' : '');
   return transfer.total_items + ' 个项目';
 }
 
@@ -159,6 +159,7 @@ export function transferStatusText(transfer: TransferProgress, surface: 'desktop
     if (surface === 'desktop') return '等待网页端保存';
     return surface === 'android' ? '正在写入应用目录' : '等待保存';
   }
+  if (transfer.status === 'delivered') return '已提供下载 · ' + formatSize(transfer.total_bytes);
   if (transfer.status === 'completed') return '已完成 · ' + formatSize(transfer.total_bytes);
   if (transfer.status === 'rejected') return '已拒绝';
   if (transfer.status === 'cancelled') return '已取消';
@@ -220,6 +221,7 @@ export function transferHistoryForSessionView(entry: TransferHistoryEntry, nodeI
 }
 
 export function transferHistoryStatusText(entry: TransferHistoryEntry): string {
+  if (entry.status === 'delivered') return '已提供下载 · ' + formatSize(entry.total_bytes);
   if (entry.status === 'completed') return '已完成 · ' + formatSize(entry.total_bytes);
   if (entry.status === 'rejected') return '已拒绝';
   if (entry.status === 'cancelled') return '已取消';

@@ -9,10 +9,11 @@ use crate::runtime::{fetch_node_info, is_allowed_peer_address, node_http_client}
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::future::join_all;
-use reqwest::{Client, Method, RequestBuilder, Response, Url};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,7 @@ const VERSION: &str = match option_env!("MESHSHARE_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
 };
+const IO_IDLE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Options {
@@ -120,7 +122,6 @@ impl Remote {
         ensure!(invite.version == CLI_VERSION, "授权文件版本不受支持");
         let client = node_http_client()
             .connect_timeout(Duration::from_secs(4))
-            .read_timeout(Duration::from_secs(60))
             .tls_built_in_root_certs(false)
             .add_root_certificate(reqwest::Certificate::from_pem(invite.ca_pem.as_bytes())?)
             .build()?;
@@ -208,14 +209,32 @@ async fn checked(response: Response) -> Result<Response> {
     if status.is_success() {
         return Ok(response);
     }
-    let message = crate::http::bounded_body(response, 4096, |_, _| {})
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<ErrorReply>(&bytes).ok())
-        .map(|reply| reply.error)
-        .unwrap_or_else(|| "目标设备未接受请求".to_owned());
-    bail!("HTTP {status}：{message}");
+    let message = tokio::time::timeout(
+        IO_IDLE,
+        crate::http::bounded_body(response, 4096, |_, _| {}),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|bytes| serde_json::from_slice::<ErrorReply>(&bytes).ok())
+    .map(|reply| reply.error)
+    .unwrap_or_else(|| "目标设备未接受请求".to_owned());
+    Err(Rejected { status, message }.into())
 }
+
+#[derive(Debug)]
+struct Rejected {
+    status: StatusCode,
+    message: String,
+}
+
+impl fmt::Display for Rejected {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "HTTP {}：{}", self.status, self.message)
+    }
+}
+
+impl std::error::Error for Rejected {}
 
 #[derive(Deserialize)]
 struct ErrorReply {
@@ -223,8 +242,17 @@ struct ErrorReply {
 }
 
 async fn request_json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
-    let response = checked(request.send().await?).await?;
-    let bytes = crate::http::bounded_body(response, 8 * 1024 * 1024, |_, _| {}).await?;
+    let response = tokio::time::timeout(IO_IDLE, request.send())
+        .await
+        .context("等待目标接口响应超时")??;
+    let response = checked(response).await?;
+    let bytes = crate::http::bounded_body_with_idle_timeout(
+        response,
+        8 * 1024 * 1024,
+        Some(IO_IDLE),
+        |_, _| {},
+    )
+    .await?;
     serde_json::from_slice(&bytes).context("目标接口返回了无法识别的 JSON")
 }
 
@@ -390,15 +418,7 @@ impl RemoteCommand {
                 json(&job)
             }
             Self::Status(id) => json(&remote.status(id).await?),
-            Self::Wait(id) => loop {
-                let job = remote.status(id).await?;
-                if !job.running() {
-                    json(&job)?;
-                    ensure!(job.succeeded(), "目标机任务未成功完成");
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            },
+            Self::Wait(id) => wait(remote, id).await,
             Self::Cancel(id) => {
                 let job: JobView =
                     request_json(remote.request(Method::POST, &format!("/jobs/{id}/cancel")))
@@ -408,6 +428,41 @@ impl RemoteCommand {
             Self::Fetch { id, name, output } => fetch(remote, id, &name, &output).await,
         }
     }
+}
+
+async fn wait(remote: &Remote, id: Uuid) -> Result<()> {
+    let mut failures = 0;
+    loop {
+        match remote.status(id).await {
+            Ok(job) => {
+                failures = 0;
+                if !job.running() {
+                    json(&job)?;
+                    ensure!(job.succeeded(), "目标机任务未成功完成");
+                    return Ok(());
+                }
+            }
+            Err(error) if failures < 3 && retryable_status_read(&error) => failures += 1,
+            Err(error) => {
+                return Err(error).context(format!("无法查询任务 {id}，可用原任务 ID 重试"))
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn retryable_status_read(error: &anyhow::Error) -> bool {
+    error.is::<tokio::time::error::Elapsed>()
+        || error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+            error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
+        })
+        || error.downcast_ref::<Rejected>().is_some_and(|error| {
+            error.status.is_server_error()
+                || matches!(
+                    error.status,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                )
+        })
 }
 
 #[derive(Deserialize)]
@@ -510,20 +565,27 @@ fn parent_dir(path: &Path) -> &Path {
 }
 
 async fn fetch(remote: &Remote, id: Uuid, name: &str, output: &Path) -> Result<()> {
-    let mut response = checked(
-        remote
-            .request(Method::GET, &format!("/jobs/{id}/artifacts/{name}"))
-            .send()
-            .await?,
-    )
-    .await?;
+    let mut response = tokio::time::timeout(IO_IDLE, async {
+        checked(
+            remote
+                .request(Method::GET, &format!("/jobs/{id}/artifacts/{name}"))
+                .send()
+                .await?,
+        )
+        .await
+    })
+    .await
+    .context("等待产物响应超时")??;
     let size = response
         .content_length()
         .context("目标设备未提供产物大小")?;
     let temporary = tempfile::NamedTempFile::new_in(parent_dir(output))?;
     let mut file = tokio::fs::File::from_std(temporary.reopen()?);
     let mut remaining = size;
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = tokio::time::timeout(IO_IDLE, response.chunk())
+        .await
+        .context("接收产物长时间没有数据")??
+    {
         remaining = remaining
             .checked_sub(chunk.len() as u64)
             .context("产物字节数超过目标声明")?;

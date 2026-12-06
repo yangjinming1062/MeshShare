@@ -62,3 +62,31 @@ test('reads directory entries across multiple batches', async () => {
   const files = await filesFromDataTransfer(transfer([folder]));
   assert.deepEqual(files.map((file) => file.name), ['one.txt', 'two.txt']);
 });
+
+test('captures every root entry before the drop event stops exposing its data', async () => {
+  let available = true;
+  const data = {
+    items: ['one.txt', 'two.txt'].map((name) => ({
+      kind: 'file',
+      webkitGetAsEntry: () => available ? fileEntry(name) : null,
+    })),
+    files: [],
+  } as unknown as DataTransfer;
+  const result = filesFromDataTransfer(data);
+  available = false;
+  assert.deepEqual((await result).map((file) => file.name), ['one.txt', 'two.txt']);
+});
+
+test('file and directory callback errors reject with the failing path', async () => {
+  const denied = new DOMException('denied', 'NotAllowedError');
+  const badFile = {
+    ...fileEntry('private.txt'),
+    file: (_resolve: unknown, reject: (error: DOMException) => void) => reject(denied),
+  };
+  await assert.rejects(filesFromDataTransfer(transfer([directoryEntry('folder', [badFile])])), /folder\/private\.txt/);
+  const badDirectory = {
+    ...directoryEntry('disconnected', []),
+    createReader: () => ({ readEntries: (_resolve: unknown, reject: (error: DOMException) => void) => reject(denied) }),
+  };
+  await assert.rejects(filesFromDataTransfer(transfer([badDirectory])), /disconnected/);
+});

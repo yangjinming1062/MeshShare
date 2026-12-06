@@ -2,6 +2,7 @@ use super::*;
 use anyhow::{bail, Context};
 use parking_lot::Mutex;
 use serde::Serialize;
+use std::time::Duration;
 use std::{collections::HashMap, sync::Arc};
 use tauri::ipc::Channel;
 use tokio::sync::watch;
@@ -66,8 +67,15 @@ impl TerminalSessions {
                         // Channel 会立即排队，必须等 xterm 消费后才能继续向 WebView 发送。
                         tokio::select! {
                             _ = io.cancel.cancelled() => break "会话已关闭".to_string(),
-                            result = receipt.wait_for(|seen| *seen >= sequence) => {
-                                if result.is_err() { break "终端界面已关闭".to_string(); }
+                            result = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                receipt.wait_for(|seen| *seen >= sequence),
+                            ) => {
+                                match result {
+                                    Ok(Ok(_)) => (),
+                                    Ok(Err(_)) => break "终端界面已关闭".to_string(),
+                                    Err(_) => break "终端界面未确认输出，已结束会话".to_string(),
+                                }
                             }
                         }
                     }

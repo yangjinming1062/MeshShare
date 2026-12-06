@@ -12,7 +12,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -49,6 +48,8 @@ pub(crate) struct JobView {
     stdout_truncated: bool,
     stderr_truncated: bool,
     artifacts: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    artifact_errors: BTreeMap<String, String>,
 }
 
 impl JobView {
@@ -66,6 +67,7 @@ struct JobStatus {
     exit_code: Option<i32>,
     error: Option<String>,
     artifacts: BTreeMap<String, u64>,
+    artifact_errors: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -122,6 +124,7 @@ impl Job {
                 exit_code: None,
                 error: None,
                 artifacts: BTreeMap::new(),
+                artifact_errors: BTreeMap::new(),
             }),
             stdout: Mutex::default(),
             stderr: Mutex::default(),
@@ -152,6 +155,7 @@ impl Job {
             stdout_truncated: stdout.truncated,
             stderr_truncated: stderr.truncated,
             artifacts: status.artifacts.clone(),
+            artifact_errors: status.artifact_errors.clone(),
         }
     }
 
@@ -163,10 +167,10 @@ impl Job {
         if !self.status.lock().artifacts.contains_key(name) {
             return None;
         }
-        self.open_artifact(self.task.artifacts.get(name)?)
+        self.open_artifact(self.task.artifacts.get(name)?).ok()
     }
 
-    fn open_artifact(&self, relative: &str) -> Option<(File, u64)> {
+    fn open_artifact(&self, relative: &str) -> Result<(File, u64)> {
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -176,22 +180,21 @@ impl Job {
         }
         let file = self
             .artifact_root
-            .get()?
+            .get()
+            .context("任务工作副本不可用")?
             .open_with(relative, &options)
-            .ok()?;
-        let metadata = file.metadata().ok()?;
-        metadata
-            .is_file()
-            .then(|| (file.into_std(), metadata.len()))
+            .with_context(|| format!("无法打开产物 {relative}"))?;
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "产物 {relative} 不是普通文件");
+        Ok((file.into_std(), metadata.len()))
     }
 
     pub(crate) async fn execute(
         self: Arc<Self>,
         workspace: Arc<Workspace>,
-        snapshot: Snapshot,
-        sync: OwnedMutexGuard<super::workspace::SyncState>,
+        snapshot: Arc<Snapshot>,
     ) {
-        let execution = self.execute_inner(workspace.clone(), snapshot, sync);
+        let execution = self.execute_inner(workspace.clone(), snapshot);
         tokio::pin!(execution);
         let mut timed_out = false;
         let result = tokio::select! {
@@ -206,46 +209,56 @@ impl Job {
                 execution.await
             }
         };
-        let artifacts = self
-            .task
-            .artifacts
-            .iter()
-            .filter_map(|(name, relative)| {
-                let (_, size) = self.open_artifact(relative)?;
-                Some((name.clone(), size))
-            })
-            .collect();
+        let mut artifacts = BTreeMap::new();
+        let mut artifact_errors = BTreeMap::new();
+        for (name, relative) in &self.task.artifacts {
+            match self.open_artifact(relative) {
+                Ok((_, size)) => {
+                    artifacts.insert(name.clone(), size);
+                }
+                Err(error) => {
+                    artifact_errors.insert(name.clone(), format!("{error:#}"));
+                }
+            }
+        }
         let mut status = self.status.lock();
+        status.artifacts = artifacts;
+        status.artifact_errors = artifact_errors;
         status.state = if timed_out {
             JobState::TimedOut
         } else if self.cancel.is_cancelled() {
             JobState::Cancelled
         } else {
             match result {
-                Ok(code) if code.success() => JobState::Succeeded,
+                Ok(code) if code.success() && status.artifact_errors.is_empty() => {
+                    JobState::Succeeded
+                }
                 _ => JobState::Failed,
             }
         };
         match result {
-            Ok(code) => status.exit_code = code.code(),
+            Ok(code) => {
+                status.exit_code = code.code();
+                if code.success() && status.state == JobState::Failed {
+                    let missing = status.artifact_errors.keys().cloned().collect::<Vec<_>>();
+                    status.error = Some(format!("缺少或无法读取必需产物：{}", missing.join("、")));
+                }
+            }
             Err(error) if status.state == JobState::Failed => {
                 status.error = Some(format!("{error:#}"));
             }
             Err(_) => {}
         }
-        status.artifacts = artifacts;
     }
 
     async fn execute_inner(
         self: &Arc<Self>,
         workspace: Arc<Workspace>,
-        snapshot: Snapshot,
-        sync: OwnedMutexGuard<super::workspace::SyncState>,
+        snapshot: Arc<Snapshot>,
     ) -> Result<ExitStatus> {
         let source = self.source();
         let executor = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _sync = sync;
             let source = executor.source();
             snapshot.materialize(&workspace, &source, &executor.cancel)?;
             // 任务启动前打开工作副本，后续按这个目录句柄约束产物读取。
@@ -527,7 +540,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), source.join("outside")).unwrap();
         job.artifact_root
             .get_or_init(|| Dir::open_ambient_dir(&source, cap_std::ambient_authority()).unwrap());
-        assert!(job.open_artifact("outside/report").is_none());
+        assert!(job.open_artifact("outside/report").is_err());
 
         fs::rename(&source, source.with_extension("original")).unwrap();
         std::os::unix::fs::symlink(outside.path(), &source).unwrap();

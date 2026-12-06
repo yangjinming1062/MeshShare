@@ -181,7 +181,7 @@ export type NodeSettingsPatch = {
   clipboard_sync_enabled?: boolean;
   autostart_enabled?: boolean;
   update_frequency?: UpdateFrequency;
-  receive_settings?: ReceiveSettings;
+  receive_settings?: Partial<ReceiveSettings>;
   clipboard_history_settings?: { mode: ClipboardHistoryMode; value: number };
   monitor?: { visible?: boolean; locked?: boolean };
 };
@@ -238,7 +238,7 @@ export type TransferOffer = {
   created_at_ms: number;
 };
 
-export type TransferStatus = 'waiting' | 'accepted' | 'uploading' | 'ready' | 'rejected' | 'completed' | 'failed' | 'cancelled';
+export type TransferStatus = 'waiting' | 'accepted' | 'uploading' | 'ready' | 'rejected' | 'delivered' | 'completed' | 'failed' | 'cancelled';
 
 export type TransferProgress = {
   transfer_id: string;

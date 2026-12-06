@@ -32,6 +32,22 @@ test('ready browser transfers offer per-file retries until a receive directory i
       assert.match(body, /保存到已选目录/);
       assert.doesNotMatch(body, /重新下载 blocked/);
     }
+    const deliveredProgress = { ...progress, status: 'delivered' as const };
+    const delivered = { ...transfer, ...deliveredProgress, web: {
+      progress: deliveredProgress, session_id: 'phone', downloaded_item_ids: ['saved'], retryable_download_item_ids: ['blocked'],
+    } };
+    const deliveredProps = {
+      ...props,
+      transfers: [
+        { ...transfer, transfer_id: 'active', status: 'uploading' },
+        delivered,
+      ],
+    };
+    const { body: served } = render(mobile, { props: deliveredProps });
+    assert.match(served, /已提供下载/);
+    assert.match(served, /重新下载 blocked/);
+    const { body: saving } = render(mobile, { props: { ...deliveredProps, receiveDirectoryName: 'Downloads', downloadingIds: ['two-files'] } });
+    assert.match(saving, /停止保存/);
   } finally {
     await server.close();
   }

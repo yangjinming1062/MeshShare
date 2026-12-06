@@ -1,14 +1,15 @@
 use super::{job::Job, read_optional_json, sha256, valid_digest};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -17,6 +18,8 @@ const MAX_FILES: usize = 50_000;
 const MAX_WORKSPACE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
 const RETAINED_JOBS: usize = 3;
+const MAX_PENDING_SYNCS: usize = 8;
+const SYNC_IDLE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +78,10 @@ impl Snapshot {
         })
     }
 
+    pub(crate) fn blob_size(&self, digest: &str) -> Option<u64> {
+        self.blobs.get(digest).copied()
+    }
+
     pub(crate) fn materialize(
         &self,
         workspace: &Workspace,
@@ -90,7 +97,9 @@ impl Snapshot {
         let mut buffer = vec![0u8; 128 * 1024];
         for item in &self.manifest.files {
             ensure!(!cancel.is_cancelled(), "任务已取消");
-            let mut source = File::open(workspace.blob_path(&item.digest))?;
+            let mut source = File::open(workspace.blob_path(&item.digest))
+                .with_context(|| format!("无法读取源码 {}，请重新同步", item.path))?
+                .take(item.size + 1);
             let destination = output.join(&item.path);
             fs::create_dir_all(destination.parent().context("源文件缺少上级目录")?)?;
             let mut options = OpenOptions::new();
@@ -101,19 +110,25 @@ impl Snapshot {
                 options.mode(if item.executable { 0o700 } else { 0o600 });
             }
             let mut target = options.open(&destination)?;
-            let mut remaining = item.size;
+            let mut size = 0;
+            let mut digest = Sha256::new();
             loop {
                 ensure!(!cancel.is_cancelled(), "任务已取消");
                 let read = source.read(&mut buffer)?;
                 if read == 0 {
                     break;
                 }
-                remaining = remaining
-                    .checked_sub(read as u64)
-                    .context("目标节点的源码缓存大小有误")?;
+                size += read as u64;
+                digest.update(&buffer[..read]);
                 target.write_all(&buffer[..read])?;
             }
-            ensure!(remaining == 0, "目标节点的源码缓存不完整");
+            if size != item.size || format!("{:x}", digest.finalize()) != item.digest {
+                drop(source);
+                if let Err(error) = workspace.invalidate_blob(&item.digest, item.size) {
+                    eprintln!("清理损坏的 Agent 源码缓存失败：{error:#}");
+                }
+                bail!("目标节点的源码校验失败：{}，请重新同步", item.path);
+            }
         }
         Ok(())
     }
@@ -177,6 +192,23 @@ fn check_path_tree<'a>(
     Ok(())
 }
 
+pub(super) fn remove_interrupted_uploads(workspace: &Path) -> Result<()> {
+    let entries = match fs::read_dir(workspace.join("blobs")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry.file_name().to_string_lossy().starts_with(".upload-")
+        {
+            crate::fsutil::remove_file_if_exists(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 struct PathEntry<'a> {
     name: &'a str,
     is_file: bool,
@@ -189,25 +221,32 @@ pub(crate) struct SyncPlan {
     pub(crate) missing: Vec<String>,
 }
 
+struct Pending {
+    snapshot: Arc<Snapshot>,
+    activity: Instant,
+}
+
 #[derive(Default)]
-pub(crate) struct SyncState {
-    pending: Option<Snapshot>,
+struct SyncState {
+    pending: HashMap<String, Pending>,
+    pinned: Vec<Weak<Snapshot>>,
+    reclaimed: bool,
 }
 
 impl SyncState {
-    pub(crate) fn blob_size(&self, revision: &str, digest: &str) -> Option<u64> {
-        self.pending
-            .as_ref()
-            .filter(|pending| pending.revision == revision)?
-            .blobs
-            .get(digest)
-            .copied()
+    fn pin(&mut self, snapshot: &Arc<Snapshot>) {
+        self.pinned.retain(|snapshot| snapshot.strong_count() != 0);
+        let pin = Arc::downgrade(snapshot);
+        if !self.pinned.iter().any(|existing| existing.ptr_eq(&pin)) {
+            self.pinned.push(pin);
+        }
     }
 }
 
 pub(crate) struct Workspace {
     root: PathBuf,
-    syncing: Arc<Mutex<SyncState>>,
+    syncing: SyncMutex<SyncState>,
+    blob_writers: SyncMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     pub(crate) jobs: SyncMutex<VecDeque<Arc<Job>>>,
     pub(crate) stopping: CancellationToken,
 }
@@ -217,7 +256,8 @@ impl Workspace {
         Self {
             root,
             stopping,
-            syncing: Arc::default(),
+            syncing: SyncMutex::default(),
+            blob_writers: SyncMutex::default(),
             jobs: SyncMutex::default(),
         }
     }
@@ -233,8 +273,25 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn try_sync(&self) -> Option<OwnedMutexGuard<SyncState>> {
-        self.syncing.clone().try_lock_owned().ok()
+    pub(crate) fn upload_plan(&self, revision: &str) -> Option<Arc<Snapshot>> {
+        let mut sync = self.syncing.lock();
+        let pending = sync.pending.get_mut(revision)?;
+        pending.activity = Instant::now();
+        let snapshot = pending.snapshot.clone();
+        sync.pin(&snapshot);
+        Some(snapshot)
+    }
+
+    pub(crate) fn pin_current(&self, revision: &str) -> Result<Option<Arc<Snapshot>>> {
+        let mut sync = self.syncing.lock();
+        let current = self
+            .current()?
+            .filter(|snapshot| snapshot.revision == revision)
+            .map(Arc::new);
+        if let Some(snapshot) = &current {
+            sync.pin(snapshot);
+        }
+        Ok(current)
     }
 
     pub(crate) fn blobs_path(&self) -> PathBuf {
@@ -245,11 +302,22 @@ impl Workspace {
         self.blobs_path().join(digest)
     }
 
+    pub(crate) fn blob_writer_lock(&self, digest: &str) -> Arc<AsyncMutex<()>> {
+        let mut writers = self.blob_writers.lock();
+        if let Some(writer) = writers.get(digest).and_then(Weak::upgrade) {
+            return writer;
+        }
+        writers.retain(|_, writer| writer.strong_count() != 0);
+        let writer = Arc::new(AsyncMutex::new(()));
+        writers.insert(digest.to_owned(), Arc::downgrade(&writer));
+        writer
+    }
+
     fn current_path(&self) -> PathBuf {
         self.root.join("current.json")
     }
 
-    pub(crate) fn current(&self) -> Result<Option<Snapshot>> {
+    fn current(&self) -> Result<Option<Snapshot>> {
         read_optional_json(&self.current_path(), MAX_MANIFEST_BYTES)?
             .map(Snapshot::new)
             .transpose()
@@ -263,41 +331,115 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn prepare(&self, sync: &mut SyncState, snapshot: Snapshot) -> Result<SyncPlan> {
+    pub(crate) fn prepare(&self, snapshot: Snapshot) -> Result<Option<SyncPlan>> {
+        let mut sync = self.syncing.lock();
+        let pending_count = sync.pending.len();
+        sync.pending.retain(|_, plan| {
+            plan.activity.elapsed() < SYNC_IDLE || Arc::strong_count(&plan.snapshot) > 1
+        });
+        sync.reclaimed &= pending_count == sync.pending.len();
+        let revision = snapshot.revision.clone();
+        if sync.pending.len() == MAX_PENDING_SYNCS && !sync.pending.contains_key(&revision) {
+            return Ok(None);
+        }
         fs::create_dir_all(self.blobs_path())?;
-        let current = self.current()?;
-        self.prune_blobs(current.as_ref(), Some(&snapshot))?;
+        if !sync.reclaimed {
+            // 重启后保留这次重新提交的清单所需文件，同时回收已经失去引用的内容。
+            let current = self.current()?;
+            #[cfg(unix)]
+            File::open(&self.root)?.sync_all()?;
+            self.prune_blobs(current.as_ref(), Some(&snapshot), &sync)?;
+            sync.reclaimed = true;
+        }
         let plan = SyncPlan {
-            revision: snapshot.revision.clone(),
+            revision: revision.clone(),
             missing: self.missing(&snapshot)?,
         };
-        sync.pending = Some(snapshot);
-        Ok(plan)
+        sync.pending
+            .entry(revision)
+            .or_insert_with(|| Pending {
+                snapshot: Arc::new(snapshot),
+                activity: Instant::now(),
+            })
+            .activity = Instant::now();
+        Ok(Some(plan))
     }
 
-    pub(crate) fn commit(&self, sync: &mut SyncState, revision: &str) -> Result<Option<SyncPlan>> {
-        let current = self.current()?;
-        let pending = sync
-            .pending
-            .as_ref()
-            .filter(|pending| pending.revision == revision);
-        let Some(snapshot) =
-            pending.or_else(|| current.as_ref().filter(|item| item.revision == revision))
-        else {
+    pub(crate) fn commit(&self, revision: &str) -> Result<Option<SyncPlan>> {
+        let mut sync = self.syncing.lock();
+        let pending = sync.pending.contains_key(revision);
+        let snapshot = if let Some(plan) = sync.pending.get(revision) {
+            Some(plan.snapshot.clone())
+        } else {
+            self.current()?
+                .filter(|snapshot| snapshot.revision == revision)
+                .map(Arc::new)
+        };
+        let Some(snapshot) = snapshot else {
             return Ok(None);
         };
         let plan = SyncPlan {
             revision: revision.to_owned(),
-            missing: self.missing(snapshot)?,
+            missing: self.missing(&snapshot)?,
         };
-        if pending.is_some() && plan.missing.is_empty() {
-            crate::fsutil::atomic_write_json(&self.current_path(), &snapshot.manifest)?;
-            if let Err(error) = self.prune_blobs(Some(snapshot), None) {
+        if pending && plan.missing.is_empty() {
+            self.publish(&snapshot)?;
+            sync.pending.remove(revision);
+            if let Err(error) = self.prune_blobs(Some(&snapshot), None, &sync) {
                 eprintln!("清理 Agent 源码缓存失败：{error:#}");
             }
-            sync.pending = None;
         }
         Ok(Some(plan))
+    }
+
+    fn publish(&self, snapshot: &Snapshot) -> Result<()> {
+        #[cfg(unix)]
+        File::open(self.blobs_path())?.sync_all()?;
+        let file = tempfile::NamedTempFile::new_in(&self.root)?;
+        {
+            let mut writer = BufWriter::new(file.as_file());
+            serde_json::to_writer(&mut writer, &snapshot.manifest)?;
+            writer.flush()?;
+        }
+        file.as_file().sync_all()?;
+        replace_synced(file.into_temp_path(), &self.current_path())?;
+        #[cfg(unix)]
+        File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_blob_upload(
+        &self,
+        temporary: Option<tempfile::TempPath>,
+        revision: &str,
+        digest: &str,
+    ) -> Result<()> {
+        let mut sync = self.syncing.lock();
+        if let Some(temporary) = temporary {
+            replace_synced(temporary, &self.blob_path(digest))?;
+        }
+        if let Some(pending) = sync.pending.get_mut(revision) {
+            pending.activity = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn invalidate_blob(&self, digest: &str, expected: u64) -> Result<()> {
+        let _sync = self.syncing.lock();
+        let path = self.blob_path(digest);
+        let mut file = match File::open(&path) {
+            Ok(file) => file.take(expected + 1),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut hash = Sha256::new();
+        let size = io::copy(&mut file, &mut hash)?;
+        drop(file);
+        // 复制失败后其他同步可能已写入正确内容，删除前重新核对。
+        if size != expected || format!("{:x}", hash.finalize()) != digest {
+            crate::fsutil::remove_file_if_exists(&path)?;
+        }
+        Ok(())
     }
 
     fn missing(&self, snapshot: &Snapshot) -> Result<Vec<String>> {
@@ -310,14 +452,25 @@ impl Workspace {
         Ok(missing)
     }
 
-    fn prune_blobs(&self, current: Option<&Snapshot>, pending: Option<&Snapshot>) -> Result<()> {
+    fn prune_blobs(
+        &self,
+        current: Option<&Snapshot>,
+        incoming: Option<&Snapshot>,
+        state: &SyncState,
+    ) -> Result<()> {
+        let pinned: Vec<_> = state.pinned.iter().filter_map(Weak::upgrade).collect();
+        let keep: HashSet<_> = current
+            .into_iter()
+            .chain(incoming)
+            .chain(state.pending.values().map(|plan| plan.snapshot.as_ref()))
+            .chain(pinned.iter().map(AsRef::as_ref))
+            .flat_map(|snapshot| snapshot.blobs.keys().map(String::as_str))
+            .collect();
         for entry in fs::read_dir(self.blobs_path())? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let keep = current.is_some_and(|snapshot| snapshot.blobs.contains_key(name))
-                || pending.is_some_and(|snapshot| snapshot.blobs.contains_key(name));
-            if !keep && (valid_digest(name) || name.starts_with(".upload-")) {
+            if valid_digest(name) && !keep.contains(name) {
                 crate::fsutil::remove_file_if_exists(&entry.path())?;
             }
         }
@@ -340,5 +493,115 @@ impl Workspace {
             return jobs.pop_front();
         }
         None
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_synced(temporary: tempfile::TempPath, destination: &Path) -> io::Result<()> {
+    temporary.persist(destination).map_err(|error| error.error)
+}
+
+#[cfg(windows)]
+fn replace_synced(mut temporary: tempfile::TempPath, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH,
+    };
+
+    let terminated = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>()
+    };
+    let source = terminated(&temporary);
+    let destination = terminated(destination);
+    // tempfile 使用 TEMPORARY 打开文件，发布前清除该属性并等待重命名写入。
+    unsafe {
+        if SetFileAttributesW(source.as_ptr(), FILE_ATTRIBUTE_NORMAL) == 0
+            || MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    temporary.disable_cleanup(true);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(name: &str, bytes: &[u8]) -> Snapshot {
+        Snapshot::new(Manifest {
+            files: vec![FileEntry {
+                path: name.into(),
+                size: bytes.len() as u64,
+                digest: sha256(bytes),
+                executable: false,
+            }],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn garbage_collection_reclaims_interrupted_uploads_and_keeps_referenced_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = || Workspace::new(dir.path().to_owned(), CancellationToken::new());
+        let target = workspace();
+        let current = target
+            .prepare(snapshot("first", b"current"))
+            .unwrap()
+            .unwrap();
+        let blob = |bytes: &[u8]| dir.path().join("blobs").join(sha256(bytes));
+        fs::write(blob(b"current"), b"current").unwrap();
+        target.commit(&current.revision).unwrap().unwrap();
+
+        fs::write(blob(b"expired"), b"expired").unwrap();
+        fs::write(blob(b"resume"), b"resume").unwrap();
+        target
+            .prepare(snapshot("first", b"current"))
+            .unwrap()
+            .unwrap();
+        assert!(blob(b"expired").exists(), "warm prepare should avoid GC");
+        drop(target);
+
+        let restarted = workspace();
+        let resumed = restarted
+            .prepare(snapshot("second", b"resume"))
+            .unwrap()
+            .unwrap();
+        assert!(resumed.missing.is_empty());
+        assert!(!blob(b"expired").exists());
+        assert!(blob(b"current").exists());
+        assert!(blob(b"resume").exists());
+
+        for bytes in [b"abandoned", b"uploading"] {
+            fs::write(blob(bytes), bytes).unwrap();
+            restarted
+                .prepare(snapshot("third", bytes))
+                .unwrap()
+                .unwrap();
+        }
+        let uploading = restarted
+            .upload_plan(&snapshot("third", b"uploading").revision)
+            .unwrap();
+        for pending in restarted.syncing.lock().pending.values_mut() {
+            pending.activity = Instant::now() - SYNC_IDLE;
+        }
+        restarted
+            .prepare(snapshot("second", b"resume"))
+            .unwrap()
+            .unwrap();
+        assert!(!blob(b"abandoned").exists());
+        assert!(blob(b"uploading").exists());
+        assert!(blob(b"current").exists());
+        assert!(blob(b"resume").exists());
+        drop(uploading);
     }
 }

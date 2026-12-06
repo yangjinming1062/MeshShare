@@ -1,7 +1,7 @@
 use crate::model::{NodeInfo, WireMessage, PROTOCOL_VERSION};
 use crate::runtime::{is_allowed_peer_address, NodeRuntime, PeerEndpoint, PeerEndpointSource};
 use crate::server;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -270,7 +270,7 @@ async fn run_peer_session(
     {
         return false;
     }
-    let (mut writer, mut reader) = socket.split();
+    let (writer, mut reader) = socket.split();
     let Ok(Some(Ok(Message::Text(body)))) =
         tokio::time::timeout(Duration::from_secs(10), reader.next()).await
     else {
@@ -293,74 +293,14 @@ async fn run_peer_session(
     let Some(peer) = server::peer_from_hello(node, runtime, Some(endpoint.url.clone())) else {
         return false;
     };
-    let (tx, mut rx) = crate::runtime::peer_channel(64);
-    let Some(_session) = runtime.attach_peer_session(peer, tx) else {
-        return false;
-    };
-    let hello = WireMessage::Hello {
-        node: runtime.node_info(),
-    };
-    let Ok(body) = serde_json::to_string(&hello) else {
-        return false;
-    };
-    if !send_frame(&mut writer, Message::Text(body)).await {
-        return false;
-    }
-    server::sync_peer_state(runtime, node_id).await;
-
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
-    let mut clipboard_resync = tokio::time::interval(Duration::from_secs(1));
-    let mut last_pong = tokio::time::Instant::now();
-    while !runtime.stopping.load(Ordering::SeqCst) {
-        let frame = tokio::select! {
-            _ = heartbeat.tick() => {
-                if last_pong.elapsed() > Duration::from_secs(30) { break; }
-                let ping = WireMessage::Ping { at_ms: crate::clock::now_millis() };
-                let Ok(body) = serde_json::to_string(&ping) else { break; };
-                Message::Text(body)
-            }
-            _ = clipboard_resync.tick() => {
-                let _ = runtime.flush_clipboard_resync(node_id);
-                let _ = runtime.flush_history_deletions(node_id);
-                continue;
-            }
-            outbound = rx.recv() => {
-                let Some(message) = outbound else { break };
-                let Ok(body) = serde_json::to_string(&message) else { break };
-                Message::Text(body)
-            }
-            inbound = reader.next() => match inbound {
-                Some(Ok(Message::Text(body))) => {
-                    let Ok(message) = serde_json::from_str::<WireMessage>(&body) else { continue };
-                    if matches!(message, WireMessage::Pong { .. }) {
-                        last_pong = tokio::time::Instant::now();
-                    }
-                    let is_hello = matches!(&message, WireMessage::Hello { .. });
-                    if server::handle_wire_message(message, runtime, Some(node_id)).await.is_none() && is_hello {
-                        break;
-                    }
-                    continue;
-                }
-                Some(Ok(Message::Ping(payload))) => Message::Pong(payload),
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                Some(Ok(_)) => continue,
-            }
-        };
-        if !send_frame(&mut writer, frame).await {
-            break;
-        }
-    }
-    true
-}
-
-async fn send_frame(
-    writer: &mut futures_util::stream::SplitSink<PeerSocket, Message>,
-    frame: Message,
-) -> bool {
-    matches!(
-        tokio::time::timeout(Duration::from_secs(10), writer.send(frame)).await,
-        Ok(Ok(()))
-    )
+    let reader = reader.filter_map(|frame| {
+        std::future::ready(match frame {
+            Ok(Message::Text(body)) => Some(serde_json::from_str(&body).map_err(|_| ())),
+            Ok(Message::Close(_)) | Err(_) => Some(Err(())),
+            _ => None,
+        })
+    });
+    server::run_native_peer(runtime, peer, writer, reader, Message::Text, true).await
 }
 
 #[cfg(test)]

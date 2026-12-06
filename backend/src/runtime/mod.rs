@@ -4,8 +4,8 @@ use crate::model::{
     ClipboardHistoryMode, ClipboardHistorySettings, ClipboardSession, ClipboardSnapshot,
     ClipboardStatus, HardwareMetrics, MobileAccessInfo, MobileSession, MobileTransferView,
     MonitorPosition, NodeInfo, PeerInfo, ReceiveMode, ReceiveSettings, TransferHistoryEntry,
-    TransferItem, TransferOffer, TransferProgress, TransferStatus, WireMessage,
-    CLIPBOARD_IMAGE_LIMIT, CLIPBOARD_TEXT_LIMIT, CLIPBOARD_VIEW_CAPABILITY,
+    TransferHistoryRevision, TransferItem, TransferOffer, TransferProgress, TransferStatus,
+    WireMessage, CLIPBOARD_IMAGE_LIMIT, CLIPBOARD_TEXT_LIMIT, CLIPBOARD_VIEW_CAPABILITY,
     DEFAULT_CLIPBOARD_HISTORY_COUNT, DEFAULT_CLIPBOARD_HISTORY_DAYS, MAX_CLIPBOARD_HISTORY_COUNT,
     MAX_CLIPBOARD_HISTORY_DAYS, MAX_HISTORY_DELETE_BATCH, MAX_MOBILE_SESSIONS,
     MAX_TRANSFER_HISTORY_PATHS, MAX_TRANSFER_RECORDS, METRICS_GPU_CAPABILITY,
@@ -27,7 +27,6 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, watch};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
-use walkdir::WalkDir;
 
 mod config;
 mod history;
@@ -39,6 +38,7 @@ mod transfer;
 mod transfer_history;
 
 use config::*;
+pub(crate) use history::ClipboardWriteError;
 use history::*;
 use mobile::MobileTransferRecord;
 use network::*;
@@ -138,15 +138,14 @@ pub struct NodeRuntime {
     #[cfg(all(feature = "gui", target_os = "windows"))]
     monitor_revision: AtomicU64,
     data_dir: PathBuf,
-    clipboard_update: Mutex<()>,
-    seen_events: Mutex<HashMap<String, i64>>,
+    clipboard_update: Mutex<RecentClipboardEvents>,
     peer_channels: Mutex<HashMap<String, peers::PeerChannel>>,
     pending_clipboard_resync: Mutex<HashSet<String>>,
     peer_dials: Mutex<HashMap<String, watch::Sender<Vec<PeerEndpoint>>>>,
     transfer_locks: Mutex<HashSet<(String, String)>>,
     desktop_temp_files: Mutex<HashSet<PathBuf>>,
     source_scans: AtomicU64,
-    staged_outgoing: Mutex<HashMap<String, StagedOutgoing>>,
+    staged_outgoing: Mutex<HashMap<String, Arc<StagedOutgoing>>>,
     outgoing_prepares: Mutex<HashMap<String, OutgoingPrepare>>,
     outgoing_uploads: Mutex<HashSet<String>>,
     pub events: broadcast::Sender<WireMessage>,
@@ -243,6 +242,15 @@ impl NodeProfile {
     }
 }
 
+fn manifest_item_indices(offer: &TransferOffer) -> HashMap<String, usize> {
+    offer
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.item_id.clone(), index))
+        .collect()
+}
+
 fn transfer_progress(offer: Arc<TransferOffer>, direction: &str) -> TransferProgress {
     TransferProgress {
         transfer_id: offer.transfer_id.clone(),
@@ -279,6 +287,7 @@ const MAX_MOBILE_CA_BYTES: usize = 64 * 1024;
 const MAX_SEEN_CLIPBOARD_EVENTS: usize = 4_096;
 const OUTGOING_STAGING_DIR: &str = "outgoing";
 const OUTGOING_UPLOAD_IDLE_POLL_MS: u64 = 500;
+pub(crate) const TRANSFER_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTGOING_ITEM_UPLOAD_ATTEMPTS: usize = 4;
 const OUTGOING_HASH_CHUNK_BYTES: usize = 256 * 1024;
 const OUTGOING_PREPARE_MAX_SELECTION: usize = 512;
@@ -287,6 +296,7 @@ const OUTGOING_PREPARE_RETENTION_MS: i64 = 60 * 60 * 1000;
 const OUTGOING_STAGING_RETENTION_MS: i64 = 60 * 60 * 1000;
 const OUTGOING_MAX_RELATIVE_PATH: usize = 4_096;
 const DESKTOP_TEMP_REGISTRY_FILE: &str = "desktop-transfer-temp-files.json";
+const DESKTOP_TEMP_MARKER_DIR: &str = "desktop-transfer-temp-files";
 const MAX_DESKTOP_TEMP_FILES: usize = 512;
 const CLIPBOARD_HISTORY_FILE: &str = "clipboard-history.json";
 const CLIPBOARD_CURRENT_FILE: &str = "clipboard-current.json";
@@ -310,12 +320,12 @@ fn is_terminal_transfer(status: &TransferStatus) -> bool {
     !is_active_transfer(status)
 }
 
-pub(crate) fn valid_history_delete_ids(ids: &[String]) -> bool {
-    !ids.is_empty()
-        && ids.len() <= MAX_HISTORY_DELETE_BATCH
-        && ids
+pub(crate) fn valid_history_deletions(entries: &[TransferHistoryRevision]) -> bool {
+    !entries.is_empty()
+        && entries.len() <= MAX_HISTORY_DELETE_BATCH
+        && entries
             .iter()
-            .all(|id| !id.trim().is_empty() && id.len() <= 256)
+            .all(|entry| !entry.transfer_id.trim().is_empty() && entry.transfer_id.len() <= 256)
 }
 
 fn short_node_id(node_id: &str) -> String {
@@ -339,7 +349,6 @@ impl NodeRuntime {
         // 启动时清空网页暂存与出站暂存：两处内容只服务于进程内任务。
         crate::fsutil::remove_dir_if_exists(&data_dir.join("mobile-transfers"))?;
         crate::fsutil::remove_dir_if_exists(&data_dir.join(OUTGOING_STAGING_DIR))?;
-        let desktop_temp_files = load_and_cleanup_desktop_temp_files(&data_dir)?;
         cleanup_clipboard_temp_files(&data_dir)?;
         #[cfg(target_os = "macos")]
         let mut config = config;
@@ -355,6 +364,7 @@ impl NodeRuntime {
                 }
             }
         }
+        let desktop_temp_files = load_and_cleanup_desktop_temp_files(&data_dir)?;
         let clipboard_history = restore_clipboard_history_index(&data_dir, &config)?;
         let clipboard = load_clipboard_current(&data_dir).or_else(|| {
             clipboard_history
@@ -436,8 +446,7 @@ impl NodeRuntime {
             #[cfg(all(feature = "gui", target_os = "windows"))]
             monitor_revision: AtomicU64::new(0),
             data_dir,
-            clipboard_update: Mutex::new(()),
-            seen_events: Mutex::new(HashMap::new()),
+            clipboard_update: Mutex::default(),
             peer_channels: Mutex::new(HashMap::new()),
             pending_clipboard_resync: Mutex::new(HashSet::new()),
             peer_dials: Mutex::new(HashMap::new()),
@@ -559,6 +568,12 @@ impl NodeRuntime {
     }
 
     pub fn publish_event(&self, message: WireMessage) {
+        let message = match message {
+            WireMessage::TransferProgress { progress } => WireMessage::TransferProgress {
+                progress: progress.without_offer(),
+            },
+            message => message,
+        };
         let _ = self.events.send(message);
     }
 

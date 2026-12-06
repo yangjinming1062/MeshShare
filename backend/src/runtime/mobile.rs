@@ -3,12 +3,14 @@ use super::*;
 #[derive(Debug, Clone)]
 pub struct MobileTransferRecord {
     pub session_id: String,
+    pub(super) session_label: String,
     pub progress: TransferProgress,
     pub staged_directory: PathBuf,
     pub(crate) managed_sources: Option<Arc<[ManagedMobilePath]>>,
     pub staged_items: HashSet<String>,
     pub downloaded_items: HashSet<String>,
     pub retryable_downloads: HashSet<String>,
+    item_indices: Arc<HashMap<String, usize>>,
     /// 创建时算好的清单序列化字节数，用于全局清单内存预算。
     pub manifest_bytes: u64,
     pub updated_at_ms: i64,
@@ -17,6 +19,11 @@ pub struct MobileTransferRecord {
 impl MobileTransferRecord {
     pub(crate) fn offer(&self) -> &TransferOffer {
         self.progress.offer.as_ref().expect("手机传输始终保留清单")
+    }
+
+    pub(crate) fn item(&self, id: &str) -> Option<(usize, &TransferItem)> {
+        let index = *self.item_indices.get(id)?;
+        Some((index, self.offer().items.get(index)?))
     }
 }
 
@@ -125,9 +132,9 @@ impl NodeRuntime {
         offer: TransferOffer,
         managed_sources: Option<Arc<[ManagedMobilePath]>>,
     ) -> Result<MobileTransferView, String> {
-        if self.touch_mobile_session(session_id).is_none() {
-            return Err("手机会话已过期".to_string());
-        }
+        let session = self
+            .touch_mobile_session(session_id)
+            .ok_or_else(|| "手机会话已过期".to_string())?;
         let _update_gate = self.transfer_update_gate.lock();
         if self.update_installing.load(Ordering::SeqCst) {
             return Err(UPDATE_INSTALLING_MESSAGE.to_string());
@@ -157,6 +164,7 @@ impl NodeRuntime {
         if transfers.len() >= MAX_MOBILE_TRANSFER_RECORDS {
             return Err("手机传输记录资源暂时不足，请稍后重试".to_string());
         }
+        let item_indices = Arc::new(manifest_item_indices(&offer));
         let progress = transfer_progress(offer.into(), "receive");
         // `transfer_id` 由对端提供，也会出现在 HTTP API 中。
         // 它只作为协议键使用，绝不作为路径组件：
@@ -165,12 +173,18 @@ impl NodeRuntime {
         let staged_directory = self.mobile_staging_root().join(Uuid::new_v4().to_string());
         let record = MobileTransferRecord {
             session_id: session_id.to_string(),
+            session_label: if session.label.trim().is_empty() {
+                "网页会话".to_string()
+            } else {
+                session.label
+            },
             progress,
             staged_directory,
             managed_sources,
             staged_items: HashSet::new(),
             downloaded_items: HashSet::new(),
             retryable_downloads: HashSet::new(),
+            item_indices,
             manifest_bytes,
             updated_at_ms: now_millis(),
         };
@@ -218,9 +232,11 @@ impl NodeRuntime {
         };
         let downloading = matches!(
             record.progress.status,
-            TransferStatus::Accepted | TransferStatus::Uploading | TransferStatus::Ready
-        ) || (record.progress.status == TransferStatus::Completed
-            && !record.retryable_downloads.is_empty());
+            TransferStatus::Accepted
+                | TransferStatus::Uploading
+                | TransferStatus::Ready
+                | TransferStatus::Delivered
+        );
         if !downloading {
             return false;
         }
@@ -232,24 +248,18 @@ impl NodeRuntime {
         let sessions = self.mobile_sessions.read();
         let mut transfers = self.mobile_transfers.write();
         let now = now_millis();
-        let failed_snapshots = transfers
-            .values_mut()
-            .filter(|record| {
-                sessions.contains_key(&record.session_id)
-                    && !is_terminal_transfer(&record.progress.status)
-                    && now.saturating_sub(record.updated_at_ms) > TRANSFER_ACTIVITY_TIMEOUT_MS
-            })
-            .map(|record| {
-                record.progress.status = TransferStatus::Failed;
-                record.progress.error = Some("手机传输长时间没有进展，已自动失败".to_string());
-                record.updated_at_ms = now;
-                record.clone()
-            })
-            .collect::<Vec<_>>();
-        let mut cleanup = failed_snapshots
-            .iter()
-            .map(|record| record.staged_directory.clone())
-            .collect::<Vec<_>>();
+        let mut cleanup = Vec::new();
+        for record in transfers.values_mut().filter(|record| {
+            sessions.contains_key(&record.session_id)
+                && !is_terminal_transfer(&record.progress.status)
+                && now.saturating_sub(record.updated_at_ms) > TRANSFER_ACTIVITY_TIMEOUT_MS
+        }) {
+            record.progress.status = TransferStatus::Failed;
+            record.progress.error = Some("手机传输长时间没有进展，已自动失败".to_string());
+            record.updated_at_ms = now;
+            self.record_terminal_mobile_transfer(record);
+            cleanup.push(record.staged_directory.clone());
+        }
         let mut remove = transfers
             .iter()
             .filter(|(_, record)| {
@@ -341,9 +351,6 @@ impl NodeRuntime {
         cleanup.extend(remove.into_iter().map(|(_, directory)| directory));
         drop(transfers);
         drop(sessions);
-        for record in failed_snapshots {
-            self.record_terminal_mobile_transfer(&record);
-        }
         cleanup
             .into_iter()
             .filter_map(|directory| {
@@ -364,10 +371,12 @@ impl NodeRuntime {
         (!sources.is_empty()).then(|| std::mem::take(sources))
     }
 
+    #[cfg(test)]
     pub fn mobile_transfer(&self, transfer_id: &str) -> Option<MobileTransferRecord> {
         self.mobile_transfers.read().get(transfer_id).cloned()
     }
 
+    #[cfg(test)]
     pub(crate) fn mobile_transfer_view(&self, transfer_id: &str) -> Option<MobileTransferView> {
         self.mobile_transfers
             .read()
@@ -413,14 +422,10 @@ impl NodeRuntime {
         record.updated_at_ms = now_millis();
         record.progress.error = reason.map(str::to_string);
         let view = mobile_view(record);
-        let cleanup = if reason.is_some() {
-            let snapshot = record.clone();
-            drop(transfers);
-            self.record_terminal_mobile_transfer(&snapshot);
-            Some(snapshot.staged_directory)
-        } else {
-            None
-        };
+        let cleanup = reason.map(|_| {
+            self.record_terminal_mobile_transfer(record);
+            record.staged_directory.clone()
+        });
         Some((view, cleanup))
     }
 
@@ -479,37 +484,46 @@ impl NodeRuntime {
         &self,
         transfer_id: &str,
         item_id: &str,
-        keep_for_retry: bool,
-    ) -> Option<MobileTransferView> {
+        provided_only: bool,
+    ) -> Option<()> {
         let mut transfers = self.mobile_transfers.write();
         let record = transfers.get_mut(transfer_id)?;
         if !matches!(
             record.progress.status,
-            TransferStatus::Ready | TransferStatus::Completed
+            TransferStatus::Ready | TransferStatus::Delivered | TransferStatus::Completed
         ) || !record.staged_items.contains(item_id)
         {
             return None;
         }
-        let first_download = record.downloaded_items.insert(item_id.to_string());
-        if keep_for_retry {
-            if first_download {
+        if provided_only {
+            if !record.downloaded_items.contains(item_id) {
                 record.retryable_downloads.insert(item_id.to_string());
             }
         } else {
+            record.downloaded_items.insert(item_id.to_string());
             record.retryable_downloads.remove(item_id);
         }
         record.updated_at_ms = now_millis();
-        let was_completed = record.progress.status == TransferStatus::Completed;
-        if record.downloaded_items.len() >= record.progress.total_items {
-            record.progress.status = TransferStatus::Completed;
+        let status = if record.downloaded_items.len() == record.progress.total_items {
+            TransferStatus::Completed
+        } else if record.downloaded_items.len() + record.retryable_downloads.len()
+            == record.progress.total_items
+        {
+            TransferStatus::Delivered
+        } else {
+            TransferStatus::Ready
+        };
+        if record.progress.status != status {
+            let was_delivered =
+                std::mem::replace(&mut record.progress.status, status) == TransferStatus::Delivered;
+            // 下载提供与保存确认可能并发，历史写入与状态转换在同一锁内排序。
+            if was_delivered {
+                self.refresh_terminal_mobile_transfer_history(record);
+            } else {
+                self.record_terminal_mobile_transfer(record);
+            }
         }
-        let view = mobile_view(record);
-        let snapshot = record.clone();
-        drop(transfers);
-        if view.progress.status == TransferStatus::Completed && !was_completed {
-            self.record_terminal_mobile_transfer(&snapshot);
-        }
-        Some(view)
+        Some(())
     }
 
     pub fn fail_mobile_transfer(
@@ -522,6 +536,7 @@ impl NodeRuntime {
         if matches!(
             record.progress.status,
             TransferStatus::Ready
+                | TransferStatus::Delivered
                 | TransferStatus::Completed
                 | TransferStatus::Rejected
                 | TransferStatus::Failed
@@ -533,23 +548,18 @@ impl NodeRuntime {
         record.progress.error = Some(message);
         record.updated_at_ms = now_millis();
         let view = mobile_view(record);
-        let snapshot = record.clone();
-        drop(transfers);
-        self.record_terminal_mobile_transfer(&snapshot);
+        self.record_terminal_mobile_transfer(record);
         Some(view)
     }
 
+    #[cfg(test)]
     pub fn mobile_item_path(&self, transfer_id: &str, item_id: &str) -> Option<PathBuf> {
         let transfers = self.mobile_transfers.read();
         let record = transfers.get(transfer_id)?;
         if !record.staged_items.contains(item_id) {
             return None;
         }
-        let item = record
-            .offer()
-            .items
-            .iter()
-            .find(|item| item.item_id == item_id)?;
+        let (_, item) = record.item(item_id)?;
         Some(record.staged_directory.join(&item.relative_path))
     }
 }

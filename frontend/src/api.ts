@@ -155,19 +155,22 @@ export async function withPeerAddress<T>(
   throw lastError instanceof Error ? lastError : new Error('目标设备没有可访问地址');
 }
 
-export async function requestWithTimeout<T>(path: string, options: RequestInit, target: RequestTarget, timeoutMs = READ_TIMEOUT_MS): Promise<T> {
+async function withRequestTimeout<T>(run: (signal: AbortSignal) => Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
   const controller = new AbortController();
-  const signal = options.signal;
   const cancel = () => controller.abort(signal?.reason);
   if (signal?.aborted) cancel();
   else signal?.addEventListener('abort', cancel, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await request<T>(path, { ...options, signal: controller.signal }, target);
+    return await run(controller.signal);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', cancel);
   }
+}
+
+export function requestWithTimeout<T>(path: string, options: RequestInit, target: RequestTarget, timeoutMs = READ_TIMEOUT_MS): Promise<T> {
+  return withRequestTimeout((signal) => request<T>(path, { ...options, signal }, target), timeoutMs, options.signal ?? undefined);
 }
 
 async function requestList<T>(path: string, target = baseUrl): Promise<T[]> {
@@ -247,17 +250,11 @@ export const getSettings = (target: RequestTarget) => requestWithTimeout<NodeSet
 export const patchSettings = (patch: NodeSettingsPatch, target: RequestTarget) => requestWithTimeout<NodeSettings>('/api/v1/settings', { method: 'PATCH', body: JSON.stringify(patch) }, target, SETTINGS_WRITE_TIMEOUT_MS);
 export const requestUpdateCheck = (target: RequestTarget) => requestWithTimeout<NodeSettings>('/api/v1/settings/update-check', { method: 'POST' }, target, SETTINGS_WRITE_TIMEOUT_MS);
 // 节点可能在响应到达前重启；自动重试会对同一节点重复执行操作。
-export async function restartService(target: ManagedRequestTarget): Promise<void> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), SETTINGS_WRITE_TIMEOUT_MS);
-  try {
-    const response = await fetchNode('/api/v1/management/service/restart', {
-      method: 'POST', signal: controller.signal,
-    }, target);
+export function restartService(target: ManagedRequestTarget): Promise<void> {
+  return withRequestTimeout(async (signal) => {
+    const response = await fetchNode('/api/v1/management/service/restart', { method: 'POST', signal }, target);
     if (response.status !== 202) throw new Error('节点未确认重启请求');
-  } finally {
-    clearTimeout(timer);
-  }
+  }, SETTINGS_WRITE_TIMEOUT_MS);
 }
 
 export function getClipboardHistory(target: string, controller: AbortController, revision: string) {
@@ -308,4 +305,13 @@ export function outgoingPathsApi(owner: string, managedNodeId?: string) {
 
 export const startOutgoingStaging = (transferId: string, target = baseUrl) => request<TransferProgress>(`/api/v1/outgoing/${encodeURIComponent(transferId)}/start`, { method: 'POST' }, target);
 export const cancelOutgoingStaging = (transferId: string, target = baseUrl) => request<unknown>(`/api/v1/outgoing/${encodeURIComponent(transferId)}/cancel`, { method: 'POST' }, target);
-export const completeMobileItem = (transferId: string, itemId: string, sessionId: string, target = baseUrl) => request<MobileTransferView>(`/api/v1/mobile/transfers/${encodeURIComponent(transferId)}/items/${encodeURIComponent(itemId)}/complete`, { method: 'POST', body: JSON.stringify({ session_id: sessionId }) }, target);
+export function completeMobileItem(transferId: string, itemId: string, sessionId: string, signal: AbortSignal, target = baseUrl): Promise<void> {
+  return withRequestTimeout(async (requestSignal) => {
+    const response = await fetchNode(
+      `/api/v1/mobile/transfers/${encodeURIComponent(transferId)}/items/${encodeURIComponent(itemId)}/complete`,
+      { method: 'POST', body: JSON.stringify({ session_id: sessionId }), signal: requestSignal },
+      target,
+    );
+    if (response.status !== 204) throw new Error('节点未确认文件保存');
+  }, READ_TIMEOUT_MS, signal);
+}
