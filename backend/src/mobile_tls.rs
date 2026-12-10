@@ -1,8 +1,8 @@
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+    PublicKeyData,
 };
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::net::Ipv4Addr;
@@ -11,131 +11,130 @@ use std::path::{Path, PathBuf};
 const TLS_DIRECTORY: &str = "mobile-tls";
 const CA_CERTIFICATE: &str = "ca.pem";
 const CA_KEY: &str = "ca-key.pem";
-const SERVER_CERTIFICATE: &str = "server.pem";
-const SERVER_KEY: &str = "server-key.pem";
-const SERVER_ADDRESSES: &str = "server-addresses.json";
 
-#[cfg(all(feature = "node-cli", not(target_os = "android")))]
 pub(crate) fn ca_certificate_path(data_dir: &Path) -> PathBuf {
     data_dir.join(TLS_DIRECTORY).join(CA_CERTIFICATE)
 }
 
-/// 服务端证书的签发依据：地址集合变化或 CA 重生成都必须重签。
-#[derive(Debug, Serialize, Deserialize)]
-struct ServerCertificateState {
-    addresses: Vec<String>,
-    ca_fingerprint: String,
+pub(crate) struct MobileCa {
+    pub(crate) certificate_path: PathBuf,
+    pub(crate) fingerprint: String,
+    issuer: Issuer<'static, KeyPair>,
 }
 
-#[derive(Debug, Clone)]
-pub struct MobileTlsMaterial {
-    pub ca_certificate_path: PathBuf,
-    pub server_certificate_path: PathBuf,
-    pub server_key_path: PathBuf,
-    pub fingerprint: String,
-}
+impl MobileCa {
+    pub(crate) fn load(data_dir: &Path) -> Result<Self> {
+        let directory = data_dir.join(TLS_DIRECTORY);
+        fs::create_dir_all(&directory).context("创建手机 HTTPS 证书目录失败")?;
+        let certificate_path = ca_certificate_path(data_dir);
+        let key_path = directory.join(CA_KEY);
 
-pub fn ensure(data_dir: &Path, addresses: &[Ipv4Addr]) -> Result<MobileTlsMaterial> {
-    let directory = data_dir.join(TLS_DIRECTORY);
-    fs::create_dir_all(&directory).context("创建手机 HTTPS 证书目录失败")?;
-    let ca_path = directory.join(CA_CERTIFICATE);
-    let ca_key_path = directory.join(CA_KEY);
-    let server_path = directory.join(SERVER_CERTIFICATE);
-    let server_key_path = directory.join(SERVER_KEY);
-    let addresses_path = directory.join(SERVER_ADDRESSES);
-
-    let (ca_pem, ca_key_pem) = if ca_path.is_file() && ca_key_path.is_file() {
-        (
-            fs::read_to_string(&ca_path)?,
-            fs::read_to_string(&ca_key_path)?,
-        )
-    } else {
-        let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let mut distinguished_name = DistinguishedName::new();
-        distinguished_name.push(DnType::CommonName, "MeshShare Local CA");
-        params.distinguished_name = distinguished_name;
-        let key = KeyPair::generate()?;
-        let certificate = params.self_signed(&key)?;
-        let certificate_pem = certificate.pem();
-        let key_pem = key.serialize_pem();
-        crate::fsutil::atomic_write(&ca_path, certificate_pem.as_bytes())?;
-        crate::fsutil::atomic_write_private(&ca_key_path, key_pem.as_bytes())?;
-        (certificate_pem, key_pem)
-    };
-
-    let fingerprint = fingerprint_of(&ca_pem)?;
-    let address_values = addresses
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    let previous_state = fs::read_to_string(&addresses_path)
-        .ok()
-        .and_then(|value| serde_json::from_str::<ServerCertificateState>(&value).ok());
-    // 复用的前提是证书仍由当前 CA 签发，且地址集合没有变化。
-    let reusable = server_path.is_file()
-        && server_key_path.is_file()
-        && previous_state.as_ref().is_some_and(|state| {
-            state.addresses == address_values && state.ca_fingerprint == fingerprint
-        });
-    if !reusable {
-        let ca_key = KeyPair::from_pem(&ca_key_pem)?;
-        let issuer = Issuer::from_ca_cert_pem(&ca_pem, ca_key)?;
-        let names = if address_values.is_empty() {
-            vec!["localhost".to_string()]
+        let key_exists = key_path
+            .try_exists()
+            .context("检查手机 HTTPS CA 私钥失败")?;
+        let key = if key_exists {
+            let pem = fs::read_to_string(&key_path).context("读取手机 HTTPS CA 私钥失败")?;
+            KeyPair::from_pem(&pem).context("解析手机 HTTPS CA 私钥失败")?
         } else {
-            address_values.clone()
+            KeyPair::generate()?
         };
-        let params = CertificateParams::new(names)?;
-        let server_key = KeyPair::generate()?;
-        let server_certificate = params.signed_by(&server_key, &issuer)?;
-        crate::fsutil::atomic_write(&server_path, server_certificate.pem().as_bytes())?;
-        crate::fsutil::atomic_write_private(
-            &server_key_path,
-            server_key.serialize_pem().as_bytes(),
-        )?;
-        crate::fsutil::atomic_write(
-            &addresses_path,
-            serde_json::to_vec(&ServerCertificateState {
-                addresses: address_values,
-                ca_fingerprint: fingerprint.clone(),
-            })?
-            .as_slice(),
-        )?;
+        let certificate = if key_exists && certificate_path.try_exists()? {
+            fs::read_to_string(&certificate_path).context("读取手机 HTTPS CA 证书失败")?
+        } else {
+            let mut params = CertificateParams::default();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let mut name = DistinguishedName::new();
+            name.push(DnType::CommonName, "MeshShare Local CA");
+            params.distinguished_name = name;
+            let certificate = params.self_signed(&key)?.pem();
+            crate::fsutil::atomic_write(&certificate_path, certificate.as_bytes())?;
+            // 证书写入出错或提交中断时，缺失的私钥仍会让下次启动重试。
+            if !key_exists {
+                crate::fsutil::atomic_write_private(&key_path, key.serialize_pem().as_bytes())?;
+            }
+            certificate
+        };
+        let pem = pem::parse(certificate.as_bytes()).context("解析手机 HTTPS CA 证书失败")?;
+        let der = pem.contents();
+        let (_, parsed) =
+            x509_parser::parse_x509_certificate(der).context("解析手机 HTTPS CA 证书失败")?;
+        ensure!(
+            parsed.public_key().raw == key.subject_public_key_info(),
+            "手机 HTTPS CA 证书与私钥不匹配，请恢复配对的 CA 文件"
+        );
+        Ok(Self {
+            certificate_path,
+            fingerprint: format!("{:x}", Sha256::digest(der)),
+            issuer: Issuer::from_ca_cert_der(&der.into(), key)?,
+        })
     }
 
-    Ok(MobileTlsMaterial {
-        ca_certificate_path: ca_path,
-        server_certificate_path: server_path,
-        server_key_path,
-        fingerprint,
-    })
+    /// 叶证书及私钥随监听器更新，CA 持久化供浏览器和 Agent 验证。
+    pub(crate) fn issue(&self, addresses: &[Ipv4Addr]) -> Result<(Vec<u8>, Vec<u8>)> {
+        let names = if addresses.is_empty() {
+            vec!["localhost".to_string()]
+        } else {
+            addresses.iter().map(ToString::to_string).collect()
+        };
+        let key = KeyPair::generate()?;
+        let certificate = CertificateParams::new(names)?.signed_by(&key, &self.issuer)?;
+        Ok((
+            certificate.pem().into_bytes(),
+            key.serialize_pem().into_bytes(),
+        ))
+    }
 }
 
-fn fingerprint_of(ca_pem: &str) -> Result<String> {
-    let block = pem::parse(ca_pem.as_bytes())
-        .map_err(|error| anyhow::anyhow!("解析手机 CA 失败：{error}"))?;
-    Ok(Sha256::digest(block.contents())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
-}
-
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "android")))]
 mod tests {
-    use super::ensure;
-    use std::net::Ipv4Addr;
+    use super::*;
 
     #[test]
-    fn certificate_material_is_reused_and_fingerprint_is_stable() {
-        let path =
-            std::env::temp_dir().join(format!("meshshare-mobile-tls-{}", uuid::Uuid::new_v4()));
-        let first = ensure(&path, &[Ipv4Addr::LOCALHOST]).expect("create certificate material");
-        let second = ensure(&path, &[Ipv4Addr::LOCALHOST]).expect("reuse certificate material");
-        assert_eq!(first.fingerprint, second.fingerprint);
-        assert!(first.ca_certificate_path.is_file());
-        assert!(first.server_certificate_path.is_file());
-        assert!(first.server_key_path.is_file());
-        let _ = std::fs::remove_dir_all(path);
+    fn failed_certificate_write_keeps_a_missing_ca_key_absent() {
+        let directory = tempfile::tempdir().unwrap();
+        let certificate_path = ca_certificate_path(directory.path());
+        let key_path = certificate_path.with_file_name(CA_KEY);
+        // 一个目录占用证书路径时，证书文件无法原子替换。
+        fs::create_dir_all(&certificate_path).unwrap();
+        assert!(MobileCa::load(directory.path()).is_err());
+        assert!(!key_path.exists(), "证书提交失败后仍应能重试生成 CA");
+
+        fs::remove_dir(&certificate_path).unwrap();
+        let ca = MobileCa::load(directory.path()).unwrap();
+        assert!(key_path.is_file());
+        assert_eq!(
+            MobileCa::load(directory.path()).unwrap().fingerprint,
+            ca.fingerprint
+        );
+
+        let saved_key = fs::read(&key_path).unwrap();
+        fs::remove_file(&certificate_path).unwrap();
+        MobileCa::load(directory.path()).unwrap();
+        assert_eq!(fs::read(&key_path).unwrap(), saved_key);
+    }
+
+    #[test]
+    fn mismatched_ca_is_rejected_without_replacing_the_trust_material() {
+        let directory = tempfile::tempdir().unwrap();
+        let ca = MobileCa::load(directory.path()).unwrap();
+        let original_certificate = fs::read(&ca.certificate_path).unwrap();
+        let key_path = ca.certificate_path.with_file_name(CA_KEY);
+        let original_key = fs::read(&key_path).unwrap();
+        let replacement = KeyPair::generate().unwrap().serialize_pem();
+        fs::write(&key_path, replacement.as_bytes()).unwrap();
+
+        let error = MobileCa::load(directory.path()).err().unwrap();
+        assert!(error.to_string().contains("不匹配"));
+        assert_eq!(
+            fs::read(&ca.certificate_path).unwrap(),
+            original_certificate
+        );
+        assert_eq!(fs::read(&key_path).unwrap(), replacement.as_bytes());
+
+        fs::write(&key_path, original_key).unwrap();
+        assert_eq!(
+            MobileCa::load(directory.path()).unwrap().fingerprint,
+            ca.fingerprint
+        );
     }
 }

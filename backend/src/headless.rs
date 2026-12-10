@@ -4,7 +4,6 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use tokio::signal::unix::{signal, SignalKind};
 
 const VERSION: &str = match option_env!("MESHSHARE_VERSION") {
@@ -86,9 +85,7 @@ async fn serve() -> Result<()> {
         _ = terminate.recv() => (),
         interrupted = tokio::signal::ctrl_c() => interrupted?,
     }
-    node.stopping.store(true, Ordering::SeqCst);
-    node.ssh.shutdown();
-    node.agent.shutdown();
+    crate::request_node_shutdown(&node);
     let drain_terminals = tokio::task::spawn_blocking(move || node.wait_for_terminal_shutdown());
     tokio::try_join!(drain_terminals, listener_task)?;
     fs::remove_file(PORT_FILE).context("清理服务端口记录失败")?;

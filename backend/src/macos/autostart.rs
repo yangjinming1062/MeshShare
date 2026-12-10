@@ -1,6 +1,6 @@
-use crate::autostart::{atomic_write, home_directory, remove_optional, wrapper_script};
-use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
+use crate::autostart::home_directory;
+use anyhow::Result;
+use std::path::PathBuf;
 
 const BUNDLE_IDENTIFIER: &str = "com.meshshare.desktop";
 
@@ -13,41 +13,24 @@ fn xml_escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn launch_agent_file() -> Result<PathBuf> {
-    Ok(home_directory()?
-        .join("Library")
-        .join("LaunchAgents")
-        .join(format!("{BUNDLE_IDENTIFIER}.plist")))
+pub(crate) fn paths() -> Result<(PathBuf, PathBuf)> {
+    let library = home_directory()?.join("Library");
+    Ok((
+        library
+            .join("LaunchAgents")
+            .join(format!("{BUNDLE_IDENTIFIER}.plist")),
+        library
+            .join("Application Support")
+            .join("MeshShare")
+            .join("autostart.sh"),
+    ))
 }
 
-fn wrapper_file() -> Result<PathBuf> {
-    Ok(home_directory()?
-        .join("Library")
-        .join("Application Support")
-        .join("MeshShare")
-        .join("autostart.sh"))
-}
-
-pub(crate) fn enable(executable: &Path) -> Result<()> {
-    let path = launch_agent_file()?;
-    let wrapper = wrapper_file()?;
-    atomic_write(&wrapper, &wrapper_script(executable, &path))?;
-    let wrapper = xml_escape(wrapper.to_str().context("自启动脚本路径不是有效的 UTF-8")?);
-    let contents = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{BUNDLE_IDENTIFIER}</string><key>AssociatedBundleIdentifiers</key><array><string>{BUNDLE_IDENTIFIER}</string></array><key>ProgramArguments</key><array><string>/bin/sh</string><string>{wrapper}</string></array><key>RunAtLoad</key><true/><key>LimitLoadToSessionType</key><string>Aqua</string></dict></plist>\n",
-    );
-    atomic_write(&path, &contents)
-}
-
-pub(crate) fn disable() -> Result<()> {
-    let path = launch_agent_file()?;
-    let wrapper = wrapper_file()?;
-    remove_optional(path)?;
-    remove_optional(wrapper)
-}
-
-pub(crate) fn is_enabled() -> Result<bool> {
-    Ok(launch_agent_file()?.exists() && wrapper_file()?.exists())
+pub(crate) fn entry_contents(script: &str) -> String {
+    let script = xml_escape(script);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{BUNDLE_IDENTIFIER}</string><key>AssociatedBundleIdentifiers</key><array><string>{BUNDLE_IDENTIFIER}</string></array><key>ProgramArguments</key><array><string>/bin/sh</string><string>{script}</string></array><key>RunAtLoad</key><true/><key>LimitLoadToSessionType</key><string>Aqua</string></dict></plist>\n",
+    )
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::Response as AxumResponse;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -288,11 +288,11 @@ pub fn router_with_control(
         )
         .route(
             "/api/v1/mobile/peers/:peer_id/api/v1/transfers/:id/reject",
-            post(proxy_reject_transfer),
+            post(proxy_transfer_action).layer(Extension("reject")),
         )
         .route(
             "/api/v1/mobile/peers/:peer_id/api/v1/transfers/:id/cancel",
-            post(proxy_cancel_transfer),
+            post(proxy_transfer_action).layer(Extension("cancel")),
         )
         .route(
             "/api/v1/mobile/peers/:peer_id/api/v1/transfers/:id/fail",
@@ -300,7 +300,7 @@ pub fn router_with_control(
         )
         .route(
             "/api/v1/mobile/peers/:peer_id/api/v1/transfers/:id/retry",
-            post(proxy_retry_transfer),
+            post(proxy_transfer_action).layer(Extension("retry")),
         )
         .route(
             "/api/v1/mobile/peers/:peer_id/api/v1/transfers/:id/items/:item_id",
@@ -320,15 +320,15 @@ pub fn router_with_control(
         )
         .route(
             "/api/v1/mobile/transfers/:id/accept",
-            post(accept_mobile_transfer),
+            post(mobile_session_action).layer(Extension(TransferStatus::Accepted)),
         )
         .route(
             "/api/v1/mobile/transfers/:id/reject",
-            post(reject_mobile_transfer),
+            post(mobile_session_action).layer(Extension(TransferStatus::Rejected)),
         )
         .route(
             "/api/v1/mobile/transfers/:id/cancel",
-            post(cancel_mobile_transfer),
+            post(mobile_session_action).layer(Extension(TransferStatus::Cancelled)),
         )
         .route(
             "/api/v1/mobile/transfers/:id/fail",
@@ -362,15 +362,7 @@ pub fn router_with_control(
         .route("/api/v1/transfers/:id/accept", post(accept_transfer))
         .route("/api/v1/transfers/:id/status", get(transfer_status))
         .route("/api/v1/transfers/:id/items/:item_id", put(upload_item))
-        .route("/api/v1/outgoing", post(create_outgoing_staging))
-        .route(
-            "/api/v1/outgoing/:id/items/:item_id",
-            put(upload_outgoing_item),
-        )
-        .route("/api/v1/outgoing/paths", post(create_outgoing_paths))
-        .route("/api/v1/outgoing/:id/start", post(start_outgoing_staging))
-        .route("/api/v1/outgoing/:id/cancel", post(cancel_outgoing_staging))
-        .route("/api/v1/outgoing/:id", get(outgoing_prepare_status))
+        .merge(local_outgoing_routes())
         .route(
             "/api/v1/management/mobile/outgoing/paths",
             post(create_managed_mobile_offer),
@@ -712,27 +704,12 @@ async fn proxy_transfer_status(
 }
 
 async fn proxy_transfer_action(
-    peer_id: String,
-    transfer_id: String,
-    action: &str,
-    state: &AppState,
+    AxumPath((peer_id, transfer_id)): AxumPath<(String, String)>,
+    State(state): State<AppState>,
+    Extension(action): Extension<&'static str>,
 ) -> Result<Json<TransferProgress>, ApiError> {
     let peer = ProxyPeer::connected(&state.runtime, &peer_id)?;
     proxy_progress(peer.transfer(Method::POST, &[&transfer_id, action])).await
-}
-
-async fn proxy_reject_transfer(
-    AxumPath((peer_id, transfer_id)): AxumPath<(String, String)>,
-    State(state): State<AppState>,
-) -> Result<Json<TransferProgress>, ApiError> {
-    proxy_transfer_action(peer_id, transfer_id, "reject", &state).await
-}
-
-async fn proxy_cancel_transfer(
-    AxumPath((peer_id, transfer_id)): AxumPath<(String, String)>,
-    State(state): State<AppState>,
-) -> Result<Json<TransferProgress>, ApiError> {
-    proxy_transfer_action(peer_id, transfer_id, "cancel", &state).await
 }
 
 async fn proxy_fail_transfer(
@@ -748,13 +725,6 @@ async fn proxy_fail_transfer(
             .json(&payload),
     )
     .await
-}
-
-async fn proxy_retry_transfer(
-    AxumPath((peer_id, transfer_id)): AxumPath<(String, String)>,
-    State(state): State<AppState>,
-) -> Result<Json<TransferProgress>, ApiError> {
-    proxy_transfer_action(peer_id, transfer_id, "retry", &state).await
 }
 
 async fn proxy_upload_item(
@@ -1137,7 +1107,7 @@ async fn create_mobile_session(
     State(state): State<AppState>,
     Json(payload): Json<MobileSessionCreateRequest>,
 ) -> Result<Json<MobileSession>, ApiError> {
-    cleanup_mobile_staging(&state).await;
+    cleanup_mobile_staging(&state.runtime).await;
     let label = payload
         .label
         .filter(|label| !label.trim().is_empty())
@@ -1154,7 +1124,7 @@ async fn create_mobile_session(
 
 async fn list_mobile_sessions(State(state): State<AppState>) -> Json<Vec<MobileSession>> {
     let sessions = state.runtime.mobile_sessions_snapshot();
-    cleanup_mobile_staging(&state).await;
+    cleanup_mobile_staging(&state.runtime).await;
     Json(sessions)
 }
 
@@ -1169,7 +1139,7 @@ async fn list_mobile_transfers(
             .ok_or_else(|| ApiError::not_found("手机会话已过期"))?;
         state.runtime.touch_mobile_session_transfers(session_id);
     }
-    cleanup_mobile_staging(&state).await;
+    cleanup_mobile_staging(&state.runtime).await;
     Ok(Json(
         state
             .runtime
@@ -1177,25 +1147,20 @@ async fn list_mobile_transfers(
     ))
 }
 
-async fn cleanup_mobile_staging(state: &AppState) {
-    state.runtime.prune_expired_mobile_sessions();
-    for directory in state.runtime.prune_mobile_transfers() {
-        if let Err(error) = fs::remove_dir_all(directory).await {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("清理手机临时目录失败：{error}");
-            }
-        }
+pub(super) async fn cleanup_mobile_staging(runtime: &NodeRuntime) {
+    runtime.prune_expired_mobile_sessions();
+    for directory in runtime.prune_mobile_transfers() {
+        cleanup_mobile_staging_directory(&directory).await;
     }
 }
 
 async fn cleanup_mobile_staging_directory(directory: &Path) {
-    let Ok(metadata) = fs::symlink_metadata(directory).await else {
-        return;
+    let result = match fs::symlink_metadata(directory).await {
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(directory).await,
+        Ok(_) => return,
+        Err(error) => Err(error),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return;
-    }
-    if let Err(error) = fs::remove_dir_all(directory).await {
+    if let Err(error) = result {
         if error.kind() != std::io::ErrorKind::NotFound {
             eprintln!("清理手机临时目录失败：{error}");
         }
@@ -1329,50 +1294,24 @@ async fn create_mobile_transfer(
     Ok(Json(view))
 }
 
-async fn accept_mobile_transfer(
-    AxumPath(id): AxumPath<String>,
-    State(state): State<AppState>,
-    Json(payload): Json<MobileSessionRequest>,
-) -> Result<Json<MobileTransferView>, ApiError> {
-    mobile_session_action(&state, &id, &payload.session_id, TransferStatus::Accepted).await
-}
-
-async fn reject_mobile_transfer(
-    AxumPath(id): AxumPath<String>,
-    State(state): State<AppState>,
-    Json(payload): Json<MobileSessionRequest>,
-) -> Result<Json<MobileTransferView>, ApiError> {
-    mobile_session_action(&state, &id, &payload.session_id, TransferStatus::Rejected).await
-}
-
-async fn cancel_mobile_transfer(
-    AxumPath(id): AxumPath<String>,
-    State(state): State<AppState>,
-    Json(payload): Json<MobileSessionRequest>,
-) -> Result<Json<MobileTransferView>, ApiError> {
-    mobile_session_action(&state, &id, &payload.session_id, TransferStatus::Cancelled).await
-}
-
 async fn mobile_session_action(
-    state: &AppState,
-    transfer_id: &str,
-    session_id: &str,
-    status: TransferStatus,
+    AxumPath(transfer_id): AxumPath<String>,
+    State(state): State<AppState>,
+    Extension(status): Extension<TransferStatus>,
+    Json(MobileSessionRequest { session_id }): Json<MobileSessionRequest>,
 ) -> Result<Json<MobileTransferView>, ApiError> {
     state
         .runtime
-        .touch_mobile_session(session_id)
+        .touch_mobile_session(&session_id)
         .ok_or_else(|| ApiError::not_found("手机会话已过期"))?;
     let (view, cleanup) = state
         .runtime
-        .set_mobile_transfer_status(transfer_id, session_id, status)
+        .set_mobile_transfer_status(&transfer_id, &session_id, status)
         .ok_or_else(|| ApiError::not_found("手机传输不存在"))?;
     if let Some(directory) = cleanup {
         cleanup_mobile_staging_directory(&directory).await;
     }
-    if let Some(sources) = state.runtime.take_managed_mobile_sources(transfer_id) {
-        let state = state.clone();
-        let transfer_id = transfer_id.to_string();
+    if let Some(sources) = state.runtime.take_managed_mobile_sources(&transfer_id) {
         tokio::spawn(async move {
             for source in sources.iter() {
                 let result = stage_managed_mobile_path(&state, &transfer_id, source).await;
@@ -1418,16 +1357,9 @@ async fn fail_mobile_upload(
     id: &str,
     message: String,
 ) -> Option<MobileTransferView> {
-    let view = runtime.fail_mobile_transfer(id, message)?;
-    if view.progress.status == TransferStatus::Failed {
-        let directory = runtime
-            .mobile_transfers
-            .read()
-            .get(id)
-            .map(|record| record.staged_directory.clone());
-        if let Some(directory) = directory {
-            cleanup_mobile_staging_directory(&directory).await;
-        }
+    let (view, directory) = runtime.fail_mobile_transfer(id, message)?;
+    if let Some(directory) = directory {
+        cleanup_mobile_staging_directory(&directory).await;
     }
     Some(view)
 }
@@ -1960,8 +1892,29 @@ async fn transfer_status(
         .ok_or_else(|| ApiError::not_found("传输不存在"))
 }
 
+fn local_outgoing_routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/outgoing", post(create_outgoing_staging))
+        .route(
+            "/api/v1/outgoing/:id/items/:item_id",
+            put(upload_outgoing_item),
+        )
+        .route("/api/v1/outgoing/paths", post(create_outgoing_paths))
+        .route("/api/v1/outgoing/:id/start", post(start_outgoing_staging))
+        .route("/api/v1/outgoing/:id/cancel", post(cancel_outgoing_staging))
+        .route("/api/v1/outgoing/:id", get(outgoing_prepare_status))
+        .route_layer(from_fn(require_loopback))
+}
+
 fn is_loopback_request(connect_info: Option<&ConnectInfo<SocketAddr>>) -> bool {
     connect_info.is_some_and(|ConnectInfo(address)| address.ip().is_loopback())
+}
+
+async fn require_loopback(request: axum::extract::Request, next: Next) -> Response {
+    if !is_loopback_request(request.extensions().get::<ConnectInfo<SocketAddr>>()) {
+        return ApiError::forbidden("暂存接口只允许本机调用").into_response();
+    }
+    next.run(request).await
 }
 
 /// 运行时在后台准备清单时复用与 HTTP 建单一致的清单校验。
@@ -1972,12 +1925,8 @@ pub(crate) fn validate_outgoing_offer(offer: &TransferOffer) -> Result<(), Strin
 /// 桌面端按原路径直传：节点后台枚举、算摘要后自己发送清单，不再复制源文件。
 async fn create_outgoing_paths(
     State(state): State<AppState>,
-    connect_info: Option<ConnectInfo<SocketAddr>>,
     Json(payload): Json<OutgoingPathRequest>,
 ) -> Result<Json<OutgoingPrepareView>, ApiError> {
-    if !is_loopback_request(connect_info.as_ref()) {
-        return Err(ApiError::forbidden("暂存接口只允许本机调用"));
-    }
     start_outgoing_paths(state, payload).await
 }
 
@@ -2086,11 +2035,7 @@ async fn cancel_managed_outgoing_prepare(
 async fn outgoing_prepare_status(
     AxumPath(transfer_id): AxumPath<String>,
     State(state): State<AppState>,
-    connect_info: Option<ConnectInfo<SocketAddr>>,
 ) -> Result<Json<OutgoingPrepareView>, ApiError> {
-    if !is_loopback_request(connect_info.as_ref()) {
-        return Err(ApiError::forbidden("暂存接口只允许本机调用"));
-    }
     prepare_view(&state, &transfer_id)
 }
 
@@ -2113,12 +2058,8 @@ fn cancel_prepare(state: &AppState, transfer_id: String) -> Json<OutgoingStaging
 /// 原生界面把待发送文件交给本机节点，此后的上传不再依赖页面状态。
 async fn create_outgoing_staging(
     State(state): State<AppState>,
-    connect_info: Option<ConnectInfo<SocketAddr>>,
     Json(mut offer): Json<TransferOffer>,
 ) -> Result<Json<OutgoingStagingView>, ApiError> {
-    if !is_loopback_request(connect_info.as_ref()) {
-        return Err(ApiError::forbidden("暂存接口只允许本机调用"));
-    }
     validate_offer(&offer, false)?;
     if offer.source_node_id != state.runtime.node_id() {
         return Err(ApiError::bad_request("暂存来源必须是本机节点"));
@@ -2148,12 +2089,8 @@ async fn create_outgoing_staging(
 async fn upload_outgoing_item(
     AxumPath((transfer_id, item_id)): AxumPath<(String, String)>,
     State(state): State<AppState>,
-    connect_info: Option<ConnectInfo<SocketAddr>>,
     body: Body,
 ) -> Result<Json<OutgoingStagingView>, ApiError> {
-    if !is_loopback_request(connect_info.as_ref()) {
-        return Err(ApiError::forbidden("暂存接口只允许本机调用"));
-    }
     let _item_lock = TransferItemLock::new(&state.runtime, &transfer_id, &item_id)?;
     let (item, target) = state
         .runtime
@@ -2200,11 +2137,7 @@ async fn upload_outgoing_item(
 async fn start_outgoing_staging(
     AxumPath(transfer_id): AxumPath<String>,
     State(state): State<AppState>,
-    connect_info: Option<ConnectInfo<SocketAddr>>,
 ) -> Result<Json<TransferProgress>, ApiError> {
-    if !is_loopback_request(connect_info.as_ref()) {
-        return Err(ApiError::forbidden("暂存接口只允许本机调用"));
-    }
     let (progress, created) = state
         .runtime
         .start_staged_transfer(&transfer_id)
@@ -2224,11 +2157,7 @@ async fn start_outgoing_staging(
 async fn cancel_outgoing_staging(
     AxumPath(transfer_id): AxumPath<String>,
     State(state): State<AppState>,
-    connect_info: Option<ConnectInfo<SocketAddr>>,
 ) -> Result<Json<OutgoingStagingCancelled>, ApiError> {
-    if !is_loopback_request(connect_info.as_ref()) {
-        return Err(ApiError::forbidden("暂存接口只允许本机调用"));
-    }
     state
         .runtime
         .cancel_unstarted_staging(&transfer_id)

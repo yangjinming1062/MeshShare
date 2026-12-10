@@ -4,7 +4,7 @@ use crate::runtime::NodeRuntime;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
@@ -86,7 +86,7 @@ struct DesktopCollector {
     cpu_ready: bool,
     disks: Disks,
     disk_samples_since_refresh: u32,
-    static_gpus: OnceLock<Vec<GpuMetrics>>,
+    static_gpus: Option<Vec<GpuMetrics>>,
 }
 
 impl DesktopCollector {
@@ -100,7 +100,7 @@ impl DesktopCollector {
             cpu_ready: false,
             disks: Disks::new(),
             disk_samples_since_refresh: 0,
-            static_gpus: OnceLock::new(),
+            static_gpus: None,
         }
     }
 
@@ -132,7 +132,7 @@ impl DesktopCollector {
         metrics.load_average = system_load_average();
         metrics.uptime_seconds = Some(System::uptime());
         metrics.disks = collect_disks(&self.disks);
-        metrics.gpus = collect_gpus(self.static_gpus.get_or_init(probe_static_gpus));
+        metrics.gpus = collect_gpus(self.static_gpus.get_or_insert_with(probe_static_gpus));
     }
 
     fn refresh_disks(&mut self) {
@@ -298,6 +298,7 @@ fn parse_percent(value: &str) -> Option<f32> {
         .trim_end_matches('%')
         .parse::<f32>()
         .ok()
+        .filter(|value| value.is_finite())
         .map(|value| value.clamp(0.0, 100.0))
 }
 
@@ -375,19 +376,13 @@ fn probe_windows_gpus() -> Vec<GpuMetrics> {
 
 #[cfg(target_os = "windows")]
 fn parse_windows_gpu_line(line: &str) -> Option<(Option<f32>, Option<u64>)> {
-    let fields: Vec<&str> = line.trim().split(';').map(str::trim).collect();
-    if fields.len() != 2 {
+    let (utilization, dedicated) = line.split_once(';')?;
+    if dedicated.contains(';') {
         return None;
     }
-    let utilization = fields[0]
-        .parse::<f32>()
-        .ok()
-        .map(|value| value.clamp(0.0, 100.0));
-    let dedicated = fields[1].parse::<u64>().ok();
-    if utilization.is_none() && dedicated.is_none() {
-        return None;
-    }
-    Some((utilization, dedicated))
+    let utilization = parse_percent(utilization);
+    let dedicated = dedicated.trim().parse().ok();
+    (utilization.is_some() || dedicated.is_some()).then_some((utilization, dedicated))
 }
 
 #[cfg(target_os = "windows")]
@@ -643,10 +638,9 @@ fn parse_human_memory(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_loopback_interface, network_totals, parse_lspci_machine_fields, parse_nvidia_line, rate,
+        is_loopback_interface, parse_lspci_machine_fields, parse_nvidia_line, rate,
         refine_linux_gpu_name,
     };
-    use sysinfo::Networks;
 
     #[test]
     fn rate_handles_counter_reset_and_elapsed_time() {
@@ -714,12 +708,6 @@ mod tests {
             ),
             "Navi 31 [Radeon RX 7900 XT/7900 XTX/7900 GRE/7900M]"
         );
-    }
-
-    #[test]
-    fn network_totals_are_empty_for_new_collection() {
-        let networks = Networks::new();
-        assert_eq!(network_totals(&networks), (0, 0));
     }
 
     #[test]

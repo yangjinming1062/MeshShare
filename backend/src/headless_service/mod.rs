@@ -38,18 +38,12 @@ pub(crate) struct Coordinator {
 
 impl Coordinator {
     pub fn start(runtime: Arc<NodeRuntime>) -> Arc<Self> {
-        let status = UpdateStatus {
-            state: if runtime.update_settings().0 == UpdateFrequency::Disabled {
-                UpdateState::Disabled
-            } else {
-                UpdateState::Idle
-            },
-            current_version: runtime.node_info().version,
-            available_version: None,
-            downloaded_bytes: 0,
-            content_length: None,
-            error: None,
+        let state = if runtime.update_settings().0 == UpdateFrequency::Disabled {
+            UpdateState::Disabled
+        } else {
+            UpdateState::Idle
         };
+        let status = UpdateStatus::new(runtime.node_info().version, state);
         let service = Arc::new(Self {
             runtime,
             status: Mutex::new(status),
@@ -153,12 +147,9 @@ impl Coordinator {
     }
 
     fn mark(&self, state: UpdateState, version: Option<&Version>, error: Option<String>) {
-        let mut status = self.status.lock();
-        status.state = state;
-        status.available_version = version.map(ToString::to_string);
-        status.error = error;
-        status.downloaded_bytes = 0;
-        status.content_length = None;
+        self.status
+            .lock()
+            .mark(state, version.map(ToString::to_string), error);
     }
 
     async fn schedule(self: Arc<Self>) {
@@ -225,18 +216,14 @@ impl Coordinator {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(300))
             .build()?;
+        let endpoint = release::endpoint()?;
         let manifest = tokio::time::timeout(
             Duration::from_secs(25),
-            release::download(
-                &client,
-                &release::endpoint()?,
-                release::MAX_MANIFEST,
-                |_, _| {},
-            ),
+            release::download(&client, &endpoint, release::MAX_MANIFEST, |_, _| {}),
         )
         .await??;
         let current = Version::parse(&self.status.lock().current_version)?;
-        let Some((version, asset)) = release::candidate(&manifest, &current)? else {
+        let Some((version, asset)) = release::candidate(&manifest, &current, &endpoint)? else {
             self.runtime
                 .set_update_check_state(Some(now_millis()), None)?;
             self.mark(UpdateState::UpToDate, None, None);

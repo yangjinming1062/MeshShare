@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 const LOG_LIMIT: usize = 256 * 1024;
 
-#[derive(Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunRequest {
     pub(crate) job_id: Uuid,
@@ -25,9 +25,10 @@ pub(crate) struct RunRequest {
     pub(crate) task: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum JobState {
+    #[default]
     Running,
     Succeeded,
     Failed,
@@ -40,33 +41,31 @@ pub(crate) struct JobView {
     pub(crate) job_id: Uuid,
     task: String,
     revision: String,
-    state: JobState,
-    exit_code: Option<i32>,
-    error: Option<String>,
     stdout: String,
     stderr: String,
     stdout_truncated: bool,
     stderr_truncated: bool,
-    artifacts: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    artifact_errors: BTreeMap<String, String>,
+    #[serde(flatten)]
+    status: JobStatus,
 }
 
 impl JobView {
     pub(crate) fn running(&self) -> bool {
-        self.state == JobState::Running
+        self.status.state == JobState::Running
     }
 
     pub(crate) fn succeeded(&self) -> bool {
-        self.state == JobState::Succeeded
+        self.status.state == JobState::Succeeded
     }
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct JobStatus {
     state: JobState,
     exit_code: Option<i32>,
     error: Option<String>,
     artifacts: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     artifact_errors: BTreeMap<String, String>,
 }
 
@@ -92,9 +91,7 @@ impl Log {
 }
 
 pub(crate) struct Job {
-    pub(crate) id: Uuid,
-    name: String,
-    revision: String,
+    request: RunRequest,
     task: Task,
     artifact_root: OnceLock<Dir>,
     directory: tempfile::TempDir,
@@ -112,27 +109,23 @@ impl Job {
         cancel: CancellationToken,
     ) -> Self {
         Self {
-            id: request.job_id,
-            name: request.task,
-            revision: request.revision,
+            request,
             task,
             artifact_root: OnceLock::new(),
             directory,
             cancel,
-            status: Mutex::new(JobStatus {
-                state: JobState::Running,
-                exit_code: None,
-                error: None,
-                artifacts: BTreeMap::new(),
-                artifact_errors: BTreeMap::new(),
-            }),
+            status: Mutex::default(),
             stdout: Mutex::default(),
             stderr: Mutex::default(),
         }
     }
 
+    pub(crate) fn id(&self) -> Uuid {
+        self.request.job_id
+    }
+
     pub(crate) fn matches(&self, request: &RunRequest) -> bool {
-        self.name == request.task && self.revision == request.revision
+        self.request == *request
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -140,22 +133,18 @@ impl Job {
     }
 
     pub(crate) fn view(&self) -> JobView {
-        let status = self.status.lock();
+        let status = self.status.lock().clone();
         let stdout = self.stdout.lock();
         let stderr = self.stderr.lock();
         JobView {
-            job_id: self.id,
-            task: self.name.clone(),
-            revision: self.revision.clone(),
-            state: status.state,
-            exit_code: status.exit_code,
-            error: status.error.clone(),
+            job_id: self.id(),
+            task: self.request.task.clone(),
+            revision: self.request.revision.clone(),
             stdout: stdout.text(),
             stderr: stderr.text(),
             stdout_truncated: stdout.truncated,
             stderr_truncated: stderr.truncated,
-            artifacts: status.artifacts.clone(),
-            artifact_errors: status.artifact_errors.clone(),
+            status,
         }
     }
 
@@ -209,21 +198,19 @@ impl Job {
                 execution.await
             }
         };
-        let mut artifacts = BTreeMap::new();
-        let mut artifact_errors = BTreeMap::new();
+        let mut status = JobStatus::default();
         for (name, relative) in &self.task.artifacts {
             match self.open_artifact(relative) {
                 Ok((_, size)) => {
-                    artifacts.insert(name.clone(), size);
+                    status.artifacts.insert(name.clone(), size);
                 }
                 Err(error) => {
-                    artifact_errors.insert(name.clone(), format!("{error:#}"));
+                    status
+                        .artifact_errors
+                        .insert(name.clone(), format!("{error:#}"));
                 }
             }
         }
-        let mut status = self.status.lock();
-        status.artifacts = artifacts;
-        status.artifact_errors = artifact_errors;
         status.state = if timed_out {
             JobState::TimedOut
         } else if self.cancel.is_cancelled() {
@@ -249,6 +236,7 @@ impl Job {
             }
             Err(_) => {}
         }
+        *self.status.lock() = status;
     }
 
     async fn execute_inner(
@@ -281,9 +269,9 @@ impl Job {
             .spawn()
             .context("无法启动目标机任务")?;
         #[cfg(unix)]
-        let process_group = ProcessGroup(child.id().context("无法获取任务进程号")? as libc::pid_t);
+        let process_tree = ProcessGroup(child.id().context("无法获取任务进程号")? as libc::pid_t);
         #[cfg(windows)]
-        let process_job = {
+        let process_tree = {
             use tokio::io::AsyncWriteExt;
             let job = crate::windows::process::kill_on_close_job(
                 child.raw_handle().context("无法获取任务进程句柄")?,
@@ -308,7 +296,7 @@ impl Job {
         let mut readers_active = true;
         let result = {
             #[cfg(unix)]
-            let exit = process_group.wait_for_leader_exit();
+            let exit = process_tree.wait_for_leader_exit();
             #[cfg(windows)]
             let exit = async { child.wait().await.map(|_| ()) };
             tokio::pin!(exit);
@@ -326,10 +314,7 @@ impl Job {
                 }
             }
         };
-        #[cfg(unix)]
-        drop(process_group);
-        #[cfg(windows)]
-        drop(process_job);
+        drop(process_tree);
         if self.cancel.is_cancelled() || result.is_err() {
             let _ = child.start_kill();
         }

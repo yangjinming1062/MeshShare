@@ -188,8 +188,7 @@ where
                 if matches!(&message, WireMessage::Pong { .. }) {
                     last_pong = tokio::time::Instant::now();
                 }
-                let hello = matches!(&message, WireMessage::Hello { .. });
-                if handle_wire_message(message, runtime, Some(peer_id)).await.is_none() && hello {
+                if !handle_wire_message(message, runtime, peer_id).await {
                     break;
                 }
                 continue;
@@ -275,50 +274,37 @@ pub(crate) async fn sync_peer_state(runtime: &Arc<NodeRuntime>, node_id: &str) {
 pub(crate) async fn handle_wire_message(
     message: WireMessage,
     runtime: &Arc<NodeRuntime>,
-    current_peer: Option<&str>,
-) -> Option<String> {
-    if let Some(peer_id) = current_peer {
-        runtime.touch_peer(peer_id);
-    }
+    peer_id: &str,
+) -> bool {
+    runtime.touch_peer(peer_id);
     match message {
         WireMessage::Hello { node } => {
-            if current_peer.map_or_else(
-                || runtime.has_peer_channel(&node.node_id),
-                |peer_id| peer_id != node.node_id,
-            ) {
-                return None;
+            if peer_id != node.node_id {
+                return false;
             }
-            let peer = peer_from_hello(node, runtime, None)?;
-            let node_id = peer.node_id.clone();
+            let Some(peer) = peer_from_hello(node, runtime, None) else {
+                return false;
+            };
             runtime.set_peer(peer);
-            Some(node_id)
         }
         WireMessage::Ping { at_ms } => {
-            if let Some(peer_id) = current_peer {
-                let _ = runtime.send_to_peer(peer_id, WireMessage::Pong { at_ms });
-            }
-            current_peer.map(str::to_string)
+            runtime.send_to_peer(peer_id, WireMessage::Pong { at_ms });
         }
         WireMessage::Pong { .. }
         | WireMessage::ClipboardChanged { .. }
-        | WireMessage::TransferHistoryDeleted { .. } => current_peer.map(str::to_string),
+        | WireMessage::TransferHistoryDeleted { .. } => {}
         WireMessage::ClipboardUpdate { event } => {
-            let peer_id = current_peer?;
             receive_clipboard(runtime, peer_id, event.into_snapshot(String::new())).await;
-            Some(peer_id.to_string())
         }
         WireMessage::ClipboardSnapshot { snapshot } => {
-            let peer_id = current_peer?;
             receive_clipboard(runtime, peer_id, snapshot).await;
-            Some(peer_id.to_string())
         }
         WireMessage::TransferOffer { offer } => {
-            let peer_id = current_peer?;
             if offer.source_node_id != peer_id
                 || offer.target_node_id != runtime.node_id()
                 || validate_offer(&offer, true).is_err()
             {
-                return Some(peer_id.to_string());
+                return true;
             }
             if let Ok((progress, _)) = runtime.receive_offer(offer) {
                 let _ = runtime
@@ -330,7 +316,6 @@ pub(crate) async fn handle_wire_message(
                     )
                     .await;
             }
-            Some(peer_id.to_string())
         }
         WireMessage::TransferAction {
             transfer_id,
@@ -342,25 +327,14 @@ pub(crate) async fn handle_wire_message(
                 .as_ref()
                 .is_some_and(|value| value.len() > MAX_WIRE_ERROR_LENGTH)
             {
-                return current_peer.map(str::to_string);
+                return true;
             }
-            apply_transfer_action(
-                runtime,
-                current_peer?,
-                &transfer_id,
-                action,
-                reason,
-                retry_count,
-            );
-            current_peer.map(str::to_string)
+            apply_transfer_action(runtime, peer_id, &transfer_id, action, reason, retry_count);
         }
         WireMessage::TransferProgress { progress } => {
-            let peer = current_peer?;
-            runtime.apply_peer_progress(peer, progress, None);
-            Some(peer.to_string())
+            runtime.apply_peer_progress(peer_id, progress, None);
         }
         WireMessage::TransferHistoryDelete { entries } => {
-            let peer_id = current_peer?;
             if valid_history_deletions(&entries) {
                 match runtime.forget_transfer_history_from_peer(peer_id, &entries) {
                     Ok((removed, confirmed)) => {
@@ -382,19 +356,15 @@ pub(crate) async fn handle_wire_message(
                     Err(error) => eprintln!("保存对端传输历史删除失败：{error}"),
                 }
             }
-            Some(peer_id.to_string())
         }
         WireMessage::TransferHistoryDeleteAck { entries } => {
-            let peer_id = current_peer?;
             if valid_history_deletions(&entries) {
                 if let Err(error) = runtime.confirm_history_deletions(peer_id, &entries) {
                     eprintln!("确认传输历史删除失败：{error}");
                 }
             }
-            Some(peer_id.to_string())
         }
         WireMessage::MetricsUpdate { metrics } => {
-            let peer_id = current_peer?;
             if validate_metrics(&metrics)
                 && (runtime.peer_supports(peer_id, METRICS_SYSTEM_CAPABILITY)
                     || runtime.peer_supports(peer_id, METRICS_NETWORK_CAPABILITY))
@@ -402,9 +372,9 @@ pub(crate) async fn handle_wire_message(
             {
                 runtime.publish_event(WireMessage::MetricsUpdate { metrics });
             }
-            Some(peer_id.to_string())
         }
     }
+    true
 }
 
 async fn receive_clipboard(runtime: &Arc<NodeRuntime>, peer_id: &str, snapshot: ClipboardSnapshot) {

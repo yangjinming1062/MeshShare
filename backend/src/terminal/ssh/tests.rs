@@ -39,7 +39,6 @@ async fn wait_for_peer(node: &NodeRuntime, peer: &NodeRuntime, offers_host: bool
 
 async fn connect_nodes(dialer: &Arc<NodeRuntime>, other: &Arc<NodeRuntime>, address: SocketAddr) {
     crate::discovery::queue_peer_connection(
-        &tokio::runtime::Handle::current(),
         dialer,
         &other.node_id(),
         PeerEndpointSource::Mdns,

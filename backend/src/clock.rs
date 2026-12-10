@@ -11,63 +11,40 @@ pub fn now_millis() -> i64 {
 
 pub struct LogicalClock {
     node_id: String,
-    state: Mutex<ClockState>,
-}
-
-#[derive(Debug, Default)]
-struct ClockState {
-    last_physical_ms: i64,
-    last_logical: u64,
+    state: Mutex<(i64, u64)>,
 }
 
 impl LogicalClock {
     pub fn new(node_id: String) -> Self {
         Self {
             node_id,
-            state: Mutex::new(ClockState::default()),
+            state: Mutex::default(),
         }
     }
 
     pub fn tick(&self) -> Hlc {
         let mut state = self.state.lock();
-        let wall_clock = now_millis();
-        let physical = wall_clock.max(state.last_physical_ms);
-        let logical = if physical > state.last_physical_ms {
-            0
-        } else {
-            state.last_logical.saturating_add(1)
-        };
-        state.last_physical_ms = physical;
-        state.last_logical = logical;
+        advance(&mut state);
         Hlc {
-            physical_ms: physical,
-            logical,
+            physical_ms: state.0,
+            logical: state.1,
             node_id: self.node_id.clone(),
         }
     }
 
-    pub fn observe(&self, remote: &Hlc) -> Hlc {
+    pub fn observe(&self, remote: &Hlc) {
         let mut state = self.state.lock();
-        let wall_clock = now_millis();
-        let physical = wall_clock
-            .max(state.last_physical_ms)
-            .max(remote.physical_ms);
-        let logical = if physical == state.last_physical_ms && physical == remote.physical_ms {
-            state.last_logical.max(remote.logical).saturating_add(1)
-        } else if physical == state.last_physical_ms {
-            state.last_logical.saturating_add(1)
-        } else if physical == remote.physical_ms {
-            remote.logical.saturating_add(1)
-        } else {
-            0
-        };
-        state.last_physical_ms = physical;
-        state.last_logical = logical;
-        Hlc {
-            physical_ms: physical,
-            logical,
-            node_id: self.node_id.clone(),
-        }
+        *state = (*state).max((remote.physical_ms, remote.logical));
+        advance(&mut state);
+    }
+}
+
+fn advance((physical_ms, logical): &mut (i64, u64)) {
+    let now = now_millis();
+    if now > *physical_ms {
+        (*physical_ms, *logical) = (now, 0);
+    } else {
+        *logical = logical.saturating_add(1);
     }
 }
 
@@ -84,29 +61,20 @@ mod tests {
     }
 
     #[test]
-    fn observing_remote_clock_moves_local_clock_forward() {
+    fn ticks_follow_remote_clock_until_wall_clock_catches_up() {
         let clock = LogicalClock::new("node-a".to_string());
         let remote = Hlc {
             physical_ms: now_millis() + 10_000,
             logical: 9,
             node_id: "node-b".to_string(),
         };
-        let local = clock.observe(&remote);
-        assert!(local.compare(&remote).is_gt());
-        assert_eq!(local.node_id, "node-a");
-    }
+        clock.observe(&remote);
+        let first = clock.tick();
+        assert_eq!(first.node_id, "node-a");
+        assert_eq!(first.physical_ms, remote.physical_ms);
+        assert!(first.compare(&remote).is_gt());
 
-    #[test]
-    fn tick_keeps_remote_physical_time_until_wall_clock_catches_up() {
-        let clock = LogicalClock::new("node-a".to_string());
-        let remote = Hlc {
-            physical_ms: now_millis() + 10_000,
-            logical: 9,
-            node_id: "node-b".to_string(),
-        };
-        let observed = clock.observe(&remote);
-        let next = clock.tick();
-        assert!(next.physical_ms >= observed.physical_ms);
-        assert!(next.compare(&observed).is_gt());
+        clock.observe(&remote);
+        assert!(clock.tick().compare(&first).is_gt());
     }
 }

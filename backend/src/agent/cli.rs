@@ -50,12 +50,6 @@ struct Options {
     data_dir: Option<PathBuf>,
 }
 
-#[derive(Serialize)]
-struct Devices {
-    local: NodeInfo,
-    peers: Vec<PeerInfo>,
-}
-
 struct LocalNode {
     client: Client,
     base: String,
@@ -90,19 +84,10 @@ impl LocalNode {
         Ok(Self { client, base, info })
     }
 
-    async fn peers(&self) -> Result<Vec<PeerInfo>> {
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         request_json(
             self.client
-                .get(format!("{}/api/v1/peers", self.base))
-                .header(TARGET_HEADER, &self.info.node_id),
-        )
-        .await
-    }
-
-    async fn https_port(&self) -> Result<u16> {
-        request_json(
-            self.client
-                .get(format!("{}{LOCAL_HTTPS}", self.base))
+                .get(format!("{}{path}", self.base))
                 .header(TARGET_HEADER, &self.info.node_id),
         )
         .await
@@ -127,7 +112,7 @@ impl Remote {
             .build()?;
         let mut addresses = Vec::new();
         if local.info.node_id == invite.node_id {
-            if let Ok(port) = local.https_port().await {
+            if let Ok(port) = local.get::<u16>(LOCAL_HTTPS).await {
                 addresses.push(format!("https://127.0.0.1:{port}"));
             }
             addresses.extend(
@@ -140,7 +125,7 @@ impl Remote {
         } else {
             addresses.extend(
                 local
-                    .peers()
+                    .get::<Vec<PeerInfo>>("/api/v1/peers")
                     .await?
                     .into_iter()
                     .filter(|peer| peer.online && peer.node_id == invite.node_id)
@@ -300,10 +285,8 @@ pub async fn run_cli(arguments: Vec<OsString>) -> Result<()> {
         "devices" => {
             end(&mut args)?;
             let local = LocalNode::find(options.port).await?;
-            json(&Devices {
-                peers: local.peers().await?,
-                local: local.info,
-            })?;
+            let peers: Vec<PeerInfo> = local.get("/api/v1/peers").await?;
+            json(&serde_json::json!({ "local": local.info, "peers": peers }))?;
         }
         "skill" => {
             end(&mut args)?;

@@ -1,6 +1,6 @@
-use crate::autostart::{atomic_write, home_directory, remove_optional, wrapper_script, APP_NAME};
+use crate::autostart::{home_directory, APP_NAME};
 use anyhow::Result;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn config_directory() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("XDG_CONFIG_HOME")
@@ -12,19 +12,17 @@ fn config_directory() -> Result<PathBuf> {
     Ok(home_directory()?.join(".config"))
 }
 
-fn desktop_file() -> Result<PathBuf> {
-    Ok(config_directory()?
-        .join("autostart")
-        .join(format!("{APP_NAME}.desktop")))
+pub(crate) fn paths() -> Result<(PathBuf, PathBuf)> {
+    let config = config_directory()?;
+    Ok((
+        config.join("autostart").join(format!("{APP_NAME}.desktop")),
+        config.join(APP_NAME).join("autostart.sh"),
+    ))
 }
 
-fn wrapper_file() -> Result<PathBuf> {
-    Ok(config_directory()?.join(APP_NAME).join("autostart.sh"))
-}
-
-fn desktop_exec_argument(path: &Path) -> String {
+fn desktop_exec_argument(path: &str) -> String {
     let mut escaped = String::from("\"");
-    for character in path.to_string_lossy().chars() {
+    for character in path.chars() {
         if matches!(character, '\\' | '"' | '`' | '$') {
             escaped.push('\\');
         }
@@ -34,38 +32,21 @@ fn desktop_exec_argument(path: &Path) -> String {
     escaped
 }
 
-pub(crate) fn enable(executable: &Path) -> Result<()> {
-    let path = desktop_file()?;
-    let wrapper = wrapper_file()?;
-    atomic_write(&wrapper, &wrapper_script(executable, &path))?;
-    let wrapper = desktop_exec_argument(&wrapper);
-    let contents = format!(
-        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={APP_NAME}\nComment={APP_NAME} startup\nExec=/bin/sh {wrapper}\nStartupNotify=false\nTerminal=false\n",
-    );
-    atomic_write(&path, &contents)
-}
-
-pub(crate) fn disable() -> Result<()> {
-    let path = desktop_file()?;
-    let wrapper = wrapper_file()?;
-    remove_optional(path)?;
-    remove_optional(wrapper)
-}
-
-pub(crate) fn is_enabled() -> Result<bool> {
-    // 主配置与 wrapper 缺一不可：wrapper 被清掉后登录不会真正启动。
-    Ok(desktop_file()?.exists() && wrapper_file()?.exists())
+pub(crate) fn entry_contents(script: &str) -> String {
+    let script = desktop_exec_argument(script);
+    format!(
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={APP_NAME}\nComment={APP_NAME} startup\nExec=/bin/sh {script}\nStartupNotify=false\nTerminal=false\n",
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::desktop_exec_argument;
-    use std::path::Path;
 
     #[test]
     fn desktop_exec_quotes_spaces_and_shell_characters() {
         assert_eq!(
-            desktop_exec_argument(Path::new("/Applications/Mesh Share/$app")),
+            desktop_exec_argument("/Applications/Mesh Share/$app"),
             "\"/Applications/Mesh Share/\\$app\""
         );
     }

@@ -1,5 +1,6 @@
 use super::*;
-use reqwest::{Client, Method, RequestBuilder};
+use reqwest::{Client, Method, RequestBuilder, Response};
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -39,21 +40,16 @@ impl Fixture {
             }),
         )
         .unwrap();
-        let certificate =
-            crate::mobile_tls::ensure(directory.path(), &[std::net::Ipv4Addr::LOCALHOST]).unwrap();
-        let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(
-            certificate.server_certificate_path,
-            certificate.server_key_path,
-        )
-        .await
-        .unwrap();
+        let ca = crate::mobile_tls::MobileCa::load(directory.path()).unwrap();
+        let (certificate, key) = ca.issue(&[std::net::Ipv4Addr::LOCALHOST]).unwrap();
+        let config = axum_server::tls_rustls::RustlsConfig::from_pem(certificate, key)
+            .await
+            .unwrap();
         let client = crate::runtime::node_http_client()
             .tls_built_in_root_certs(false)
             .add_root_certificate(
-                reqwest::Certificate::from_pem(
-                    &std::fs::read(certificate.ca_certificate_path).unwrap(),
-                )
-                .unwrap(),
+                reqwest::Certificate::from_pem(&std::fs::read(ca.certificate_path).unwrap())
+                    .unwrap(),
             )
             .timeout(std::time::Duration::from_secs(5))
             .build()
@@ -107,6 +103,28 @@ impl Fixture {
             .join("agent")
             .join(self.id.to_string())
     }
+
+    async fn plan(&self, manifest: &Value) -> SyncPlan {
+        response_json(self.request(Method::POST, "/sync").json(manifest)).await
+    }
+
+    fn upload(&self, revision: &str, bytes: Vec<u8>) -> RequestBuilder {
+        self.request(Method::PUT, &format!("/sync/{revision}"))
+            .body(bytes)
+    }
+
+    fn commit(&self, revision: &str) -> RequestBuilder {
+        self.request(Method::POST, &format!("/sync/{revision}"))
+    }
+
+    async fn sync(&self, revision: &str, contents: &[u8]) {
+        assert_status(
+            self.upload(revision, frame(contents)),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        assert_status(self.commit(revision), StatusCode::OK).await;
+    }
 }
 
 impl Drop for Fixture {
@@ -115,6 +133,30 @@ impl Drop for Fixture {
             server.abort();
         }
     }
+}
+
+async fn send(request: RequestBuilder) -> Response {
+    request.send().await.unwrap()
+}
+
+async fn assert_status(request: RequestBuilder, expected: StatusCode) {
+    let response = send(request).await;
+    assert_eq!(
+        response.status(),
+        expected,
+        "{}",
+        response.text().await.unwrap()
+    );
+}
+
+async fn response_json<T: DeserializeOwned>(request: RequestBuilder) -> T {
+    send(request)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -155,44 +197,34 @@ fn project() -> Value {
 #[tokio::test]
 async fn workspace_requires_tls_target_and_its_own_grant() {
     let fixture = Fixture::new().await;
-    let response = fixture
+    let clear = fixture
         .client
         .get(fixture.url(&fixture.clear, ""))
         .header(crate::model::TARGET_HEADER, fixture.node.node_id())
-        .bearer_auth(&fixture.token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let response = fixture
+        .bearer_auth(&fixture.token);
+    let browser = fixture
         .request(Method::GET, "")
-        .header(header::ORIGIN, "http://localhost")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let response = fixture
+        .header(header::ORIGIN, "http://localhost");
+    let no_target = fixture
         .client
         .get(fixture.url(&fixture.secure, ""))
-        .bearer_auth(&fixture.token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
-    let response = fixture
+        .bearer_auth(&fixture.token);
+    let wrong_grant = fixture
         .client
         .get(fixture.url(&fixture.secure, ""))
         .header(crate::model::TARGET_HEADER, fixture.node.node_id())
-        .bearer_auth("b".repeat(43))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let response = fixture.request(Method::GET, "").send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .bearer_auth("b".repeat(43));
+    for (request, status) in [
+        (clear, StatusCode::FORBIDDEN),
+        (browser, StatusCode::FORBIDDEN),
+        (no_target, StatusCode::MISDIRECTED_REQUEST),
+        (wrong_grant, StatusCode::UNAUTHORIZED),
+        (fixture.request(Method::GET, ""), StatusCode::OK),
+    ] {
+        assert_status(request, status).await;
+    }
     std::fs::remove_file(fixture.workspace().join("grant.json")).unwrap();
-    let response = fixture.request(Method::GET, "").send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_status(fixture.request(Method::GET, ""), StatusCode::UNAUTHORIZED).await;
 }
 
 #[tokio::test]
@@ -206,104 +238,47 @@ async fn sync_is_resumable_and_commits_only_verified_portable_paths() {
         vec![item("Game/first.txt", body), item("game/second.txt", body)],
         vec![item("game", body), item("game/file.txt", body)],
     ] {
-        let response = fixture
-            .request(Method::POST, "/sync")
-            .json(&json!({ "files": paths }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_status(
+            fixture
+                .request(Method::POST, "/sync")
+                .json(&json!({ "files": paths })),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
     }
 
     let manifest = json!({ "files": [item("first.txt", body)] });
-    let plan: SyncPlan = fixture
-        .request(Method::POST, "/sync")
-        .json(&manifest)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let plan = fixture.plan(&manifest).await;
     assert_eq!(plan.missing.as_slice(), std::slice::from_ref(&digest));
-    let revision_route = format!("/sync/{}", plan.revision);
-    let response = fixture
-        .request(Method::POST, &revision_route)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_status(fixture.commit(&plan.revision), StatusCode::CONFLICT).await;
     assert!(!fixture.workspace().join("current.json").exists());
-
-    let response = fixture
-        .request(Method::PUT, &revision_route)
-        .body([digest.as_bytes(), b"wrong bytes"].concat())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let response = fixture
-        .request(Method::PUT, &revision_route)
-        .body(frame(body))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let same: SyncPlan = fixture
-        .request(Method::POST, "/sync")
-        .json(&manifest)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    assert_status(
+        fixture.upload(&plan.revision, [digest.as_bytes(), b"wrong bytes"].concat()),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_status(
+        fixture.upload(&plan.revision, frame(body)),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let same = fixture.plan(&manifest).await;
     assert_eq!(plan.revision, same.revision);
     assert!(same.missing.is_empty());
-    assert_eq!(
-        fixture
-            .request(Method::POST, &revision_route)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    assert_status(fixture.commit(&plan.revision), StatusCode::OK).await;
 
-    let renamed: SyncPlan = fixture
-        .request(Method::POST, "/sync")
-        .json(&json!({ "files": [item("renamed.txt", body)] }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let renamed = fixture
+        .plan(&json!({ "files": [item("renamed.txt", body)] }))
+        .await;
     assert_ne!(renamed.revision, plan.revision);
     assert!(renamed.missing.is_empty());
-    let response = fixture
-        .request(Method::POST, &format!("/sync/{}", renamed.revision))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let response = fixture
-        .request(Method::POST, "/jobs")
-        .json(&RunRequest {
-            job_id: Uuid::new_v4(),
-            revision: plan.revision,
-            task: "verify".into(),
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_status(fixture.commit(&renamed.revision), StatusCode::OK).await;
+    let old_job = fixture.request(Method::POST, "/jobs").json(&RunRequest {
+        job_id: Uuid::new_v4(),
+        revision: plan.revision,
+        task: "verify".into(),
+    });
+    assert_status(old_job, StatusCode::CONFLICT).await;
     let current: Value =
         serde_json::from_slice(&std::fs::read(fixture.workspace().join("current.json")).unwrap())
             .unwrap();
@@ -314,60 +289,23 @@ async fn sync_is_resumable_and_commits_only_verified_portable_paths() {
 async fn tasks_use_the_committed_source_and_return_evidence_or_cancellation() {
     let fixture = Fixture::new().await;
     let body = b"uncommitted working content";
-    let plan: SyncPlan = fixture
-        .request(Method::POST, "/sync")
-        .json(&json!({ "files": [item("input.txt", body)] }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let revision = format!("/sync/{}", plan.revision);
-    fixture
-        .request(Method::PUT, &revision)
-        .body(frame(body))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    fixture
-        .request(Method::POST, &revision)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-
+    let plan = fixture
+        .plan(&json!({ "files": [item("input.txt", body)] }))
+        .await;
+    fixture.sync(&plan.revision, body).await;
     let request = RunRequest {
         job_id: Uuid::new_v4(),
         revision: plan.revision.clone(),
         task: "verify".into(),
     };
     let status_route = format!("/jobs/{}", request.job_id);
-    assert_eq!(
-        fixture
-            .request(Method::POST, "/jobs")
-            .json(&request)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::ACCEPTED
-    );
-    assert_eq!(
-        fixture
-            .request(Method::POST, "/jobs")
-            .json(&request)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    for status in [StatusCode::ACCEPTED, StatusCode::OK] {
+        assert_status(
+            fixture.request(Method::POST, "/jobs").json(&request),
+            status,
+        )
+        .await;
+    }
     let completed = wait_for(&fixture, &status_route, |status| {
         status["state"] != "running"
     })
@@ -375,29 +313,19 @@ async fn tasks_use_the_committed_source_and_return_evidence_or_cancellation() {
     assert_eq!(completed["state"], "succeeded", "{completed}");
     assert_eq!(completed["exit_code"], 0);
     assert!(completed["stdout"].as_str().unwrap().contains("verified"));
-    assert_eq!(
-        fixture
-            .request(Method::GET, &format!("{status_route}/artifacts/result"))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap()
-            .as_ref(),
-        body
-    );
-    assert_eq!(
-        fixture
-            .request(Method::GET, &format!("{status_route}/artifacts/input"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    let artifact = send(fixture.request(Method::GET, &format!("{status_route}/artifacts/result")))
+        .await
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(artifact.as_ref(), body);
+    assert_status(
+        fixture.request(Method::GET, &format!("{status_route}/artifacts/input")),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
 
     let slow = RunRequest {
         job_id: Uuid::new_v4(),
@@ -405,27 +333,22 @@ async fn tasks_use_the_committed_source_and_return_evidence_or_cancellation() {
         task: "slow".into(),
     };
     let status_route = format!("/jobs/{}", slow.job_id);
-    fixture
-        .request(Method::POST, "/jobs")
-        .json(&slow)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    assert_status(
+        fixture.request(Method::POST, "/jobs").json(&slow),
+        StatusCode::ACCEPTED,
+    )
+    .await;
     wait_for(&fixture, &status_route, |status| {
         status["stdout"]
             .as_str()
             .is_some_and(|log| log.contains("ready"))
     })
     .await;
-    fixture
-        .request(Method::POST, &format!("{status_route}/cancel"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    assert_status(
+        fixture.request(Method::POST, &format!("{status_route}/cancel")),
+        StatusCode::OK,
+    )
+    .await;
     let cancelled = wait_for(&fixture, &status_route, |status| {
         status["state"] != "running"
     })
@@ -433,34 +356,14 @@ async fn tasks_use_the_committed_source_and_return_evidence_or_cancellation() {
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
 }
 
-async fn plan(fixture: &Fixture, manifest: &Value) -> SyncPlan {
-    fixture
-        .request(Method::POST, "/sync")
-        .json(manifest)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap()
-}
-
 async fn receipt(fixture: &Fixture, revision: &str) -> Value {
     let job_id = Uuid::new_v4();
-    fixture
-        .request(Method::POST, "/jobs")
-        .json(&RunRequest {
-            job_id,
-            revision: revision.into(),
-            task: "verify".into(),
-        })
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    let request = fixture.request(Method::POST, "/jobs").json(&RunRequest {
+        job_id,
+        revision: revision.into(),
+        task: "verify".into(),
+    });
+    assert_status(request, StatusCode::ACCEPTED).await;
     wait_for(fixture, &format!("/jobs/{job_id}"), |view| {
         view["state"] != "running"
     })
@@ -474,7 +377,7 @@ async fn interrupted_batch_keeps_verified_blobs_and_competing_plans() {
     let first = b"first contents";
     let second = b"second contents";
     let manifest = json!({ "files": [item("first.txt", first), item("second.txt", second)] });
-    let version = plan(&fixture, &manifest).await;
+    let version = fixture.plan(&manifest).await;
     let route = format!("/sync/{}", version.revision);
     let (release, pause) = tokio::sync::oneshot::channel();
     let data = futures_util::stream::iter([Ok::<_, io::Error>(Bytes::from(frame(first)))]).chain(
@@ -501,12 +404,14 @@ async fn interrupted_batch_keeps_verified_blobs_and_competing_plans() {
     })
     .await
     .expect("first full frame should commit while the next frame is paused");
-    let competing = plan(&fixture, &json!({"files":[item("renamed.txt", first)]})).await;
+    let competing = fixture
+        .plan(&json!({"files":[item("renamed.txt", first)]}))
+        .await;
     assert_ne!(version.revision, competing.revision);
     assert!(competing.missing.is_empty());
     release.send(()).unwrap();
     assert_eq!(upload.await.unwrap().status(), StatusCode::BAD_REQUEST);
-    assert_eq!(plan(&fixture, &manifest).await.missing, vec![hash(second)]);
+    assert_eq!(fixture.plan(&manifest).await.missing, vec![hash(second)]);
     std::fs::File::options()
         .write(true)
         .open(&published)
@@ -515,33 +420,22 @@ async fn interrupted_batch_keeps_verified_blobs_and_competing_plans() {
         .unwrap();
     let published_at = published.metadata().unwrap().modified().unwrap();
     let wrong_contents = [hash(first).as_bytes(), &second[..first.len()]].concat();
-    let wrong = fixture
-        .request(Method::PUT, &route)
-        .body(wrong_contents)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(wrong.status(), StatusCode::CONFLICT);
-    fixture
-        .request(Method::PUT, &route)
-        .body([frame(first), frame(second)].concat())
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    assert_status(
+        fixture.upload(&version.revision, wrong_contents),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_status(
+        fixture.upload(&version.revision, [frame(first), frame(second)].concat()),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
     assert_eq!(
         published.metadata().unwrap().modified().unwrap(),
         published_at
     );
     for revision in [&version.revision, &competing.revision] {
-        fixture
-            .request(Method::POST, &format!("/sync/{revision}"))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
+        assert_status(fixture.commit(revision), StatusCode::OK).await;
     }
 }
 
@@ -554,8 +448,12 @@ async fn concurrent_batches_wait_for_the_same_blob_writer() {
     let fixture = Fixture::new().await;
     let contents = b"shared contents";
     let digest = hash(contents);
-    let first = plan(&fixture, &json!({"files":[item("first.txt", contents)]})).await;
-    let second = plan(&fixture, &json!({"files":[item("second.txt", contents)]})).await;
+    let first = fixture
+        .plan(&json!({"files":[item("first.txt", contents)]}))
+        .await;
+    let second = fixture
+        .plan(&json!({"files":[item("second.txt", contents)]}))
+        .await;
     assert_eq!(first.missing.as_slice(), std::slice::from_ref(&digest));
     assert_eq!(second.missing.as_slice(), std::slice::from_ref(&digest));
     let (workspace, _) = fixture
@@ -621,23 +519,8 @@ async fn damaged_blob_cannot_start_a_task_and_is_requested_again() {
     let damaged = b"lost contents";
     assert_eq!(original.len(), damaged.len());
     let manifest = json!({"files":[item("input.txt", original)]});
-    let version = plan(&fixture, &manifest).await;
-    let route = format!("/sync/{}", version.revision);
-    fixture
-        .request(Method::PUT, &route)
-        .body(frame(original))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    fixture
-        .request(Method::POST, &route)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    let version = fixture.plan(&manifest).await;
+    fixture.sync(&version.revision, original).await;
     std::fs::write(
         fixture.workspace().join("blobs").join(hash(original)),
         damaged,
@@ -646,25 +529,8 @@ async fn damaged_blob_cannot_start_a_task_and_is_requested_again() {
     let failed = receipt(&fixture, &version.revision).await;
     assert_eq!(failed["state"], "failed");
     assert!(failed["error"].as_str().unwrap().contains("input.txt"));
-    assert_eq!(
-        plan(&fixture, &manifest).await.missing,
-        vec![hash(original)]
-    );
-    fixture
-        .request(Method::PUT, &route)
-        .body(frame(original))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    fixture
-        .request(Method::POST, &route)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    assert_eq!(fixture.plan(&manifest).await.missing, vec![hash(original)]);
+    fixture.sync(&version.revision, original).await;
     assert_eq!(
         receipt(&fixture, &version.revision).await["state"],
         "succeeded"
@@ -682,23 +548,10 @@ async fn missing_required_artifact_is_reported_even_with_exit_zero() {
     )
     .unwrap();
     let original = b"fixture contents";
-    let version = plan(&fixture, &json!({"files":[item("input.txt", original)]})).await;
-    let route = format!("/sync/{}", version.revision);
-    fixture
-        .request(Method::PUT, &route)
-        .body(frame(original))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    fixture
-        .request(Method::POST, &route)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    let version = fixture
+        .plan(&json!({"files":[item("input.txt", original)]}))
+        .await;
+    fixture.sync(&version.revision, original).await;
     let failed = receipt(&fixture, &version.revision).await;
     assert_eq!(failed["state"], "failed");
     assert_eq!(failed["exit_code"], 0);
@@ -711,16 +564,7 @@ async fn missing_required_artifact_is_reported_even_with_exit_zero() {
 async fn wait_for(fixture: &Fixture, route: &str, matches: impl Fn(&Value) -> bool) -> Value {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
-            let view: Value = fixture
-                .request(Method::GET, route)
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+            let view = response_json(fixture.request(Method::GET, route)).await;
             if matches(&view) {
                 return view;
             }
@@ -863,15 +707,7 @@ async fn installed_cli_synchronizes_a_dirty_git_tree_and_fetches_the_result() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        fixture
-            .request(Method::GET, "")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    assert_status(fixture.request(Method::GET, ""), StatusCode::OK).await;
     let orphaned = tokio::process::Command::new(&binary)
         .args(["--port", &port, "tasks", invite])
         .output()

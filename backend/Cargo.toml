@@ -57,9 +57,10 @@ tauri = { optional = true, version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = { version = "2", optional = true }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = "0.24"
 tower-http = { version = "0.5", features = ["cors", "fs"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+x509-parser = "0.18"
 
 [features]
 default = ["gui"]

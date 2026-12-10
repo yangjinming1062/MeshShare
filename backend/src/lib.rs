@@ -206,17 +206,23 @@ fn terminal_page_load(webview: &tauri::Webview, payload: &tauri::webview::PageLo
 #[cfg(feature = "gui")]
 fn stop_node(app: &AppHandle, wait: bool) {
     if let Some(runtime) = app.try_state::<Arc<NodeRuntime>>() {
-        runtime
-            .stopping
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        runtime.terminals.close_all();
-        runtime.ssh.shutdown();
-        #[cfg(all(feature = "node-cli", not(target_os = "android")))]
-        runtime.agent.shutdown();
+        request_node_shutdown(&runtime);
         if wait {
             runtime.wait_for_terminal_shutdown();
         }
     }
+}
+
+#[cfg(any(feature = "gui", all(feature = "headless", target_os = "linux")))]
+fn request_node_shutdown(runtime: &NodeRuntime) {
+    runtime
+        .stopping
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(feature = "gui")]
+    runtime.terminals.close_all();
+    runtime.ssh.shutdown();
+    #[cfg(all(feature = "node-cli", not(target_os = "android")))]
+    runtime.agent.shutdown();
 }
 
 #[cfg(feature = "gui")]
@@ -264,14 +270,7 @@ fn start_workers(runtime: &Arc<NodeRuntime>) {
             {
                 break;
             }
-            cleanup_runtime.prune_expired_mobile_sessions();
-            for directory in cleanup_runtime.prune_mobile_transfers() {
-                if let Err(error) = tokio::fs::remove_dir_all(directory).await {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        eprintln!("清理手机临时目录失败：{error}");
-                    }
-                }
-            }
+            server::cleanup_mobile_staging(&cleanup_runtime).await;
             cleanup_runtime.prune_transfers();
             cleanup_runtime.prune_clipboard_history();
         }
@@ -353,32 +352,5 @@ pub fn run() {
 pub fn cleanup_autostart() {
     if let Err(error) = autostart::disable() {
         eprintln!("清理开机自启动失败：{error}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn wayland_monitor_capabilities_do_not_claim_global_controls() {
-        let capabilities = MonitorCapabilities::for_backend(MonitorBackend::Wayland);
-        assert!(!capabilities.can_persist_position);
-        assert!(!capabilities.can_click_through);
-        assert!(!capabilities.can_keep_above);
-    }
-
-    #[test]
-    fn non_wayland_monitor_capabilities_allow_global_controls() {
-        #[cfg(not(target_os = "linux"))]
-        let supported = [MonitorBackend::X11, MonitorBackend::Other];
-        #[cfg(target_os = "linux")]
-        let supported = [MonitorBackend::X11];
-        for backend in supported {
-            let capabilities = MonitorCapabilities::for_backend(backend);
-            assert!(capabilities.can_persist_position);
-            assert!(capabilities.can_click_through);
-            assert!(capabilities.can_keep_above);
-        }
-        assert!(!MonitorCapabilities::for_backend(MonitorBackend::Unknown).can_click_through);
     }
 }

@@ -5,8 +5,8 @@ use super::{
     prune_clipboard_history_records_with_limit, sync_node_name, valid_history_deletions,
     ClipboardSnapshotRead, NodeProfile, NodeRuntime, PeerEndpoint, PeerEndpointSource,
     UpdateFrequency, CLIPBOARD_HISTORY_FILE, CLIPBOARD_PAYLOAD_DIR, DESKTOP_TEMP_MARKER_DIR,
-    DESKTOP_TEMP_REGISTRY_FILE, MAX_MOBILE_TRANSFER_RECORDS, TRANSFER_ACCEPTED_IDLE_TIMEOUT_MS,
-    TRANSFER_ACTIVITY_TIMEOUT_MS, TRANSFER_HISTORY_FILE, TRANSFER_HISTORY_LIMIT,
+    MAX_MOBILE_TRANSFER_RECORDS, TRANSFER_ACCEPTED_IDLE_TIMEOUT_MS, TRANSFER_ACTIVITY_TIMEOUT_MS,
+    TRANSFER_HISTORY_FILE, TRANSFER_HISTORY_LIMIT,
 };
 use crate::model::{
     AddressInfo, ClipboardEvent, ClipboardHistoryMode, ClipboardSnapshot, DiskMetrics,
@@ -573,8 +573,8 @@ fn existing_install_opens_its_saved_identity_permissions_and_history() {
         "receive_mode": "confirm", "remote_file_access": true
     })).unwrap();
     fs::write(root.join("node.json"), &config).unwrap();
-    let ca = crate::mobile_tls::ensure(&root, &[std::net::Ipv4Addr::LOCALHOST]).unwrap();
-    let ca_bytes = fs::read(&ca.ca_certificate_path).unwrap();
+    let ca = crate::mobile_tls::MobileCa::load(&root).unwrap();
+    let ca_bytes = fs::read(&ca.certificate_path).unwrap();
     let ca_key_path = root.join("mobile-tls/ca-key.pem");
     let ca_key_bytes = fs::read(&ca_key_path).unwrap();
 
@@ -625,9 +625,9 @@ fn existing_install_opens_its_saved_identity_permissions_and_history() {
     assert_eq!(node.transfer_history_snapshot(None)[0].transfer_id, "sent");
     #[cfg(all(feature = "gui", not(target_os = "android")))]
     assert!(node.ssh.host_fingerprint().is_some());
-    let reopened_ca = crate::mobile_tls::ensure(&root, &[std::net::Ipv4Addr::LOCALHOST]).unwrap();
+    let reopened_ca = crate::mobile_tls::MobileCa::load(&root).unwrap();
     assert_eq!(reopened_ca.fingerprint, ca.fingerprint);
-    assert_eq!(fs::read(reopened_ca.ca_certificate_path).unwrap(), ca_bytes);
+    assert_eq!(fs::read(reopened_ca.certificate_path).unwrap(), ca_bytes);
     assert_eq!(fs::read(ca_key_path).unwrap(), ca_key_bytes);
     assert_eq!(fs::read(root.join("node.json")).unwrap(), config);
     fs::remove_dir_all(root).unwrap();
@@ -1869,7 +1869,7 @@ async fn history_delete_ack_waits_for_reconciled_attempt() {
     let delete = WireMessage::TransferHistoryDelete {
         entries: vec![late.clone(), finished.clone()],
     };
-    crate::server::handle_wire_message(delete.clone(), &runtime, Some(peer)).await;
+    crate::server::handle_wire_message(delete.clone(), &runtime, peer).await;
     assert!(
         matches!(rx.try_recv(), Ok(WireMessage::TransferHistoryDeleteAck { entries }) if entries == [finished])
     );
@@ -1889,7 +1889,7 @@ async fn history_delete_ack_waits_for_reconciled_attempt() {
             entries: vec![late.clone()],
         },
         &runtime,
-        Some(peer),
+        peer,
     )
     .await;
     assert!(
@@ -2334,7 +2334,7 @@ fn startup_removes_stale_mobile_staging_directory() {
 }
 
 #[test]
-fn startup_removes_registered_desktop_temp_files() {
+fn startup_recovers_current_and_legacy_desktop_temp_files() {
     let path = temp_data_dir();
     let received = path.join("received");
     std::fs::create_dir_all(&received).expect("create received directory");
@@ -2347,27 +2347,58 @@ fn startup_removes_registered_desktop_temp_files() {
             .register_desktop_temp_file(&temp)
             .expect("register desktop temp file");
     }
-    let legacy_temp = received.join("old.meshshare-test.part");
-    std::fs::write(&legacy_temp, b"old").expect("write legacy temp");
-    let existing = received.join("existing.txt");
-    std::fs::write(&existing, b"keep").expect("write real destination file");
-    crate::fsutil::atomic_write_json(
-        &path.join(DESKTOP_TEMP_REGISTRY_FILE),
-        &[&legacy_temp, &existing],
-    )
-    .expect("write legacy registry");
-    let _restored = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into())
+    let legacy = path.join("desktop-transfer-temp-files.json");
+    let abandoned = received.join("abandoned.meshshare-test.part");
+    std::fs::write(&abandoned, b"partial").unwrap();
+    let retry = received.join("retry.meshshare-test.part");
+    std::fs::create_dir(&retry).unwrap();
+    crate::fsutil::atomic_write_json(&legacy, &[&temp, &abandoned, &retry]).unwrap();
+    let restored = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("restore runtime");
     assert!(!temp.exists());
-    assert!(!legacy_temp.exists());
-    assert!(existing.exists());
+    assert!(!abandoned.exists());
+    assert!(!legacy.exists());
+    assert!(retry.is_dir());
+    assert!(super::desktop_temp_marker(&path, &retry).is_file());
+    drop(restored);
+
+    std::fs::remove_dir(&retry).unwrap();
+    std::fs::write(&retry, b"partial").unwrap();
+    std::fs::write(&legacy, b"broken legacy registry").unwrap();
+    let _restored = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into()).unwrap();
+    assert!(!retry.exists());
+    assert_eq!(std::fs::read(&legacy).unwrap(), b"broken legacy registry");
     assert!(std::fs::read_dir(path.join(DESKTOP_TEMP_MARKER_DIR))
         .unwrap()
         .next()
         .is_none());
-    let registry = std::fs::read_to_string(path.join(DESKTOP_TEMP_REGISTRY_FILE))
-        .expect("read desktop temp registry");
-    assert_eq!(registry.trim(), "[]");
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn startup_continues_legacy_temp_cleanup_after_marker_conflict() {
+    let path = temp_data_dir();
+    let blocked = path.join("blocked.meshshare-test.part");
+    let abandoned = path.join("abandoned.meshshare-test.part");
+    let marker = super::desktop_temp_marker(&path, &blocked);
+    let legacy = path.join("desktop-transfer-temp-files.json");
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(&abandoned, b"partial").unwrap();
+    crate::fsutil::atomic_write_json(&legacy, &[&blocked, &abandoned]).unwrap();
+
+    let runtime = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into()).unwrap();
+    assert!(!abandoned.exists());
+    assert!(blocked.is_dir());
+    assert!(marker.is_dir());
+    let pending: Vec<PathBuf> = serde_json::from_slice(&std::fs::read(&legacy).unwrap()).unwrap();
+    assert_eq!(pending, vec![blocked]);
+    drop(runtime);
+
+    std::fs::remove_dir(&marker).unwrap();
+    let _runtime = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into()).unwrap();
+    assert!(!legacy.exists());
+    assert!(marker.is_file());
     let _ = std::fs::remove_dir_all(path);
 }
 
@@ -2558,16 +2589,22 @@ fn failed_mobile_transfer_removal_releases_manifest_bytes() {
         .create_mobile_session("test phone".to_string())
         .expect("create mobile session");
     let offer = mobile_offer(&runtime, "mobile-removable", 1);
-    let manifest_bytes = serde_json::to_vec(&offer).unwrap().len() as u64;
     runtime
         .create_mobile_transfer(&session.session_id, offer)
         .expect("create mobile transfer");
-    assert_eq!(
-        runtime
-            .mobile_manifest_bytes
-            .load(std::sync::atomic::Ordering::SeqCst),
-        manifest_bytes
-    );
+    // Exhaust the budget without allocating a 128 MiB manifest in the test.
+    runtime
+        .mobile_transfers
+        .write()
+        .get_mut("mobile-removable")
+        .unwrap()
+        .manifest_bytes = super::MAX_MOBILE_MANIFEST_BYTES;
+    assert!(runtime
+        .create_mobile_transfer(
+            &session.session_id,
+            mobile_offer(&runtime, "mobile-after-removal", 1),
+        )
+        .is_err());
     assert!(runtime
         .remove_failed_mobile_transfer("mobile-removable")
         .is_none());
@@ -2580,12 +2617,6 @@ fn failed_mobile_transfer_removal_releases_manifest_bytes() {
         .expect("remove failed mobile transfer");
     assert_eq!(removed.progress.status, TransferStatus::Failed);
     assert!(runtime.mobile_transfer("mobile-removable").is_none());
-    assert_eq!(
-        runtime
-            .mobile_manifest_bytes
-            .load(std::sync::atomic::Ordering::SeqCst),
-        0
-    );
     runtime
         .create_mobile_transfer(
             &session.session_id,
@@ -4123,7 +4154,7 @@ async fn headless_stores_and_relays_a_remote_event_once_without_writing_a_system
     nas.set_peer(test_peer("b", vec!["clipboard.text".into()]));
     assert!(nas.add_peer_channel("b".into(), sender));
     for source in ["a", "a", "b"] {
-        crate::server::handle_wire_message(wire.clone(), &nas, Some(source)).await;
+        crate::server::handle_wire_message(wire.clone(), &nas, source).await;
     }
     assert!(matches!(
         second.try_recv(),

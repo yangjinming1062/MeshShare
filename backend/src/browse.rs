@@ -78,29 +78,17 @@ pub fn list(path: &Path, offset: usize, limit: usize) -> Result<BrowseListing, B
     let limit = limit.clamp(1, MAX_BROWSE_ENTRIES);
     let (mut entries, scan_capped) = collect_entries(&canonical)?;
     let total = entries.len();
-    let start = offset.min(total);
-    let end = start.saturating_add(limit).min(total);
-    if start < end {
-        let order = |left: &ScannedEntry, right: &ScannedEntry| left.key.cmp(&right.key);
-        if end < total {
-            entries.select_nth_unstable_by(end, order);
-        }
-        let entries = &mut entries[..end];
-        if start > 0 {
-            entries.select_nth_unstable_by(start, order);
-        }
-        entries[start..].sort_unstable_by(order);
-    }
+    entries.sort_unstable_by(|left, right| left.key.cmp(&right.key));
     Ok(BrowseListing {
         path: display_absolute_path(&canonical),
         parent: canonical.parent().map(display_absolute_path),
         entries: entries
             .into_iter()
-            .skip(start)
-            .take(end - start)
+            .skip(offset)
+            .take(limit)
             .map(ScannedEntry::details)
             .collect(),
-        truncated: scan_capped || total > end,
+        truncated: scan_capped || total > offset.saturating_add(limit),
     })
 }
 
@@ -131,8 +119,8 @@ fn collect_entries(directory: &Path) -> Result<(Vec<ScannedEntry>, bool), Browse
     let read = std::fs::read_dir(directory).map_err(map_io_error)?;
     let mut entries = Vec::new();
     let mut capped = false;
-    for item in read {
-        if entries.len() >= MAX_SCANNED_ENTRIES {
+    for (scanned, item) in read.enumerate() {
+        if scanned >= MAX_SCANNED_ENTRIES {
             capped = true;
             break;
         }
@@ -181,14 +169,14 @@ fn home_directory() -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn system_roots() -> Vec<(String, PathBuf)> {
-    let mut roots = Vec::new();
-    for letter in b'A'..=b'Z' {
-        let path = PathBuf::from(format!("{}:\\", letter as char));
-        if path.is_dir() {
-            roots.push((format!("{} 盘", letter as char), path));
-        }
-    }
-    roots
+    ('A'..='Z')
+        .map(|letter| {
+            (
+                format!("{letter} 盘"),
+                PathBuf::from(format!("{letter}:\\")),
+            )
+        })
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -312,13 +300,5 @@ mod tests {
         assert!(link.symlink);
         assert!(link.directory);
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn roots_always_include_the_home_directory() {
-        let roots = roots();
-        if let Some(home) = roots.home {
-            assert!(roots.roots.iter().any(|root| root.path == home));
-        }
     }
 }

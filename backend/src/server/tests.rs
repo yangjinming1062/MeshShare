@@ -12,10 +12,30 @@ use crate::runtime::{NodeProfile, NodeRuntime};
 use axum::http::{HeaderValue, Request};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_tungstenite::connect_async;
 use uuid::Uuid;
+
+async fn serve_runtime(
+    runtime: &Arc<NodeRuntime>,
+    data_dir: &Path,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let app = super::router(runtime.clone(), data_dir.join("web"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    (address, task)
+}
 
 #[test]
 fn content_disposition_preserves_unicode_filename_with_ascii_fallback() {
@@ -111,17 +131,7 @@ async fn terminal_upgrade_requires_a_native_request_from_a_known_mesh_socket() {
 async fn loopback_listener_rejects_terminal_upgrade_before_ssh() {
     let dir = std::env::temp_dir().join(format!("meshshare-local-ssh-{}", Uuid::new_v4()));
     let node = NodeRuntime::new(dir.clone(), 0, "test".into()).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let router = super::router(node.clone(), dir.join("www"));
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
+    let (addr, server) = serve_runtime(&node, &dir).await;
     let response = node
         .http
         .get(format!("http://{addr}/api/v1/terminal/ssh"))
@@ -413,11 +423,10 @@ async fn clipboard_save_reports_current_storage_failure_before_publishing() {
 #[tokio::test]
 async fn settings_and_remote_accept_endpoints_update_runtime_state() {
     let data_dir = std::env::temp_dir().join(format!("meshshare-settings-api-{}", Uuid::new_v4()));
-    let static_root = data_dir.join("web");
     let destination = data_dir.join("received");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
     std::fs::create_dir_all(&destination).expect("create destination");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
+    let alternate_destination = data_dir.join("alternate-destination");
+    std::fs::create_dir(&alternate_destination).unwrap();
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     assert!(runtime
@@ -430,14 +439,7 @@ async fn settings_and_remote_accept_endpoints_update_runtime_state() {
         .capabilities
         .iter()
         .any(|value| value == "management.files.v1"));
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
 
     let settings = runtime
         .http
@@ -525,7 +527,7 @@ async fn settings_and_remote_accept_endpoints_update_runtime_state() {
         serde_json::json!({"monitor": { "visible": false }}),
         serde_json::json!({"receive_settings": { "default_path": destination }}),
         serde_json::json!({"receive_settings": { "mode": "auto" }}),
-        serde_json::json!({"receive_settings": { "default_path": data_dir.join("web") }}),
+        serde_json::json!({"receive_settings": { "default_path": alternate_destination }}),
     ] {
         runtime
             .http
@@ -699,15 +701,33 @@ async fn incoming_websocket_uses_the_verified_remote_address_for_http_peer_endpo
     let _ = std::fs::remove_dir_all(data_dir);
 }
 
-#[test]
-fn outgoing_staging_rejects_non_loopback_peers() {
-    let loopback = "127.0.0.1:5000".parse().expect("loopback address");
-    let lan = "192.168.1.5:5000".parse().expect("lan address");
-    assert!(super::is_loopback_request(Some(&super::ConnectInfo(
-        loopback
-    ))));
-    assert!(!super::is_loopback_request(Some(&super::ConnectInfo(lan))));
-    assert!(!super::is_loopback_request(None));
+#[tokio::test]
+async fn outgoing_endpoints_require_a_loopback_connection() {
+    let dir = std::env::temp_dir().join(format!("meshshare-outgoing-auth-{}", Uuid::new_v4()));
+    let runtime = NodeRuntime::new(dir.clone(), 0, "test".into()).unwrap();
+    let app = super::router(runtime.clone(), dir.join("web"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // Serve without ConnectInfo to exercise the real route with no verified source address.
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (method, path) in [
+        (reqwest::Method::POST, ""),
+        (reqwest::Method::POST, "/paths"),
+        (reqwest::Method::POST, "/id/start"),
+        (reqwest::Method::POST, "/id/cancel"),
+        (reqwest::Method::GET, "/id"),
+        (reqwest::Method::PUT, "/id/items/item"),
+    ] {
+        let response = runtime
+            .http
+            .request(method, format!("http://{address}/api/v1/outgoing{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), super::StatusCode::FORBIDDEN);
+    }
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -742,7 +762,7 @@ async fn duplicate_transfer_offer_replays_current_progress_to_source() {
             offer: offer.clone().into(),
         },
         &runtime,
-        Some("source"),
+        "source",
     )
     .await;
     assert!(matches!(
@@ -757,7 +777,7 @@ async fn duplicate_transfer_offer_replays_current_progress_to_source() {
             offer: offer.into(),
         },
         &runtime,
-        Some("source"),
+        "source",
     )
     .await;
     let Some(WireMessage::TransferProgress { progress }) = rx.recv().await else {
@@ -800,7 +820,7 @@ async fn outgoing_progress_tracks_the_receivers_decision_for_each_offer() {
                 offer: offer.into(),
             },
             &receiver,
-            Some(&sender_id),
+            &sender_id,
         )
         .await;
         let reply = replies.try_recv().expect("receiver reports task status");
@@ -809,13 +829,13 @@ async fn outgoing_progress_tracks_the_receivers_decision_for_each_offer() {
             WireMessage::TransferProgress { progress }
                 if progress.status == expected_status && !progress.awaiting_offer_reply && progress.offer.is_none()
         ));
-        handle_wire_message(reply, &sender, Some(&receiver_id)).await;
+        handle_wire_message(reply, &sender, &receiver_id).await;
         let progress = sender.transfer(&id).expect("outgoing task").progress;
         assert_eq!(progress.status, expected_status);
         assert_eq!(progress.direction.as_deref(), Some("send"));
         assert!(!progress.awaiting_offer_reply);
         while let Ok(message) = replies.try_recv() {
-            handle_wire_message(message, &sender, Some(&receiver_id)).await;
+            handle_wire_message(message, &sender, &receiver_id).await;
         }
     };
 
@@ -969,12 +989,7 @@ async fn invalid_remote_clipboard_payload_is_ignored() {
         image_png: Some("not-base64".into()),
         updated_at_ms: 1,
     };
-    handle_wire_message(
-        WireMessage::ClipboardUpdate { event },
-        &runtime,
-        Some("peer"),
-    )
-    .await;
+    handle_wire_message(WireMessage::ClipboardUpdate { event }, &runtime, "peer").await;
     assert!(runtime.clipboard_snapshot().is_none());
     let _ = std::fs::remove_dir_all(data_dir);
 }
@@ -983,9 +998,6 @@ async fn invalid_remote_clipboard_payload_is_ignored() {
 async fn clipboard_history_thumbnail_route_serves_png_and_hides_missing() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-clipboard-thumbnail-{}", Uuid::new_v4()));
-    let static_root = data_dir.join("web");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     let mut png = Vec::new();
@@ -995,14 +1007,7 @@ async fn clipboard_history_thumbnail_route_serves_png_and_hides_missing() {
     let event = runtime
         .create_local_clipboard_named(None, Some(png), "local".to_string())
         .expect("create image clipboard event");
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
 
     let response = runtime
         .http
@@ -1102,12 +1107,7 @@ async fn android_view_only_peer_stores_remote_clipboard_without_system_write() {
         image_png: None,
         updated_at_ms: 1,
     };
-    handle_wire_message(
-        WireMessage::ClipboardUpdate { event },
-        &runtime,
-        Some("peer"),
-    )
-    .await;
+    handle_wire_message(WireMessage::ClipboardUpdate { event }, &runtime, "peer").await;
     assert_eq!(
         runtime.clipboard_snapshot().unwrap().text.as_deref(),
         Some("from desktop")
@@ -1134,12 +1134,7 @@ async fn oversized_remote_clipboard_text_is_ignored() {
         image_png: None,
         updated_at_ms: 1,
     };
-    handle_wire_message(
-        WireMessage::ClipboardUpdate { event },
-        &runtime,
-        Some("peer"),
-    )
-    .await;
+    handle_wire_message(WireMessage::ClipboardUpdate { event }, &runtime, "peer").await;
     assert!(runtime.clipboard_snapshot().is_none());
     let _ = std::fs::remove_dir_all(data_dir);
 }
@@ -1184,12 +1179,7 @@ async fn oversized_remote_metrics_payload_is_ignored() {
         }],
         ..Default::default()
     };
-    handle_wire_message(
-        WireMessage::MetricsUpdate { metrics },
-        &runtime,
-        Some("peer"),
-    )
-    .await;
+    handle_wire_message(WireMessage::MetricsUpdate { metrics }, &runtime, "peer").await;
     assert!(runtime.peers_snapshot()[0].metrics.is_none());
     let _ = std::fs::remove_dir_all(data_dir);
 }
@@ -1243,72 +1233,6 @@ fn terminal_hello_requires_consistent_host_and_client_keys() {
 }
 
 #[tokio::test]
-async fn invalid_hello_does_not_register_a_peer() {
-    let data_dir = std::env::temp_dir().join(format!("meshshare-invalid-hello-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&data_dir).expect("create test directory");
-    let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
-        .expect("create runtime");
-    let result = handle_wire_message(
-        WireMessage::Hello {
-            node: NodeInfo {
-                node_id: String::new(),
-                node_name: "peer".to_string(),
-                version: "test".to_string(),
-                protocol_version: PROTOCOL_VERSION,
-                platform: "test".to_string(),
-                port: 0,
-                addresses: Vec::new(),
-                mobile_addresses: Vec::new(),
-                terminal: crate::model::TerminalKeys::test_client(),
-                capabilities: Vec::new(),
-            },
-        },
-        &runtime,
-        None,
-    )
-    .await;
-    assert!(result.is_none());
-    assert!(runtime.peers_snapshot().is_empty());
-    let _ = std::fs::remove_dir_all(data_dir);
-}
-
-#[tokio::test]
-async fn duplicate_hello_does_not_replace_existing_peer_metadata() {
-    let data_dir =
-        std::env::temp_dir().join(format!("meshshare-duplicate-hello-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&data_dir).expect("create test directory");
-    let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
-        .expect("create runtime");
-    let hello = |node_name: &str| WireMessage::Hello {
-        node: NodeInfo {
-            node_id: "peer".to_string(),
-            node_name: node_name.to_string(),
-            version: "test".to_string(),
-            protocol_version: PROTOCOL_VERSION,
-            platform: "test".to_string(),
-            port: 0,
-            addresses: Vec::new(),
-            mobile_addresses: Vec::new(),
-            terminal: crate::model::TerminalKeys::test_client(),
-            capabilities: Vec::new(),
-        },
-    };
-    assert_eq!(
-        handle_wire_message(hello("first"), &runtime, None)
-            .await
-            .as_deref(),
-        Some("peer")
-    );
-    let (tx, _rx) = crate::runtime::peer_channel(1);
-    assert!(runtime.add_peer_channel("peer".to_string(), tx));
-    assert!(handle_wire_message(hello("duplicate"), &runtime, None)
-        .await
-        .is_none());
-    assert_eq!(runtime.peer_name("peer").as_deref(), Some("first"));
-    let _ = std::fs::remove_dir_all(data_dir);
-}
-
-#[tokio::test]
 async fn stale_transfer_progress_cannot_regress_a_terminal_state() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-stale-progress-{}", Uuid::new_v4()));
@@ -1357,7 +1281,7 @@ async fn stale_transfer_progress_cannot_regress_a_terminal_state() {
             },
         },
         &runtime,
-        Some("peer"),
+        "peer",
     )
     .await;
     assert_eq!(
@@ -1421,7 +1345,7 @@ async fn retry_progress_reopens_with_newer_generation_after_disconnection() {
             },
         },
         &runtime,
-        Some("peer"),
+        "peer",
     )
     .await;
     let record = runtime.transfer("retry-progress").expect("find transfer");
@@ -1433,9 +1357,6 @@ async fn retry_progress_reopens_with_newer_generation_after_disconnection() {
 #[tokio::test]
 async fn rejecting_mobile_transfer_removes_staged_directory() {
     let data_dir = std::env::temp_dir().join(format!("meshshare-mobile-reject-{}", Uuid::new_v4()));
-    let static_root = data_dir.join("web");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     let session = runtime
@@ -1468,14 +1389,7 @@ async fn rejecting_mobile_transfer_removes_staged_directory() {
     std::fs::write(record.staged_directory.join("stale.part"), b"stale")
         .expect("write staged file");
 
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
     let response = runtime
         .http
         .post(format!(
@@ -1635,9 +1549,6 @@ async fn mobile_checksum_failure_removes_staged_directory() {
         "meshshare-mobile-upload-failure-{}",
         Uuid::new_v4()
     ));
-    let static_root = data_dir.join("web");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     let session = runtime
@@ -1676,14 +1587,7 @@ async fn mobile_checksum_failure_removes_staged_directory() {
         .mobile_transfer("mobile-checksum-failure")
         .expect("find mobile transfer");
 
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
     let response = runtime
         .http
         .put(format!(
@@ -1716,9 +1620,6 @@ async fn mobile_checksum_failure_removes_staged_directory() {
 async fn mobile_download_requires_explicit_completion_after_stream_finishes() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-mobile-download-{}", Uuid::new_v4()));
-    let static_root = data_dir.join("web");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     let session = runtime
@@ -1769,14 +1670,7 @@ async fn mobile_download_requires_explicit_completion_after_stream_finishes() {
         )
         .expect("stage mobile item");
 
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
     // 上传方可能在最后一次 PUT 成功后才提交失败通知；已就绪的文件仍须可下载。
     let failed = runtime
         .http
@@ -1889,22 +1783,12 @@ async fn direct_offer_for_a_different_node_is_not_registered() {
 async fn browser_download_is_delivered_until_explicitly_confirmed() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-browser-download-{}", Uuid::new_v4()));
-    let static_root = data_dir.join("web");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     let session = runtime
         .create_mobile_session("test phone".to_string())
         .expect("create mobile session");
-    let app = super::router(runtime.clone(), static_root.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
     for (id, bytes) in [
         ("empty-download", vec![]),
         ("browser-download", vec![42; 32 * 1024]),
@@ -2040,11 +1924,8 @@ async fn browser_download_is_delivered_until_explicitly_confirmed() {
 async fn checksum_failure_removes_partial_file_and_fails_transfer() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-upload-failure-{}", Uuid::new_v4()));
-    let static_root = data_dir.join("web");
     let destination = data_dir.join("received");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
     std::fs::create_dir_all(&destination).expect("create destination");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     let mut hasher = Sha256::new();
@@ -2071,14 +1952,7 @@ async fn checksum_failure_removes_partial_file_and_fails_transfer() {
         .set_transfer_acceptance("checksum-failure", destination.clone())
         .expect("accept transfer");
 
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
     let response = runtime
         .http
         .put(format!(
@@ -2225,11 +2099,8 @@ fn concurrent_file_commits_never_replace_target() {
 #[tokio::test]
 async fn multi_file_retry_verifies_lost_receipt_in_previous_directory() {
     let data_dir = std::env::temp_dir().join(format!("meshshare-multi-upload-{}", Uuid::new_v4()));
-    let static_root = data_dir.join("web");
     let destination = data_dir.join("received");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
     std::fs::create_dir_all(&destination).expect("create destination");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     let digest = |bytes: &[u8]| {
@@ -2276,14 +2147,7 @@ async fn multi_file_retry_verifies_lost_receipt_in_previous_directory() {
         .set_transfer_acceptance("multi-upload", destination.clone())
         .expect("accept transfer");
 
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
     let base = format!("http://{address}/api/v1/transfers/multi-upload");
     let put =
         |id: &str, bytes: &'static [u8]| sender.http.put(format!("{base}/items/{id}")).body(bytes);
@@ -2341,7 +2205,7 @@ async fn multi_file_retry_verifies_lost_receipt_in_previous_directory() {
     assert!(
         matches!(&message, WireMessage::TransferProgress { progress } if progress.retry_count == 1 && progress.offer.is_none())
     );
-    handle_wire_message(message, &sender, Some(&runtime.node_id())).await;
+    handle_wire_message(message, &sender, &runtime.node_id()).await;
     sender.begin_transfer_upload("multi-upload", None).unwrap();
     assert!(runtime
         .confirm_received_item("multi-upload", "first", 0)
@@ -2449,13 +2313,7 @@ async fn remote_metrics_update_is_not_rebroadcast() {
         gpus: Vec::new(),
         ..Default::default()
     };
-    let result = handle_wire_message(
-        WireMessage::MetricsUpdate { metrics },
-        &runtime,
-        Some("peer"),
-    )
-    .await;
-    assert_eq!(result.as_deref(), Some("peer"));
+    handle_wire_message(WireMessage::MetricsUpdate { metrics }, &runtime, "peer").await;
     assert!(rx.try_recv().is_err());
     assert!(runtime.peers_snapshot()[0].metrics.is_some());
     let _ = std::fs::remove_dir_all(data_dir);
@@ -2503,15 +2361,14 @@ async fn forwarded_clipboard_events_keep_their_original_source() {
         image_png: None,
         updated_at_ms: 10,
     };
-    let result = handle_wire_message(
+    handle_wire_message(
         WireMessage::ClipboardUpdate {
             event: event.clone(),
         },
         &runtime,
-        Some("relay"),
+        "relay",
     )
     .await;
-    assert_eq!(result.as_deref(), Some("relay"));
     let snapshot = runtime.clipboard_snapshot().expect("clipboard snapshot");
     assert_eq!(snapshot.source_node_id, "origin");
     assert_eq!(snapshot.text.as_deref(), Some("forwarded"));
@@ -2531,7 +2388,7 @@ async fn forwarded_clipboard_events_keep_their_original_source() {
             updated_at_ms: 20,
         },
     };
-    let _ = handle_wire_message(snapshot_message, &runtime, Some("relay")).await;
+    let _ = handle_wire_message(snapshot_message, &runtime, "relay").await;
     let snapshot = runtime
         .clipboard_snapshot()
         .expect("newer clipboard snapshot");
@@ -2546,9 +2403,6 @@ async fn websocket_keeps_one_channel_for_normal_peer_messages() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-websocket-test-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&data_dir).expect("create test directory");
-    let static_root = PathBuf::from(&data_dir).join("web");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     // 剪贴板消息是连接冒烟测试的一部分，
     // 但测试不得改动宿主系统剪贴板。
     let runtime = NodeRuntime::new_with_profile(
@@ -2558,19 +2412,7 @@ async fn websocket_keeps_one_channel_for_normal_peer_messages() {
         NodeProfile::Android,
     )
     .expect("create runtime");
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
     let denied_request = Request::builder()
         .uri(format!("ws://{address}/api/v1/ws"))
         .header("Origin", "https://evil.example")
@@ -2731,10 +2573,16 @@ async fn websocket_keeps_one_channel_for_normal_peer_messages() {
 async fn clipboard_ui_socket_receives_only_the_changed_event_id() {
     let data_dir = std::env::temp_dir().join(format!("meshshare-clipboard-ws-{}", Uuid::new_v4()));
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into()).unwrap();
-    let app = super::router(runtime.clone(), data_dir.join("web"));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut offer = test_offer(&runtime, "done");
+    offer.source_node_id = "peer".into();
+    assert!(runtime.add_transfer(offer));
+    runtime
+        .set_transfer_acceptance("done", data_dir.clone())
+        .unwrap();
+    runtime
+        .mark_item_received("done", "done-item", 0, "0".repeat(64), 0)
+        .unwrap();
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         let (mut socket, _) = connect_async(format!("ws://{address}/api/v1/ws"))
             .await
@@ -2751,6 +2599,28 @@ async fn clipboard_ui_socket_receives_only_the_changed_event_id() {
             serde_json::from_str::<WireMessage>(&pong).unwrap(),
             WireMessage::Pong { .. }
         ));
+        for message in [
+            WireMessage::TransferHistoryDelete {
+                entries: vec![crate::model::TransferHistoryRevision {
+                    transfer_id: "done".into(),
+                    retry_count: 0,
+                }],
+            },
+            WireMessage::Ping { at_ms: 2 },
+        ] {
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    serde_json::to_string(&message).unwrap(),
+                ))
+                .await
+                .unwrap();
+        }
+        let pong = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(matches!(
+            serde_json::from_str::<WireMessage>(&pong).unwrap(),
+            WireMessage::Pong { at_ms: 2 }
+        ));
+        assert_eq!(runtime.transfer_history_snapshot(None).len(), 1);
         let snapshot = runtime
             .create_local_clipboard_named(Some("clipboard".to_string()), None, "local".into())
             .unwrap();
@@ -2780,19 +2650,9 @@ async fn clipboard_ui_socket_receives_only_the_changed_event_id() {
 async fn websocket_keeps_ui_client_alive_with_application_ping() {
     let data_dir = std::env::temp_dir().join(format!("meshshare-ui-heartbeat-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&data_dir).expect("create test directory");
-    let static_root = data_dir.join("web");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
     let (mut socket, _) = connect_async(format!("ws://{address}/api/v1/ws"))
         .await
         .expect("connect websocket");
@@ -2869,19 +2729,9 @@ async fn websocket_closes_if_peer_never_sends_hello() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-handshake-test-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&data_dir).expect("create test directory");
-    let static_root = data_dir.join("web");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
     let (mut socket, _) = connect_async(format!("ws://{address}/api/v1/ws"))
         .await
         .expect("connect websocket");
@@ -2905,9 +2755,6 @@ async fn websocket_closes_if_peer_never_sends_hello() {
 async fn transfer_history_routes_list_and_clear_without_touching_active() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-transfer-history-{}", Uuid::new_v4()));
-    let static_root = data_dir.join("web");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     runtime.add_transfer(test_offer(&runtime, "history-done"));
@@ -2918,14 +2765,7 @@ async fn transfer_history_routes_list_and_clear_without_touching_active() {
         .mark_item_received("history-done", "history-done-item", 0, "0".repeat(64), 0)
         .expect("complete transfer");
     runtime.add_outgoing_transfer(test_offer(&runtime, "active-one"));
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
 
     let history = runtime
         .http
@@ -2990,92 +2830,12 @@ async fn transfer_history_routes_list_and_clear_without_touching_active() {
 }
 
 #[tokio::test]
-async fn transfer_history_deleted_message_requires_identified_peer() {
-    let data_dir =
-        std::env::temp_dir().join(format!("meshshare-history-message-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&data_dir).expect("create data directory");
-    let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
-        .expect("create runtime");
-    let mut offer = test_offer(&runtime, "peer-history");
-    offer.source_node_id = "peer-a".to_string();
-    offer.source_name = "A".to_string();
-    runtime.add_transfer(offer);
-    runtime
-        .set_transfer_acceptance("peer-history", data_dir.clone())
-        .unwrap();
-    runtime
-        .mark_item_received("peer-history", "peer-history-item", 0, "0".repeat(64), 0)
-        .expect("complete transfer");
-    assert_eq!(runtime.transfer_history_snapshot(None).len(), 1);
-
-    assert!(handle_wire_message(
-        WireMessage::TransferHistoryDelete {
-            entries: vec![crate::model::TransferHistoryRevision {
-                transfer_id: "peer-history".into(),
-                retry_count: 0
-            }],
-        },
-        &runtime,
-        None,
-    )
-    .await
-    .is_none());
-    assert_eq!(runtime.transfer_history_snapshot(None).len(), 1);
-
-    assert!(handle_wire_message(
-        WireMessage::TransferHistoryDelete {
-            entries: vec![crate::model::TransferHistoryRevision {
-                transfer_id: "peer-history".into(),
-                retry_count: 0
-            }],
-        },
-        &runtime,
-        Some("peer-a"),
-    )
-    .await
-    .is_some());
-    assert!(runtime.transfer_history_snapshot(None).is_empty());
-    let _ = std::fs::remove_dir_all(data_dir);
-}
-
-#[tokio::test]
-async fn stream_body_to_file_reports_each_chunk_length() {
-    let data_dir = std::env::temp_dir().join(format!("meshshare-stream-chunks-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&data_dir).expect("create data directory");
-    let target = data_dir.join("body.bin");
-    let file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&target)
-        .await
-        .expect("open target");
-    let body = axum::body::Body::from_stream(futures_util::stream::iter(vec![
-        Ok::<_, std::io::Error>(b"abc".to_vec()),
-        Ok::<_, std::io::Error>(b"defgh".to_vec()),
-    ]));
-    let mut lengths = Vec::new();
-    let (total, digest) = super::stream_body_to_file(body, file, 8, &data_dir, |length| {
-        lengths.push(length);
-        Ok(())
-    })
-    .await
-    .expect("stream body");
-    assert_eq!(lengths, vec![3, 5]);
-    assert_eq!(total, 8);
-    assert_eq!(digest, format!("{:x}", Sha256::digest(b"abcdefgh")));
-    let _ = std::fs::remove_dir_all(data_dir);
-}
-
-#[tokio::test]
 async fn upload_item_reports_in_flight_progress_before_commit() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let data_dir = std::env::temp_dir().join(format!("meshshare-live-upload-{}", Uuid::new_v4()));
-    let static_root = data_dir.join("web");
     let destination = data_dir.join("received");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
     std::fs::create_dir_all(&destination).expect("create destination");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     let content = b"abcdefgh";
@@ -3101,14 +2861,7 @@ async fn upload_item_reports_in_flight_progress_before_commit() {
         .set_transfer_acceptance("live-upload", destination)
         .expect("accept transfer");
 
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
 
     let mut socket = tokio::net::TcpStream::connect(address)
         .await
@@ -3272,9 +3025,6 @@ async fn mobile_proxy_preserves_receiver_capacity_errors_and_upload_attempts() {
 async fn failed_transfer_can_be_removed_and_is_not_listed() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-dismiss-transfer-{}", Uuid::new_v4()));
-    let static_root = data_dir.join("web");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     runtime.add_outgoing_transfer(test_offer(&runtime, "dismiss-failed"));
@@ -3285,14 +3035,7 @@ async fn failed_transfer_can_be_removed_and_is_not_listed() {
             TransferStatus::Failed,
         )
         .expect("fail transfer");
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
 
     let removed = runtime
         .http
@@ -3336,20 +3079,10 @@ async fn failed_transfer_can_be_removed_and_is_not_listed() {
 async fn active_transfer_removal_is_rejected() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-dismiss-active-{}", Uuid::new_v4()));
-    let static_root = data_dir.join("web");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     runtime.add_outgoing_transfer(test_offer(&runtime, "dismiss-active"));
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
 
     let denied = runtime
         .http
@@ -3372,9 +3105,6 @@ async fn active_transfer_removal_is_rejected() {
 async fn failed_mobile_transfer_removal_cleans_staged_directory() {
     let data_dir =
         std::env::temp_dir().join(format!("meshshare-dismiss-mobile-{}", Uuid::new_v4()));
-    let static_root = data_dir.join("web");
-    std::fs::create_dir_all(&static_root).expect("create static directory");
-    std::fs::write(static_root.join("index.html"), "<html></html>").expect("write static index");
     let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
         .expect("create runtime");
     let session = runtime
@@ -3392,14 +3122,7 @@ async fn failed_mobile_transfer_removal_cleans_staged_directory() {
     runtime
         .fail_mobile_transfer("mobile-dismiss", "failed".to_string())
         .expect("fail mobile transfer");
-    let app = super::router(runtime.clone(), static_root);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let address = listener.local_addr().expect("listener address");
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test router");
-    });
+    let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
 
     let removed = runtime
         .http
@@ -3489,9 +3212,10 @@ async fn managed_phone_transfer_uses_node_files_only_after_acceptance() {
         )
     };
     let accept = |id: String| {
-        super::accept_mobile_transfer(
+        super::mobile_session_action(
             super::AxumPath(id),
             super::State(state.clone()),
+            super::Extension(TransferStatus::Accepted),
             super::Json(super::MobileSessionRequest {
                 session_id: phone.session_id.clone(),
             }),

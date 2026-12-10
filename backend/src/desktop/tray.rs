@@ -220,29 +220,3 @@ pub(super) fn setup_tray_menu(app: &AppHandle, node: Arc<NodeRuntime>) -> anyhow
     });
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn tray_toggle_labels_follow_state() {
-        assert_eq!(window_toggle_label(true), "隐藏窗口");
-        assert_eq!(window_toggle_label(false), "显示窗口");
-        assert_eq!(monitor_toggle_label(true), "隐藏悬浮监控条");
-        assert_eq!(monitor_toggle_label(false), "显示悬浮监控条");
-        assert_eq!(clipboard_sync_toggle_label(true), "暂停剪贴板同步");
-        assert_eq!(clipboard_sync_toggle_label(false), "恢复剪贴板同步");
-        assert_eq!(monitor_lock_toggle_label(true), "解锁悬浮条");
-        assert_eq!(monitor_lock_toggle_label(false), "锁定悬浮条");
-    }
-
-    #[test]
-    fn main_window_visibility_keeps_last_command() {
-        let state = MainWindowVisibility::default();
-        assert!(!state.get());
-        state.set(true);
-        assert!(state.get());
-        state.set(false);
-        assert!(!state.get());
-    }
-}

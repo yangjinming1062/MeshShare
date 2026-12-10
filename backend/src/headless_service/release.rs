@@ -4,7 +4,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::Deserialize;
-use std::collections::HashMap;
+const MANIFEST_PATH: &str = "/latest/download/latest.json";
 
 pub(super) fn endpoint() -> Result<String> {
     let config: serde_json::Value = serde_json::from_str(include_str!("../../tauri.conf.json"))?;
@@ -13,7 +13,7 @@ pub(super) fn endpoint() -> Result<String> {
         .and_then(|v| v.as_str())
         .context("缺少内置稳定版地址")?;
     ensure!(
-        url.starts_with("https://") && url.ends_with("/latest/download/latest.json"),
+        url.starts_with("https://") && url.ends_with(MANIFEST_PATH),
         "内置稳定版地址无效"
     );
     Ok(url.into())
@@ -24,7 +24,13 @@ pub(super) const MAX_MANIFEST: usize = 1024 * 1024;
 #[derive(Deserialize)]
 struct Manifest {
     version: Version,
-    platforms: HashMap<String, Asset>,
+    platforms: Platforms,
+}
+
+#[derive(Deserialize)]
+struct Platforms {
+    #[serde(rename = "linux-x86_64-headless-deb")]
+    headless_deb: Option<Asset>,
 }
 
 #[derive(Deserialize)]
@@ -33,8 +39,12 @@ pub(super) struct Asset {
     pub signature: String,
 }
 
-pub(super) fn candidate(bytes: &[u8], current: &Version) -> Result<Option<(Version, Asset)>> {
-    let mut manifest: Manifest = serde_json::from_slice(bytes).context("解析稳定版更新清单")?;
+pub(super) fn candidate(
+    bytes: &[u8],
+    current: &Version,
+    endpoint: &str,
+) -> Result<Option<(Version, Asset)>> {
+    let manifest: Manifest = serde_json::from_slice(bytes).context("解析稳定版更新清单")?;
     let version = manifest.version;
     ensure!(
         version.pre.is_empty() && version.build.is_empty(),
@@ -43,20 +53,23 @@ pub(super) fn candidate(bytes: &[u8], current: &Version) -> Result<Option<(Versi
     if &version <= current {
         return Ok(None);
     }
-    let Some(asset) = manifest.platforms.remove("linux-x86_64-headless-deb") else {
-        // 旧版稳定清单不含 headless 产物，此时不提供更新。
-        return Ok(None);
-    };
-    let endpoint = endpoint()?;
+    let asset = manifest
+        .platforms
+        .headless_deb
+        .context("新版更新清单缺少 headless 安装包")?;
     let repo = endpoint
-        .strip_suffix("/latest/download/latest.json")
+        .strip_suffix(MANIFEST_PATH)
         .context("无效的发布地址")?;
     ensure!(
-        asset.url == format!("{repo}/download/v{version}/meshshare-headless_{version}_amd64.deb"),
+        asset.url == format!("{repo}/download/v{version}/{}", deb_name(&version)),
         "headless 包的发布地址与版本不匹配"
     );
     ensure!(asset.signature.len() <= 8192, "更新签名过长");
     Ok(Some((version, asset)))
+}
+
+fn deb_name(version: &Version) -> String {
+    format!("meshshare-headless_{version}_amd64.deb")
 }
 
 fn decoded(value: &str) -> Result<String> {
@@ -83,7 +96,7 @@ fn verify_with_key(
     key.verify(bytes, &signature, true)
         .context("更新包签名不匹配")?;
     let wanted_version = format!("version:{version}");
-    let wanted_file = format!("file:meshshare-headless_{version}_amd64.deb");
+    let wanted_file = format!("file:{}", deb_name(version));
     let comment = signature.trusted_comment();
     ensure!(
         comment.split('\t').any(|v| v == wanted_version)
@@ -127,21 +140,30 @@ mod tests {
             serde_json::json!({"version":"2.0.0","platforms":{"linux-x86_64-headless-deb":{"url":url,"signature":"abc"}}}).to_string()
         };
         let endpoint = endpoint().unwrap();
-        let repo = endpoint
-            .strip_suffix("/latest/download/latest.json")
-            .unwrap();
+        let repo = endpoint.strip_suffix(MANIFEST_PATH).unwrap();
         let correct = format!("{repo}/download/v2.0.0/meshshare-headless_2.0.0_amd64.deb");
-        assert!(candidate(manifest(&correct).as_bytes(), &current)
-            .unwrap()
-            .is_some());
+        assert!(candidate(
+            br#"{"version":"2.0.0","platforms":{}}"#,
+            &current,
+            &endpoint
+        )
+        .is_err());
         assert!(
-            candidate(manifest(&correct).as_bytes(), &Version::new(2, 0, 0))
+            candidate(manifest(&correct).as_bytes(), &current, &endpoint)
                 .unwrap()
-                .is_none()
+                .is_some()
         );
         assert!(candidate(
+            manifest(&correct).as_bytes(),
+            &Version::new(2, 0, 0),
+            &endpoint
+        )
+        .unwrap()
+        .is_none());
+        assert!(candidate(
             manifest(&correct.replace("meshshare-headless", "MeshShare")).as_bytes(),
-            &current
+            &current,
+            &endpoint
         )
         .is_err());
     }

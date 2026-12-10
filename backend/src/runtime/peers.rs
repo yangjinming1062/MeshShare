@@ -5,6 +5,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 pub(super) struct PeerChannel {
     sender: PeerMessageSender,
+    clipboard_resync: bool,
     #[cfg(not(target_os = "android"))]
     terminal_client: DropGuard,
 }
@@ -13,6 +14,7 @@ impl PeerChannel {
     fn new(sender: PeerMessageSender) -> Self {
         Self {
             sender,
+            clipboard_resync: false,
             #[cfg(not(target_os = "android"))]
             terminal_client: CancellationToken::new().drop_guard(),
         }
@@ -26,7 +28,6 @@ struct QueuedMessage {
     _clipboard_budget: Option<OwnedSemaphorePermit>,
 }
 
-#[derive(Clone)]
 pub(crate) struct PeerMessageSender {
     sender: mpsc::Sender<QueuedMessage>,
     clipboard_budget: Arc<Semaphore>,
@@ -177,22 +178,22 @@ impl NodeRuntime {
 
     pub fn send_to_peer(&self, node_id: &str, message: WireMessage) -> bool {
         let is_clipboard = clipboard_payload_size(&message).is_some();
-        if is_clipboard && !self.peer_supports_clipboard(node_id) {
-            self.pending_clipboard_resync.lock().remove(node_id);
+        let supports_clipboard = !is_clipboard || self.peer_supports_clipboard(node_id);
+        let mut channels = self.peer_channels.lock();
+        let channel = channels.get_mut(node_id);
+        if !supports_clipboard {
+            if let Some(channel) = channel {
+                channel.clipboard_resync = false;
+            }
             return true;
         }
-        let channel = self.peer_sender(node_id);
         let Some(channel) = channel else {
             return false;
         };
-        match channel.try_send(message) {
+        match channel.sender.try_send(message) {
             Ok(()) => true,
             Err(TrySendError::Full(())) => {
-                if is_clipboard {
-                    self.pending_clipboard_resync
-                        .lock()
-                        .insert(node_id.to_string());
-                }
+                channel.clipboard_resync |= is_clipboard;
                 false
             }
             Err(TrySendError::Closed(())) => false,
@@ -230,10 +231,13 @@ impl NodeRuntime {
     }
 
     pub fn flush_clipboard_resync(&self, node_id: &str) -> bool {
-        // 先取走待补发标记，避免发送完成时清掉并发更新写入的新标记。
-        if !self.pending_clipboard_resync.lock().remove(node_id)
-            || !self.peer_supports_clipboard(node_id)
-        {
+        // 先取走待补发标记，让并发更新能够重新标记需要补发。
+        let pending = self
+            .peer_channels
+            .lock()
+            .get_mut(node_id)
+            .is_some_and(|channel| std::mem::take(&mut channel.clipboard_resync));
+        if !pending || !self.peer_supports_clipboard(node_id) {
             return false;
         }
         let Some(snapshot) = self.clipboard_snapshot() else {
@@ -277,7 +281,6 @@ impl NodeRuntime {
     pub(super) fn remove_peer(&self, node_id: &str) {
         let mut peers = self.peers.write();
         let mut channels = self.peer_channels.lock();
-        self.pending_clipboard_resync.lock().remove(node_id);
         channels.remove(node_id);
         peers.remove(node_id);
     }
@@ -287,13 +290,6 @@ impl NodeRuntime {
             peer.online = true;
             peer.last_seen_ms = now_millis();
         }
-    }
-
-    fn peer_sender(&self, node_id: &str) -> Option<PeerMessageSender> {
-        self.peer_channels
-            .lock()
-            .get(node_id)
-            .map(|channel| channel.sender.clone())
     }
 
     #[cfg(not(target_os = "android"))]

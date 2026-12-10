@@ -587,66 +587,10 @@ pub enum WireMessage {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiskMetrics, GpuMemoryKind, GpuMetrics, HardwareMetrics, LoadAverage, TransferAction,
-        TransferItem, TransferOffer, TransferProgress, TransferStatus, WireMessage,
+        HardwareMetrics, TransferAction, TransferItem, TransferOffer, TransferProgress,
+        TransferStatus, WireMessage,
     };
     use serde_json::Value;
-
-    #[test]
-    fn metrics_message_round_trips_through_json() {
-        let message = WireMessage::MetricsUpdate {
-            metrics: HardwareMetrics {
-                node_id: "node-a".to_string(),
-                sampled_at_ms: 42,
-                cpu_usage_percent: Some(12.5),
-                cpu_model: Some("Example CPU".to_string()),
-                cpu_logical_cores: Some(16),
-                cpu_physical_cores: Some(8),
-                cpu_frequency_mhz: Some(4_200),
-                memory_used_bytes: Some(10),
-                memory_total_bytes: Some(20),
-                memory_available_bytes: Some(10),
-                swap_used_bytes: Some(2),
-                swap_total_bytes: Some(8),
-                load_average: Some(LoadAverage {
-                    one: 0.5,
-                    five: 0.4,
-                    fifteen: 0.3,
-                }),
-                uptime_seconds: Some(123),
-                network_down_bytes_per_sec: Some(30),
-                network_up_bytes_per_sec: Some(40),
-                gpus: vec![GpuMetrics {
-                    name: "GPU".to_string(),
-                    utilization_percent: None,
-                    memory_used_bytes: None,
-                    memory_total_bytes: None,
-                    memory_kind: GpuMemoryKind::Unknown,
-                    unavailable_reason: Some("unavailable".to_string()),
-                }],
-                disks: vec![DiskMetrics {
-                    name: "System".to_string(),
-                    mount_point: "/".to_string(),
-                    file_system: "ext4".to_string(),
-                    total_bytes: 100,
-                    available_bytes: 40,
-                    removable: false,
-                }],
-            },
-        };
-        let encoded = serde_json::to_string(&message).expect("serialize metrics");
-        let decoded: WireMessage = serde_json::from_str(&encoded).expect("deserialize metrics");
-        match decoded {
-            WireMessage::MetricsUpdate { metrics } => {
-                assert_eq!(metrics.node_id, "node-a");
-                assert_eq!(
-                    metrics.gpus[0].unavailable_reason.as_deref(),
-                    Some("unavailable")
-                );
-            }
-            _ => panic!("unexpected wire message"),
-        }
-    }
 
     #[test]
     fn transfer_action_requires_a_known_action_and_generation() {

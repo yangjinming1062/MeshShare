@@ -44,13 +44,6 @@ fn mobile_view(record: &MobileTransferRecord) -> MobileTransferView {
     }
 }
 
-/// 清单在全局内存预算里的占用；创建传输时算一次并记录在案。
-fn mobile_manifest_size(offer: &TransferOffer) -> u64 {
-    serde_json::to_vec(offer)
-        .map(|value| value.len() as u64)
-        .unwrap_or_default()
-}
-
 impl NodeRuntime {
     fn mobile_staging_root(&self) -> PathBuf {
         self.data_dir.join("mobile-transfers")
@@ -148,16 +141,18 @@ impl NodeRuntime {
                     + std::mem::size_of::<ManagedMobilePath>()) as u64
             })
             .sum::<u64>();
-        let manifest_bytes = mobile_manifest_size(&offer).saturating_add(source_bytes);
-        if self
-            .mobile_manifest_bytes
-            .load(Ordering::SeqCst)
-            .checked_add(manifest_bytes)
-            .is_none_or(|total| total > MAX_MOBILE_MANIFEST_BYTES)
-        {
+        let manifest_bytes = serde_json::to_vec(&offer)
+            .map_err(|error| format!("无法计算手机传输清单大小：{error}"))?
+            .len() as u64
+            + source_bytes;
+        let mut transfers = self.mobile_transfers.write();
+        let used_manifest_bytes = transfers
+            .values()
+            .map(|record| record.manifest_bytes)
+            .sum::<u64>();
+        if used_manifest_bytes + manifest_bytes > MAX_MOBILE_MANIFEST_BYTES {
             return Err("手机传输清单资源暂时不足，请稍后重试".to_string());
         }
-        let mut transfers = self.mobile_transfers.write();
         if transfers.contains_key(&offer.transfer_id) {
             return Err("手机传输任务已存在".to_string());
         }
@@ -190,8 +185,6 @@ impl NodeRuntime {
         };
         let view = mobile_view(&record);
         transfers.insert(record.progress.transfer_id.clone(), record);
-        self.mobile_manifest_bytes
-            .fetch_add(manifest_bytes, Ordering::SeqCst);
         Ok(view)
     }
 
@@ -260,104 +253,53 @@ impl NodeRuntime {
             self.record_terminal_mobile_transfer(record);
             cleanup.push(record.staged_directory.clone());
         }
-        let mut remove = transfers
+        let mut terminal: Vec<_> = transfers
             .iter()
-            .filter(|(_, record)| {
-                (!sessions.contains_key(&record.session_id)
-                    && record.progress.status != TransferStatus::Failed)
-                    || (is_terminal_transfer(&record.progress.status)
-                        && now.saturating_sub(record.updated_at_ms)
-                            > if record.progress.status == TransferStatus::Failed {
-                                FAILED_TRANSFER_RETENTION_MS
-                            } else {
-                                TRANSFER_RETENTION_MS
-                            })
-            })
-            .map(|(transfer_id, record)| (transfer_id.clone(), record.staged_directory.clone()))
-            .collect::<Vec<_>>();
-        let mut terminal_by_session = HashMap::<String, Vec<(String, i64, PathBuf)>>::new();
-        for (transfer_id, record) in transfers.iter() {
-            if sessions.contains_key(&record.session_id)
-                && is_terminal_transfer(&record.progress.status)
-            {
-                terminal_by_session
-                    .entry(record.session_id.clone())
-                    .or_default()
-                    .push((
-                        transfer_id.clone(),
-                        record.updated_at_ms,
-                        record.staged_directory.clone(),
-                    ));
+            .filter(|(_, record)| is_terminal_transfer(&record.progress.status))
+            .collect();
+        terminal
+            .sort_unstable_by_key(|(id, record)| (std::cmp::Reverse(record.updated_at_ms), *id));
+        let mut counts = HashMap::<&str, (usize, usize)>::new();
+        let mut failed_count = 0;
+        let mut excess = HashSet::new();
+        for (id, record) in terminal {
+            let failed = record.progress.status == TransferStatus::Failed;
+            failed_count += usize::from(failed);
+            let session_excess = if sessions.contains_key(&record.session_id) {
+                let (terminal_count, session_failed_count) =
+                    counts.entry(&record.session_id).or_default();
+                *terminal_count += 1;
+                *session_failed_count += usize::from(failed);
+                *terminal_count > MAX_MOBILE_TERMINAL_TRANSFERS_PER_SESSION
+                    || (failed && *session_failed_count > MAX_MOBILE_FAILED_TRANSFERS_PER_SESSION)
+            } else {
+                false
+            };
+            if session_excess || (failed && failed_count > MAX_MOBILE_FAILED_TRANSFERS) {
+                excess.insert(id.clone());
             }
         }
-        for records in terminal_by_session.values_mut() {
-            records.sort_by_key(|(_, created_at, _)| *created_at);
-            let count = records
-                .len()
-                .saturating_sub(MAX_MOBILE_TERMINAL_TRANSFERS_PER_SESSION);
-            remove.extend(
-                records
-                    .iter()
-                    .take(count)
-                    .map(|(transfer_id, _, directory)| (transfer_id.clone(), directory.clone())),
-            );
-            records.retain(|(transfer_id, _, _)| {
-                transfers
-                    .get(transfer_id)
-                    .is_some_and(|record| record.progress.status == TransferStatus::Failed)
-            });
-            let count = records
-                .len()
-                .saturating_sub(MAX_MOBILE_FAILED_TRANSFERS_PER_SESSION);
-            remove.extend(
-                records
-                    .iter()
-                    .take(count)
-                    .map(|(transfer_id, _, directory)| (transfer_id.clone(), directory.clone())),
-            );
-        }
-        let mut failed_ids = transfers
-            .iter()
-            .filter(|(_, record)| record.progress.status == TransferStatus::Failed)
-            .map(|(transfer_id, record)| {
-                (
-                    transfer_id.clone(),
-                    record.updated_at_ms,
-                    record.staged_directory.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        failed_ids.sort_by_key(|(_, updated_at, _)| *updated_at);
-        let failed_remove_count = failed_ids.len().saturating_sub(MAX_MOBILE_FAILED_TRANSFERS);
-        remove.extend(
-            failed_ids
-                .into_iter()
-                .take(failed_remove_count)
-                .map(|(transfer_id, _, directory)| (transfer_id, directory)),
-        );
-        remove.sort_by(|left, right| left.0.cmp(&right.0));
-        remove.dedup_by(|left, right| left.0 == right.0);
-        let mut released_manifest_bytes = 0u64;
-        for (transfer_id, _) in &remove {
-            if let Some(record) = transfers.remove(transfer_id) {
-                released_manifest_bytes =
-                    released_manifest_bytes.saturating_add(record.manifest_bytes);
+        transfers.retain(|id, record| {
+            let failed = record.progress.status == TransferStatus::Failed;
+            let retention = if failed {
+                FAILED_TRANSFER_RETENTION_MS
+            } else {
+                TRANSFER_RETENTION_MS
+            };
+            let expired = is_terminal_transfer(&record.progress.status)
+                && now.saturating_sub(record.updated_at_ms) > retention;
+            let keep = !excess.contains(id)
+                && !expired
+                && (failed || sessions.contains_key(&record.session_id));
+            if !keep {
+                cleanup.push(record.staged_directory.clone());
             }
-        }
-        if released_manifest_bytes > 0 {
-            self.mobile_manifest_bytes
-                .fetch_sub(released_manifest_bytes, Ordering::SeqCst);
-        }
-        cleanup.extend(remove.into_iter().map(|(_, directory)| directory));
-        drop(transfers);
-        drop(sessions);
+            keep
+        });
+        cleanup.retain(|directory| self.is_mobile_staging_directory(directory));
+        cleanup.sort_unstable();
+        cleanup.dedup();
         cleanup
-            .into_iter()
-            .filter_map(|directory| {
-                self.is_mobile_staging_directory(&directory)
-                    .then_some(directory)
-            })
-            .collect()
     }
 
     /// 只有第一次接受时交给暂存任务；空切片继续标记这单不接受客户端上传。
@@ -390,12 +332,7 @@ impl NodeRuntime {
         if transfers.get(transfer_id)?.progress.status != TransferStatus::Failed {
             return None;
         }
-        let record = transfers.remove(transfer_id)?;
-        if record.manifest_bytes > 0 {
-            self.mobile_manifest_bytes
-                .fetch_sub(record.manifest_bytes, Ordering::SeqCst);
-        }
-        Some(record)
+        transfers.remove(transfer_id)
     }
 
     pub fn set_mobile_transfer_status(
@@ -530,26 +467,20 @@ impl NodeRuntime {
         &self,
         transfer_id: &str,
         message: String,
-    ) -> Option<MobileTransferView> {
+    ) -> Option<(MobileTransferView, Option<PathBuf>)> {
         let mut transfers = self.mobile_transfers.write();
         let record = transfers.get_mut(transfer_id)?;
-        if matches!(
-            record.progress.status,
-            TransferStatus::Ready
-                | TransferStatus::Delivered
-                | TransferStatus::Completed
-                | TransferStatus::Rejected
-                | TransferStatus::Failed
-                | TransferStatus::Cancelled
-        ) {
-            return Some(mobile_view(record));
+        if record.progress.status.accepts_upload()
+            || record.progress.status == TransferStatus::Waiting
+        {
+            record.progress.status = TransferStatus::Failed;
+            record.progress.error = Some(message);
+            record.updated_at_ms = now_millis();
+            self.record_terminal_mobile_transfer(record);
         }
-        record.progress.status = TransferStatus::Failed;
-        record.progress.error = Some(message);
-        record.updated_at_ms = now_millis();
-        let view = mobile_view(record);
-        self.record_terminal_mobile_transfer(record);
-        Some(view)
+        let cleanup = (record.progress.status == TransferStatus::Failed)
+            .then(|| record.staged_directory.clone());
+        Some((mobile_view(record), cleanup))
     }
 
     #[cfg(test)]

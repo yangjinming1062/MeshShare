@@ -1,4 +1,4 @@
-use crate::{control::ControlPlane, mobile_tls, runtime, server};
+use crate::{control::ControlPlane, mobile_tls::MobileCa, runtime, server};
 use anyhow::Context;
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
@@ -34,7 +34,7 @@ impl fmt::Display for HttpPortsUnavailable {
 
 struct Listener {
     handle: axum_server::Handle<SocketAddr>,
-    task: Option<JoinHandle<()>>,
+    task: JoinHandle<()>,
 }
 
 impl Drop for Listener {
@@ -53,7 +53,7 @@ struct Listeners {
     https_port: u16,
     tls: RustlsConfig,
     certificate_addresses: BTreeSet<Ipv4Addr>,
-    tls_data_dir: PathBuf,
+    ca: MobileCa,
     app: Router,
 }
 
@@ -153,10 +153,10 @@ impl Listeners {
         let certificate_addresses = addresses.iter().copied().collect::<Vec<_>>();
         let runtime =
             runtime::NodeRuntime::new_with_profile(data_dir.clone(), http_port, version, profile)?;
-        let tls = mobile_tls::ensure(&data_dir, &certificate_addresses)?;
-        let config =
-            RustlsConfig::from_pem_file(&tls.server_certificate_path, &tls.server_key_path).await?;
-        runtime.set_mobile_ca(tls.ca_certificate_path, tls.fingerprint);
+        let ca = MobileCa::load(&data_dir)?;
+        let (certificate, key) = ca.issue(&certificate_addresses)?;
+        let config = RustlsConfig::from_pem(certificate, key).await?;
+        runtime.set_mobile_ca(ca.certificate_path.clone(), ca.fingerprint.clone());
         let control = make_control(runtime.clone());
         let app = server::router_with_control(runtime.clone(), static_root, control);
         #[cfg(all(feature = "node-cli", not(target_os = "android")))]
@@ -178,71 +178,53 @@ impl Listeners {
             https_port,
             tls: config,
             certificate_addresses: addresses.clone(),
-            tls_data_dir: data_dir,
+            ca,
             app,
         };
         Ok((listeners, runtime))
     }
 
     async fn reconcile(&mut self, runtime: &runtime::NodeRuntime, candidates: &BTreeSet<Ipv4Addr>) {
-        let network_changed = needs_network_listener_restart(
-            runtime,
-            &self.last_candidates,
-            candidates,
-            self.last_network_rebind_generation,
-        );
-        if network_changed {
+        let generation = runtime.network_rebind_generation();
+        if runtime.is_android_profile()
+            && (&self.last_candidates != candidates
+                || self.last_network_rebind_generation != generation)
+        {
             self.restart_network_listeners().await;
         }
         self.last_candidates = candidates.clone();
-        self.last_network_rebind_generation = runtime.network_rebind_generation();
-        self.http.retain(|ip, listener| {
-            candidates.contains(ip)
-                && listener
-                    .task
-                    .as_ref()
-                    .is_some_and(|task| !task.is_finished())
-        });
+        self.last_network_rebind_generation = generation;
         self.failed_binds.retain(|(ip, _)| candidates.contains(ip));
-        for &ip in candidates {
-            if self.http.contains_key(&ip) {
-                continue;
-            }
-            let result = match TcpListener::bind((ip, self.http_port)).await {
-                Ok(listener) => serve_listener(listener, self.app.clone(), None),
-                Err(error) => Err(error),
-            };
-            if let Some(listener) = self.track_bind(ip, self.http_port, result) {
-                self.http.insert(ip, listener);
-            }
-        }
+        reconcile_port(
+            &mut self.http,
+            &mut self.failed_binds,
+            candidates,
+            self.http_port,
+            &self.app,
+            None,
+        )
+        .await;
 
         let active = self.http.keys().copied().collect::<BTreeSet<_>>();
-        self.https.retain(|ip, listener| {
-            active.contains(ip)
-                && listener
-                    .task
-                    .as_ref()
-                    .is_some_and(|task| !task.is_finished())
-        });
         if !active.is_subset(&self.certificate_addresses) {
             match self.reload_certificate(&active).await {
                 Ok(()) => self.certificate_addresses = active.clone(),
                 Err(error) => eprintln!("更新手机 HTTPS 证书失败：{error:#}"),
             }
         }
-        for &ip in &active {
-            if !self.certificate_addresses.contains(&ip) || self.https.contains_key(&ip) {
-                continue;
-            }
-            let result = match TcpListener::bind((ip, self.https_port)).await {
-                Ok(listener) => serve_listener(listener, self.app.clone(), Some(self.tls.clone())),
-                Err(error) => Err(error),
-            };
-            if let Some(listener) = self.track_bind(ip, self.https_port, result) {
-                self.https.insert(ip, listener);
-            }
-        }
+        let certified = active
+            .intersection(&self.certificate_addresses)
+            .copied()
+            .collect();
+        reconcile_port(
+            &mut self.https,
+            &mut self.failed_binds,
+            &certified,
+            self.https_port,
+            &self.app,
+            Some(&self.tls),
+        )
+        .await;
         runtime.set_listening_addresses(&active, self.https.keys().copied(), self.https_port);
     }
 
@@ -269,60 +251,50 @@ impl Listeners {
     }
 
     async fn stop_listeners(stopping: impl IntoIterator<Item = Listener>) {
-        let mut tasks = Vec::new();
-        for mut listener in stopping {
+        let mut listeners: Vec<_> = stopping.into_iter().collect();
+        for listener in &listeners {
             listener.handle.graceful_shutdown(Some(SHUTDOWN_TIMEOUT));
-            if let Some(task) = listener.task.take() {
-                tasks.push(task);
-            }
         }
-        for task in tasks {
-            let _ = task.await;
-        }
-    }
-
-    fn track_bind(
-        &mut self,
-        ip: Ipv4Addr,
-        port: u16,
-        result: io::Result<Listener>,
-    ) -> Option<Listener> {
-        match result {
-            Ok(listener) => {
-                self.failed_binds.remove(&(ip, port));
-                Some(listener)
-            }
-            Err(error) => {
-                if self.failed_binds.insert((ip, port)) {
-                    eprintln!("监听 {ip}:{port} 失败，将重试：{error}");
-                }
-                None
-            }
+        for listener in &mut listeners {
+            let _ = (&mut listener.task).await;
         }
     }
 
     async fn reload_certificate(&self, addresses: &BTreeSet<Ipv4Addr>) -> anyhow::Result<()> {
-        let data_dir = self.tls_data_dir.clone();
         let addresses = addresses.iter().copied().collect::<Vec<_>>();
-        let material =
-            tokio::task::spawn_blocking(move || mobile_tls::ensure(&data_dir, &addresses))
-                .await??;
-        self.tls
-            .reload_from_pem_file(material.server_certificate_path, material.server_key_path)
-            .await?;
+        let (certificate, key) = self.ca.issue(&addresses)?;
+        self.tls.reload_from_pem(certificate, key).await?;
         Ok(())
     }
 }
 
-fn needs_network_listener_restart(
-    runtime: &runtime::NodeRuntime,
-    previous: &BTreeSet<Ipv4Addr>,
-    current: &BTreeSet<Ipv4Addr>,
-    last_network_rebind_generation: u64,
-) -> bool {
-    runtime.is_android_profile()
-        && (previous != current
-            || runtime.network_rebind_generation() != last_network_rebind_generation)
+async fn reconcile_port(
+    listeners: &mut BTreeMap<Ipv4Addr, Listener>,
+    failed_binds: &mut BTreeSet<(Ipv4Addr, u16)>,
+    addresses: &BTreeSet<Ipv4Addr>,
+    port: u16,
+    app: &Router,
+    tls: Option<&RustlsConfig>,
+) {
+    listeners.retain(|ip, listener| addresses.contains(ip) && !listener.task.is_finished());
+    for &ip in addresses {
+        if let std::collections::btree_map::Entry::Vacant(entry) = listeners.entry(ip) {
+            let bind = TcpListener::bind((ip, port))
+                .await
+                .and_then(|socket| serve_listener(socket, app.clone(), tls.cloned()));
+            match bind {
+                Ok(listener) => {
+                    failed_binds.remove(&(ip, port));
+                    entry.insert(listener);
+                }
+                Err(error) => {
+                    if failed_binds.insert((ip, port)) {
+                        eprintln!("监听 {ip}:{port} 失败，将重试：{error}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn serve_listener(
@@ -362,10 +334,7 @@ fn serve(
             eprintln!("监听 {address} 已停止：{error}");
         }
     });
-    Listener {
-        handle,
-        task: Some(task),
-    }
+    Listener { handle, task }
 }
 
 #[cfg(test)]
@@ -495,7 +464,7 @@ mod tests {
             "test".into(),
             0..=0,
             &local_only,
-            NodeProfile::current(),
+            NodeProfile::Android,
             ControlPlane::runtime_only,
         )
         .await
@@ -541,6 +510,15 @@ mod tests {
         }
         assert_eq!(runtime.mobile_access_info().ca_fingerprint, fingerprint);
 
+        let original_http = listeners.http[&ip].task.id();
+        let original_https = listeners.https[&ip].task.id();
+        let original_loopback = listeners.http[&local].task.id();
+        runtime.request_network_rebind();
+        listeners.reconcile(&runtime, &with_network).await;
+        assert_ne!(listeners.http[&ip].task.id(), original_http);
+        assert_ne!(listeners.https[&ip].task.id(), original_https);
+        assert_eq!(listeners.http[&local].task.id(), original_loopback);
+
         listeners.reconcile(&runtime, &local_only).await;
         assert!(runtime.mobile_access_info().bootstrap_urls.is_empty());
         assert!(runtime.mobile_access_info().secure_urls.is_empty());
@@ -554,29 +532,6 @@ mod tests {
             .error_for_status()
             .expect("local node is still serving");
         drop(listeners);
-        let _ = std::fs::remove_dir_all(path);
-    }
-
-    #[test]
-    fn android_network_changes_request_listener_restart() {
-        let path = std::env::temp_dir().join(format!(
-            "meshshare-listener-network-change-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let runtime = runtime::NodeRuntime::new_with_profile(
-            path.clone(),
-            0,
-            "test".into(),
-            NodeProfile::Android,
-        )
-        .expect("create Android runtime");
-        let local = BTreeSet::from([Ipv4Addr::LOCALHOST]);
-        let wifi = BTreeSet::from([Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 168, 1, 20)]);
-        assert!(!needs_network_listener_restart(&runtime, &local, &local, 0));
-        assert!(needs_network_listener_restart(&runtime, &local, &wifi, 0));
-        assert!(!needs_network_listener_restart(&runtime, &local, &local, 0));
-        runtime.request_network_rebind();
-        assert!(needs_network_listener_restart(&runtime, &local, &local, 0));
         let _ = std::fs::remove_dir_all(path);
     }
 }

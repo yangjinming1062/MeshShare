@@ -16,7 +16,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
-use tokio::runtime::Handle;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(20);
@@ -192,13 +191,7 @@ impl TailnetDiscovery {
                 probe.recheck_ports_on_disconnect = found.is_some();
             }
             if let Some(node_id) = &found {
-                queue_peer_connection(
-                    &Handle::current(),
-                    runtime,
-                    node_id,
-                    PeerEndpointSource::Tailscale,
-                    vec![url],
-                );
+                queue_peer_connection(runtime, node_id, PeerEndpointSource::Tailscale, vec![url]);
                 probe.failures = 0;
                 probe.retry_at = None;
             } else {
@@ -667,13 +660,7 @@ mod tests {
         let id = remote.node_id();
         let local_id = local.node_id();
         for _ in 0..2 {
-            queue_peer_connection(
-                &Handle::current(),
-                &local,
-                &id,
-                PeerEndpointSource::Mdns,
-                vec![lan_url.clone()],
-            );
+            queue_peer_connection(&local, &id, PeerEndpointSource::Mdns, vec![lan_url.clone()]);
         }
         let client = probe_client().expect("probe client");
         let mut discovery = TailnetDiscovery::default();

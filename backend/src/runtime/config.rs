@@ -168,6 +168,93 @@ fn cleanup_desktop_temp_file(path: &Path) -> std::io::Result<()> {
     crate::fsutil::remove_file_if_exists(path)
 }
 
+const MAX_DESKTOP_TEMP_MARKER_BYTES: u64 = 64 * 1024;
+
+// 无法清理也无法写入逐文件标记的记录保留在旧登记中，下次启动继续处理。
+fn migrate_desktop_temp_registry(
+    data_dir: &Path,
+    remaining: &mut HashSet<PathBuf>,
+) -> anyhow::Result<()> {
+    use std::io::Read;
+
+    let legacy = data_dir.join("desktop-transfer-temp-files.json");
+    let metadata = match std::fs::symlink_metadata(&legacy) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let byte_limit = MAX_DESKTOP_TEMP_MARKER_BYTES * MAX_DESKTOP_TEMP_FILES as u64;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= byte_limit,
+        "旧登记文件类型或大小无效"
+    );
+    let mut bytes = Vec::new();
+    std::fs::File::open(&legacy)?
+        .take(byte_limit + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= byte_limit, "旧登记超出大小上限");
+    let paths: Vec<PathBuf> = if bytes.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_slice(&bytes)?
+    };
+    anyhow::ensure!(paths.len() <= MAX_DESKTOP_TEMP_FILES, "旧登记超出数量上限");
+
+    let mut pending = Vec::new();
+    for path in paths {
+        if !is_desktop_temp_file_path(&path) {
+            eprintln!("忽略无效的旧桌面临时文件登记：{}", path.display());
+            pending.push(path);
+            continue;
+        }
+        if remaining.contains(&path) {
+            continue;
+        }
+        let Err(error) = cleanup_desktop_temp_file(&path) else {
+            continue;
+        };
+        eprintln!("清理旧桌面临时文件失败 {}：{error}", path.display());
+        match write_migrated_desktop_temp_marker(data_dir, &path, remaining.len()) {
+            Ok(()) => {
+                remaining.insert(path);
+            }
+            Err(error) => {
+                eprintln!("迁移旧桌面临时文件登记失败 {}：{error:#}", path.display());
+                pending.push(path);
+            }
+        }
+    }
+    if pending.is_empty() {
+        crate::fsutil::remove_file_if_exists(&legacy)?;
+    } else {
+        crate::fsutil::atomic_write_private(&legacy, &serde_json::to_vec(&pending)?)?;
+    }
+    Ok(())
+}
+
+fn write_migrated_desktop_temp_marker(
+    data_dir: &Path,
+    path: &Path,
+    marker_count: usize,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        marker_count < MAX_DESKTOP_TEMP_FILES,
+        "桌面临时文件登记数量已达到上限"
+    );
+    let marker = desktop_temp_marker(data_dir, path);
+    match std::fs::symlink_metadata(&marker) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => anyhow::bail!("旧登记与现有标记冲突：{}", marker.display()),
+    }
+    let contents = serde_json::to_vec(path)?;
+    anyhow::ensure!(
+        contents.len() as u64 <= MAX_DESKTOP_TEMP_MARKER_BYTES,
+        "旧登记路径超出大小上限"
+    );
+    crate::fsutil::atomic_write_private(&marker, &contents)
+}
+
 pub(super) fn load_and_cleanup_desktop_temp_files(
     data_dir: &Path,
 ) -> anyhow::Result<HashSet<PathBuf>> {
@@ -201,7 +288,7 @@ pub(super) fn load_and_cleanup_desktop_temp_files(
             continue;
         }
         if marker.extension().and_then(|value| value.to_str()) != Some("json")
-            || entry.metadata()?.len() > 64 * 1024
+            || entry.metadata()?.len() > MAX_DESKTOP_TEMP_MARKER_BYTES
         {
             continue;
         }
@@ -225,36 +312,9 @@ pub(super) fn load_and_cleanup_desktop_temp_files(
             }
         }
     }
-
-    // 旧版本的一份批量登记只在启动时读。清理失败的路径仍登记在原文件中。
-    let legacy = data_dir.join(DESKTOP_TEMP_REGISTRY_FILE);
-    let contents = match std::fs::read(&legacy) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(remaining),
-        Err(error) => return Err(error.into()),
-    };
-    let registered: Vec<PathBuf> = if contents.is_empty() {
-        Vec::new()
-    } else {
-        serde_json::from_slice(&contents).context("桌面临时文件登记损坏")?
-    };
-    anyhow::ensure!(
-        registered.len() <= MAX_DESKTOP_TEMP_FILES,
-        "桌面临时文件登记超过数量上限"
-    );
-    let mut legacy_remaining = Vec::new();
-    for path in registered {
-        if !is_desktop_temp_file_path(&path) {
-            eprintln!("忽略无效的桌面临时文件登记：{}", path.display());
-            continue;
-        }
-        if let Err(error) = cleanup_desktop_temp_file(&path) {
-            eprintln!("清理桌面临时文件失败 {}：{error}", path.display());
-            remaining.insert(path.clone());
-            legacy_remaining.push(path);
-        }
+    if let Err(error) = migrate_desktop_temp_registry(data_dir, &mut remaining) {
+        eprintln!("迁移旧桌面临时文件登记失败：{error:#}");
     }
-    crate::fsutil::atomic_write_json(&legacy, &legacy_remaining)?;
     Ok(remaining)
 }
 

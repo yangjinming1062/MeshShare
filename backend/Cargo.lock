@@ -3144,6 +3144,7 @@ dependencies = [
  "windows-result 0.4.1",
  "windows-sys 0.61.2",
  "x11rb",
+ "x509-parser",
 ]
 
 [[package]]
@@ -6317,11 +6318,7 @@ checksum = "edc5f74e248dc973e0dbb7b74c7e0d6fcc301c694ff50049504004ef4d0cdcd9"
 dependencies = [
  "futures-util",
  "log",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
  "tokio",
- "tokio-rustls",
  "tungstenite",
 ]
 
@@ -6590,8 +6587,6 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.8.8",
- "rustls",
- "rustls-pki-types",
  "sha1 0.10.7",
  "thiserror 1.0.69",
  "utf-8",

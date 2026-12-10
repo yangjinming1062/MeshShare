@@ -7,10 +7,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
-use tokio::runtime::Handle;
-use tokio::sync::watch;
+use tokio::{sync::watch, time};
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
@@ -22,87 +20,79 @@ type PeerSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 const SERVICE_TYPE: &str = "_meshshare._tcp.local.";
 
 pub fn start(runtime: Arc<NodeRuntime>) {
-    let handle = Handle::current();
     #[cfg(not(target_os = "android"))]
-    handle.spawn(tailscale::discover(runtime.clone()));
-    thread::Builder::new()
-        .name("meshshare-mdns".to_string())
-        .spawn(move || {
-            let own_id = runtime.node_id();
-            let fullname = format!("{own_id}.{SERVICE_TYPE}");
-            let mut observed_addresses = crate::runtime::bind_addresses();
-            let mut observed_network_rebind_generation = runtime.network_rebind_generation();
-            while !runtime.stopping.load(Ordering::SeqCst) {
-                let Ok(daemon) = ServiceDaemon::new() else {
-                    thread::sleep(Duration::from_secs(1));
-                    continue;
-                };
-                let Ok(receiver) = daemon.browse(SERVICE_TYPE) else {
-                    if let Ok(status) = daemon.shutdown() {
-                        let _ = status.recv_timeout(Duration::from_secs(1));
-                    }
-                    thread::sleep(Duration::from_secs(1));
-                    continue;
-                };
-                let mut restart = false;
-                let mut registered_addresses = Vec::new();
-                let mut registered_capabilities = Vec::new();
-                while !runtime.stopping.load(Ordering::SeqCst) {
-                    // VPN 或 Wi-Fi 变化时重建 mDNS 守护进程，
-                    // 让每个接口的 socket 使用当前进程的网络绑定。
-                    let current_addresses = crate::runtime::bind_addresses();
-                    let current_network_rebind_generation = runtime.network_rebind_generation();
-                    if current_addresses != observed_addresses
-                        || current_network_rebind_generation != observed_network_rebind_generation
-                    {
-                        restart = true;
-                        break;
-                    }
-                    let node = runtime.node_info();
-                    let addresses: Vec<_> = node
-                        .addresses
-                        .iter()
-                        .filter_map(|address| address.address.parse().ok())
-                        .filter(|address| current_addresses.contains(address))
-                        .map(IpAddr::V4)
-                        .collect();
-                    if addresses != registered_addresses
-                        || (!addresses.is_empty() && node.capabilities != registered_capabilities)
-                    {
-                        // Re-register the same instance to publish the new listener set.
-                        let result = if addresses.is_empty() {
-                            daemon.unregister(&fullname).map(|_| ())
-                        } else {
-                            service_info(&node, &addresses).and_then(|info| daemon.register(info))
-                        };
-                        if result.is_ok() {
-                            registered_addresses = addresses;
-                            registered_capabilities = node.capabilities;
-                        }
-                    }
-                    if let Ok(ServiceEvent::ServiceResolved(info)) =
-                        receiver.recv_timeout(Duration::from_secs(1))
-                    {
-                        offer_mdns_service(&handle, &runtime, &own_id, &info);
-                    }
+    tokio::spawn(tailscale::discover(runtime.clone()));
+    tokio::spawn(async move {
+        while !runtime.stopping.load(Ordering::SeqCst) {
+            let delay = match browse_mdns(&runtime).await {
+                Ok(()) => Duration::from_millis(100),
+                Err(error) => {
+                    eprintln!("mDNS 发现失败，将重试：{error}");
+                    Duration::from_secs(1)
                 }
-                if !registered_addresses.is_empty() {
-                    if let Ok(status) = daemon.unregister(&fullname) {
-                        let _ = status.recv_timeout(Duration::from_secs(1));
-                    }
-                }
-                if let Ok(status) = daemon.shutdown() {
-                    let _ = status.recv_timeout(Duration::from_secs(1));
-                }
-                if !restart {
-                    break;
-                }
-                observed_addresses = crate::runtime::bind_addresses();
-                observed_network_rebind_generation = runtime.network_rebind_generation();
-                thread::sleep(Duration::from_millis(100));
+            };
+            if !runtime.stopping.load(Ordering::SeqCst) {
+                time::sleep(delay).await;
             }
-        })
-        .expect("mDNS discovery thread");
+        }
+    });
+}
+
+async fn browse_mdns(runtime: &Arc<NodeRuntime>) -> mdns_sd::Result<()> {
+    const WAIT: Duration = Duration::from_secs(1);
+    let own_id = runtime.node_id();
+    let fullname = format!("{own_id}.{SERVICE_TYPE}");
+    let addresses = crate::runtime::bind_addresses();
+    let generation = runtime.network_rebind_generation();
+    let daemon = ServiceDaemon::new()?;
+    let receiver = daemon.browse(SERVICE_TYPE);
+    let mut published = None;
+    if let Ok(receiver) = &receiver {
+        // VPN 或 Wi-Fi 变化后，重新创建守护进程以更新接口 socket 的网络绑定。
+        while !runtime.stopping.load(Ordering::SeqCst)
+            && generation == runtime.network_rebind_generation()
+            && addresses == crate::runtime::bind_addresses()
+        {
+            let node = runtime.node_info();
+            let active: Vec<_> = node
+                .addresses
+                .iter()
+                .filter_map(|address| address.address.parse().ok())
+                .filter(|address| addresses.contains(address))
+                .map(IpAddr::V4)
+                .collect();
+            if active.is_empty() {
+                if published.is_some() && daemon.unregister(&fullname).is_ok() {
+                    published = None;
+                }
+            } else {
+                let advertisement = (active, node.capabilities.clone());
+                if published.as_ref() != Some(&advertisement)
+                    && service_info(&node, &advertisement.0)
+                        .and_then(|info| daemon.register(info))
+                        .is_ok()
+                {
+                    published = Some(advertisement);
+                }
+            }
+            match time::timeout(WAIT, receiver.recv_async()).await {
+                Ok(Ok(ServiceEvent::ServiceResolved(info))) => {
+                    offer_mdns_service(runtime, &own_id, &info);
+                }
+                Ok(Err(_)) => break,
+                _ => {}
+            }
+        }
+    }
+    if published.is_some() {
+        if let Ok(status) = daemon.unregister(&fullname) {
+            let _ = time::timeout(WAIT, status.recv_async()).await;
+        }
+    }
+    if let Ok(status) = daemon.shutdown() {
+        let _ = time::timeout(WAIT, status.recv_async()).await;
+    }
+    receiver.map(|_| ())
 }
 
 fn service_info(node: &NodeInfo, addresses: &[IpAddr]) -> mdns_sd::Result<ServiceInfo> {
@@ -125,12 +115,7 @@ fn service_info(node: &NodeInfo, addresses: &[IpAddr]) -> mdns_sd::Result<Servic
     )
 }
 
-fn offer_mdns_service(
-    handle: &Handle,
-    runtime: &Arc<NodeRuntime>,
-    own_id: &str,
-    info: &ServiceInfo,
-) {
+fn offer_mdns_service(runtime: &Arc<NodeRuntime>, own_id: &str, info: &ServiceInfo) {
     let Some(node_id) = info.get_property_val_str("node_id") else {
         return;
     };
@@ -160,18 +145,17 @@ fn offer_mdns_service(
         .map(|ip| format!("ws://{}/api/v1/ws", SocketAddr::new(ip, port)))
         .collect();
     // Either peer can dial when multicast visibility is asymmetric.
-    queue_peer_connection(handle, runtime, node_id, PeerEndpointSource::Mdns, urls);
+    queue_peer_connection(runtime, node_id, PeerEndpointSource::Mdns, urls);
 }
 
 pub(crate) fn queue_peer_connection(
-    handle: &Handle,
     runtime: &Arc<NodeRuntime>,
     node_id: &str,
     source: PeerEndpointSource,
     urls: Vec<String>,
 ) {
     if let Some(candidates) = runtime.offer_peer_endpoints(node_id, source, urls) {
-        handle.spawn(dial_peer(runtime.clone(), node_id.to_owned(), candidates));
+        tokio::spawn(dial_peer(runtime.clone(), node_id.to_owned(), candidates));
     }
 }
 
@@ -259,10 +243,8 @@ async fn run_peer_session(
     is_candidate: impl FnOnce() -> bool,
     socket: PeerSocket,
 ) -> bool {
-    let tcp = match socket.get_ref() {
-        MaybeTlsStream::Plain(stream) => stream,
-        MaybeTlsStream::Rustls(stream) => stream.get_ref().0,
-        _ => return false,
+    let MaybeTlsStream::Plain(tcp) = socket.get_ref() else {
+        return false;
     };
     if !tcp
         .peer_addr()

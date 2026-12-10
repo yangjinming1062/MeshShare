@@ -107,7 +107,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            let autostart_launch = autostart::launched_from_args(std::env::args());
+            let autostart_launch = std::env::args().any(|arg| arg == autostart::AUTOSTART_ARGUMENT);
             app.manage(monitor::Controller::default());
             app.manage(monitor_window::PendingSelection::default());
             app.manage(MainWindowVisibility::default());

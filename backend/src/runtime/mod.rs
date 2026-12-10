@@ -130,7 +130,6 @@ pub struct NodeRuntime {
     pub transfers: RwLock<HashMap<String, TransferRecord>>,
     pub mobile_sessions: RwLock<HashMap<String, MobileSession>>,
     pub mobile_transfers: RwLock<HashMap<String, MobileTransferRecord>>,
-    mobile_manifest_bytes: AtomicU64,
     network_rebind_generation: AtomicU64,
     pub local_metrics: RwLock<Option<HardwareMetrics>>,
     mobile_ca: RwLock<Option<MobileCa>>,
@@ -140,7 +139,6 @@ pub struct NodeRuntime {
     data_dir: PathBuf,
     clipboard_update: Mutex<RecentClipboardEvents>,
     peer_channels: Mutex<HashMap<String, peers::PeerChannel>>,
-    pending_clipboard_resync: Mutex<HashSet<String>>,
     peer_dials: Mutex<HashMap<String, watch::Sender<Vec<PeerEndpoint>>>>,
     transfer_locks: Mutex<HashSet<(String, String)>>,
     desktop_temp_files: Mutex<HashSet<PathBuf>>,
@@ -295,7 +293,6 @@ const OUTGOING_PREPARE_MAX_ITEMS: usize = 20_000;
 const OUTGOING_PREPARE_RETENTION_MS: i64 = 60 * 60 * 1000;
 const OUTGOING_STAGING_RETENTION_MS: i64 = 60 * 60 * 1000;
 const OUTGOING_MAX_RELATIVE_PATH: usize = 4_096;
-const DESKTOP_TEMP_REGISTRY_FILE: &str = "desktop-transfer-temp-files.json";
 const DESKTOP_TEMP_MARKER_DIR: &str = "desktop-transfer-temp-files";
 const MAX_DESKTOP_TEMP_FILES: usize = 512;
 const CLIPBOARD_HISTORY_FILE: &str = "clipboard-history.json";
@@ -438,7 +435,6 @@ impl NodeRuntime {
             transfers: RwLock::new(HashMap::new()),
             mobile_sessions: RwLock::new(HashMap::new()),
             mobile_transfers: RwLock::new(HashMap::new()),
-            mobile_manifest_bytes: AtomicU64::new(0),
             network_rebind_generation: AtomicU64::new(0),
             local_metrics: RwLock::new(None),
             mobile_ca: RwLock::new(None),
@@ -448,7 +444,6 @@ impl NodeRuntime {
             data_dir,
             clipboard_update: Mutex::default(),
             peer_channels: Mutex::new(HashMap::new()),
-            pending_clipboard_resync: Mutex::new(HashSet::new()),
             peer_dials: Mutex::new(HashMap::new()),
             transfer_locks: Mutex::new(HashSet::new()),
             desktop_temp_files: Mutex::new(desktop_temp_files),

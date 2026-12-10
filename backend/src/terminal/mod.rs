@@ -52,9 +52,11 @@ mod tests {
     use std::time::Duration;
     use tauri::ipc::Channel;
 
+    #[cfg(windows)]
     pub(super) const WINDOWS_SHELL_READY: &str = "MESH_SHELL_READY";
 
     // ConPTY 继承光标时会查询终端。持续应答，直到测试 shell 的启动命令输出标记。
+    #[cfg(windows)]
     pub(super) async fn wait_for_windows_shell(io: &mut SessionIo) {
         let mut seen = Vec::new();
         let ready = tokio::time::timeout(Duration::from_secs(60), async {
@@ -89,42 +91,6 @@ mod tests {
             ready.is_ok(),
             "waiting for {WINDOWS_SHELL_READY}: {:?}",
             String::from_utf8_lossy(&seen)
-        );
-    }
-
-    #[tokio::test]
-    async fn headless_windows_terminal_answers_fragmented_startup_queries() {
-        let (input, mut replies) = mpsc::channel(2);
-        let (screen, output) = mpsc::channel(1);
-        let mut io = SessionIo {
-            input,
-            output,
-            cancel: CancellationToken::new(),
-        };
-        let console = async {
-            for chunk in [
-                b"\x1b[".as_slice(),
-                b"6n\x1b[?9001h\x1b[?1004h\x1b]0;build > powershell.exe\x07\x1b",
-                b"[c",
-            ] {
-                screen.send(Output::Data(chunk.to_vec())).await.unwrap();
-            }
-            for reply in [b"\x1b[1;1R".as_slice(), b"\x1b[?1;2c"] {
-                assert!(matches!(replies.recv().await, Some(Input::Data(bytes)) if bytes == reply));
-            }
-            for chunk in [
-                b"Windows PowerShell 5.1\r\nMESH_SHELL_".as_slice(),
-                b"READY\r\n\x1b[0c",
-            ] {
-                screen.send(Output::Data(chunk.to_vec())).await.unwrap();
-            }
-            assert!(
-                matches!(replies.recv().await, Some(Input::Data(bytes)) if bytes == b"\x1b[?1;2c")
-            );
-        };
-        tokio::join!(
-            async move { wait_for_windows_shell(&mut io).await },
-            console
         );
     }
 

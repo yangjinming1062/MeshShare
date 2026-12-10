@@ -20,6 +20,7 @@ const MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
 const RETAINED_JOBS: usize = 3;
 const MAX_PENDING_SYNCS: usize = 8;
 const SYNC_IDLE: Duration = Duration::from_secs(30 * 60);
+const UPLOAD_PREFIX: &str = ".upload-";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -201,7 +202,10 @@ pub(super) fn remove_interrupted_uploads(workspace: &Path) -> Result<()> {
     for entry in entries {
         let entry = entry?;
         if entry.file_type()?.is_file()
-            && entry.file_name().to_string_lossy().starts_with(".upload-")
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(UPLOAD_PREFIX)
         {
             crate::fsutil::remove_file_if_exists(&entry.path())?;
         }
@@ -262,13 +266,20 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn grant_path(&self) -> PathBuf {
+    fn grant_path(&self) -> PathBuf {
         self.root.join("grant.json")
+    }
+
+    pub(crate) fn is_authorized(&self) -> bool {
+        !self.stopping.is_cancelled() && self.grant_path().is_file()
     }
 
     pub(crate) async fn revoked(&self) {
         let path = self.grant_path();
-        while tokio::fs::metadata(&path).await.is_ok() {
+        while tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+        {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
@@ -323,7 +334,21 @@ impl Workspace {
             .transpose()
     }
 
-    pub(crate) fn has_blob(&self, digest: &str, size: u64) -> Result<bool> {
+    pub(crate) fn stage_blob(
+        &self,
+        digest: &str,
+        size: u64,
+    ) -> Result<Option<tempfile::NamedTempFile>> {
+        if self.has_blob(digest, size)? {
+            return Ok(None);
+        }
+        Ok(Some(tempfile::NamedTempFile::with_prefix_in(
+            UPLOAD_PREFIX,
+            self.blobs_path(),
+        )?))
+    }
+
+    fn has_blob(&self, digest: &str, size: u64) -> Result<bool> {
         match fs::symlink_metadata(self.blob_path(digest)) {
             Ok(metadata) => Ok(metadata.is_file() && metadata.len() == size),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -351,10 +376,7 @@ impl Workspace {
             self.prune_blobs(current.as_ref(), Some(&snapshot), &sync)?;
             sync.reclaimed = true;
         }
-        let plan = SyncPlan {
-            revision: revision.clone(),
-            missing: self.missing(&snapshot)?,
-        };
+        let plan = self.plan(&snapshot)?;
         sync.pending
             .entry(revision)
             .or_insert_with(|| Pending {
@@ -367,22 +389,16 @@ impl Workspace {
 
     pub(crate) fn commit(&self, revision: &str) -> Result<Option<SyncPlan>> {
         let mut sync = self.syncing.lock();
-        let pending = sync.pending.contains_key(revision);
-        let snapshot = if let Some(plan) = sync.pending.get(revision) {
-            Some(plan.snapshot.clone())
-        } else {
-            self.current()?
+        let Some(pending) = sync.pending.get(revision) else {
+            return self
+                .current()?
                 .filter(|snapshot| snapshot.revision == revision)
-                .map(Arc::new)
+                .map(|snapshot| self.plan(&snapshot))
+                .transpose();
         };
-        let Some(snapshot) = snapshot else {
-            return Ok(None);
-        };
-        let plan = SyncPlan {
-            revision: revision.to_owned(),
-            missing: self.missing(&snapshot)?,
-        };
-        if pending && plan.missing.is_empty() {
+        let snapshot = pending.snapshot.clone();
+        let plan = self.plan(&snapshot)?;
+        if plan.missing.is_empty() {
             self.publish(&snapshot)?;
             sync.pending.remove(revision);
             if let Err(error) = self.prune_blobs(Some(&snapshot), None, &sync) {
@@ -442,14 +458,17 @@ impl Workspace {
         Ok(())
     }
 
-    fn missing(&self, snapshot: &Snapshot) -> Result<Vec<String>> {
+    fn plan(&self, snapshot: &Snapshot) -> Result<SyncPlan> {
         let mut missing = Vec::new();
         for (digest, size) in &snapshot.blobs {
             if !self.has_blob(digest, *size)? {
                 missing.push(digest.clone());
             }
         }
-        Ok(missing)
+        Ok(SyncPlan {
+            revision: snapshot.revision.clone(),
+            missing,
+        })
     }
 
     fn prune_blobs(
@@ -484,7 +503,7 @@ impl Workspace {
     }
 
     pub(crate) fn find_job(&self, id: Uuid) -> Option<Arc<Job>> {
-        self.jobs.lock().iter().find(|job| job.id == id).cloned()
+        self.jobs.lock().iter().find(|job| job.id() == id).cloned()
     }
 
     pub(crate) fn remember_job(jobs: &mut VecDeque<Arc<Job>>, job: Arc<Job>) -> Option<Arc<Job>> {

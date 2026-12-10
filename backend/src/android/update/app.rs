@@ -45,12 +45,6 @@ enum Phase {
     Error,
 }
 
-impl Phase {
-    fn busy(self) -> bool {
-        matches!(self, Self::Checking | Self::Downloading | Self::Installing)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Status {
     state: Phase,
@@ -114,6 +108,13 @@ struct Work {
     network: Network,
     retry_at_ms: i64,
     verified: Option<Release>,
+}
+
+impl Work {
+    fn clear_manual_request(&mut self) {
+        self.manual = false;
+        self.metered_version_code = None;
+    }
 }
 
 struct Shared {
@@ -265,7 +266,11 @@ impl AndroidUpdater {
     fn queue(&self, request: Option<Request>) -> Result<(), String> {
         self.ensure_available()?;
         let mut shared = self.shared.lock();
-        if shared.status.state.busy() || shared.request.is_some() {
+        if matches!(
+            shared.status.state,
+            Phase::Checking | Phase::Downloading | Phase::Installing
+        ) || shared.request.is_some()
+        {
             return Err("更新正在进行中".into());
         }
         let request = match (request, shared.status.state) {
@@ -384,8 +389,7 @@ impl AndroidUpdater {
                 if context.foreground {
                     if let Err(error) = self.advance(&mut environment, context, &mut work).await {
                         work.retry_at_ms = now_millis().saturating_add(RETRY_MS);
-                        work.manual = false;
-                        work.metered_version_code = None;
+                        work.clear_manual_request();
                         self.set_status(Phase::Error, 0, Some(format!("{error:#}")));
                     }
                 }
@@ -412,12 +416,8 @@ impl AndroidUpdater {
         let mut prefs = self.shared.lock().prefs.clone();
         if let Some(release) = &prefs.pending {
             if !release.is_newer_than(&self.version, context.version_code)? {
-                self.update_preferences(|prefs| {
-                    prefs.pending = None;
-                    prefs.paused_version_code = None;
-                })?;
+                self.clear_pending(work).await?;
                 prefs = self.shared.lock().prefs.clone();
-                self.remove_cache_file("update.apk").await;
             }
         }
         if !work.manual && prefs.frequency == UpdateFrequency::Disabled {
@@ -455,10 +455,8 @@ impl AndroidUpdater {
             prefs = self.shared.lock().prefs.clone();
             work.check_now = false;
             if prefs.pending.is_none() {
-                work.manual = false;
-                work.metered_version_code = None;
-                work.verified = None;
-                self.remove_cache_file("update.apk").await;
+                work.clear_manual_request();
+                self.clear_cached_apk(work).await;
                 self.phase(Phase::NoUpdate);
                 return Ok(());
             }
@@ -480,12 +478,9 @@ impl AndroidUpdater {
             }
             return Ok(());
         }
-        if !self.allowed(*environment.borrow(), work.manual) {
-            self.phase(if environment.borrow().foreground {
-                Phase::Disabled
-            } else {
-                Phase::Idle
-            });
+        let context = *environment.borrow();
+        if !self.allowed(context, work.manual) {
+            self.mark_suspended(context);
             return Ok(());
         }
         if self.runtime.has_active_transfers() {
@@ -526,11 +521,7 @@ impl AndroidUpdater {
         work.verified = Some(release.clone());
         let context = *environment.borrow();
         if !self.allowed(context, work.manual) {
-            self.phase(if context.foreground {
-                Phase::Disabled
-            } else {
-                Phase::Idle
-            });
+            self.mark_suspended(context);
             return Ok(());
         }
         if !context.can_install {
@@ -538,6 +529,14 @@ impl AndroidUpdater {
             return Ok(());
         }
         self.install(&release, work).await
+    }
+
+    fn mark_suspended(&self, context: Environment) {
+        self.phase(if context.foreground {
+            Phase::Disabled
+        } else {
+            Phase::Idle
+        });
     }
 
     fn allowed(&self, context: Environment, manual: bool) -> bool {
@@ -591,12 +590,14 @@ impl AndroidUpdater {
                 }
             }
         };
-        if matches!(result, Ok(true)) {
-            if let Err(error) = fs::rename(&partial, self.cache.join("update.apk")).await {
-                self.remove_cache_file("update.part").await;
-                return Err(error).context("保存 APK 缓存失败");
-            }
-        } else {
+        let result = match result {
+            Ok(true) => fs::rename(&partial, self.cache.join("update.apk"))
+                .await
+                .map(|()| true)
+                .context("保存 APK 缓存失败"),
+            result => result,
+        };
+        if !matches!(result, Ok(true)) {
             self.remove_cache_file("update.part").await;
         }
         result
@@ -672,39 +673,46 @@ impl AndroidUpdater {
         let result = result.unwrap_or_else(|error| InstallResult::Failed {
             message: error.to_string(),
         });
-        match result {
-            InstallResult::Deferred => self.phase(Phase::Idle),
-            InstallResult::Permission => self.phase(Phase::Permission),
+        let (phase, error) = match result {
+            InstallResult::Deferred => (Phase::Idle, None),
+            InstallResult::Permission => (Phase::Permission, None),
             InstallResult::Installed => {
-                self.update_preferences(|prefs| {
-                    prefs.pending = None;
-                    prefs.paused_version_code = None;
-                })?;
-                work.manual = false;
-                work.metered_version_code = None;
-                work.verified = None;
-                self.remove_cache_file("update.apk").await;
-                self.phase(Phase::NoUpdate);
+                self.clear_pending(work).await?;
+                work.clear_manual_request();
+                (Phase::NoUpdate, None)
             }
             result => {
                 if matches!(result, InstallResult::InvalidApk { .. }) {
-                    self.remove_cache_file("update.apk").await;
-                    work.verified = None;
+                    self.clear_cached_apk(work).await;
                 }
                 self.update_preferences(|prefs| {
                     prefs.paused_version_code = Some(release.apk.version_code)
                 })?;
-                work.manual = false;
-                work.metered_version_code = None;
+                work.clear_manual_request();
                 match result {
                     InstallResult::InvalidApk { message } | InstallResult::Failed { message } => {
-                        self.set_status(Phase::Error, 0, Some(message));
+                        (Phase::Error, Some(message))
                     }
-                    _ => self.phase(Phase::Paused),
+                    _ => (Phase::Paused, None),
                 }
             }
-        }
+        };
+        self.set_status(phase, 0, error);
         Ok(())
+    }
+
+    async fn clear_pending(&self, work: &mut Work) -> Result<()> {
+        self.update_preferences(|prefs| {
+            prefs.pending = None;
+            prefs.paused_version_code = None;
+        })?;
+        self.clear_cached_apk(work).await;
+        Ok(())
+    }
+
+    async fn clear_cached_apk(&self, work: &mut Work) {
+        work.verified = None;
+        self.remove_cache_file("update.apk").await;
     }
 
     async fn remove_cache_file(&self, name: &str) {
