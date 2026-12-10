@@ -115,9 +115,9 @@
   .placeholder { grid-column: 1 / -1; font-family: var(--font-ui); }
   .stale .rate { color: inherit; font-weight: 400; }
 
-  .monitor-rates { grid-template-columns: 7px minmax(0, 1fr); column-gap: 2px; color: #a0b5d2; font-size: 8.5px; line-height: 11px; }
-  .monitor-rates .arrow { color: #8298b9; }
-  .monitor-rates .rate { color: inherit; font-weight: 400; }
+  .monitor-rates { grid-template-columns: 8px minmax(0, 1fr); column-gap: 2px; color: #8ea4c3; font-size: 11px; line-height: 13px; }
+  .monitor-rates .arrow { color: inherit; }
+  .monitor-rates .rate { color: #c9d8ef; font-weight: 500; }
   .monitor-rates .placeholder { font-family: inherit; text-align: end; }
   .monitor-rates.stale { opacity: .55; }
 </style>

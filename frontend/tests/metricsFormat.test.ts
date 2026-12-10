@@ -76,4 +76,6 @@ test('compact network rates distinguish missing data, zero, and gigabytes per se
   assert.equal(formatRateCompact(9 * 1024), '9K');
   assert.equal(formatRateCompact(9 * 1024 ** 2), '9.0M');
   assert.equal(formatRateCompact(2.5 * 1024 ** 3), '2.5G');
+  assert.equal(formatRateCompact(1024 ** 3 - 1), '1024M');
+  assert.equal(formatRateCompact(2048 * 1024 ** 3), '2048.0G');
 });

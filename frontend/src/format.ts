@@ -18,10 +18,16 @@ export function formatRate(value: number | null | undefined): string {
 
 export function formatRateCompact(value: number | null | undefined): string {
   if (value == null) return '—';
-  if (value >= 1024 ** 3) return (value / 1024 ** 3).toFixed(1) + 'G';
-  if (value >= 1024 ** 2) return (value / 1024 ** 2).toFixed(1) + 'M';
+  if (value >= 1024 ** 3) return scaledRateText(value / 1024 ** 3) + 'G';
+  if (value >= 1024 ** 2) return scaledRateText(value / 1024 ** 2) + 'M';
   if (value >= 1024) return Math.round(value / 1024) + 'K';
   return Math.round(value) + 'B';
+}
+
+// 一位小数遇到进位到 1024.0 时改用整数，保证速率不超过 5 个字符，悬浮条不必截断单位。
+function scaledRateText(scaled: number): string {
+  const text = scaled.toFixed(1);
+  return scaled < 1024 && text === '1024.0' ? '1024' : text;
 }
 
 export function formatPercent(value: number | null | undefined): string {
