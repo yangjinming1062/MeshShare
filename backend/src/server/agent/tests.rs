@@ -171,6 +171,57 @@ fn frame(body: &[u8]) -> Vec<u8> {
     [hash(body).as_bytes(), body].concat()
 }
 
+#[tokio::test]
+#[ignore = "benchmark using a fixed Git checkout in MESHSHARE_AGENT_BENCH_SOURCE"]
+async fn workspace_sync_benchmark() {
+    let source = PathBuf::from(std::env::var_os("MESHSHARE_AGENT_BENCH_SOURCE").unwrap());
+    let output = std::process::Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(&source)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let paths = std::str::from_utf8(&output.stdout).unwrap();
+    let mut manifest = Vec::new();
+    let mut contents = std::collections::BTreeMap::new();
+    for path in paths.split_terminator('\0') {
+        let bytes = std::fs::read(source.join(path)).unwrap();
+        let entry = item(path, &bytes);
+        contents
+            .entry(entry["digest"].as_str().unwrap().to_owned())
+            .or_insert(bytes);
+        manifest.push(entry);
+    }
+    let count = manifest.len();
+    let manifest = json!({"files": manifest});
+    let bytes = contents.values().map(Vec::len).sum::<usize>();
+    let wire: Vec<_> = contents
+        .into_iter()
+        .flat_map(|(digest, bytes)| digest.into_bytes().into_iter().chain(bytes))
+        .collect();
+    let mut samples = Vec::new();
+    for _ in 0..7 {
+        let fixture = Fixture::new().await;
+        let mut start = std::time::Instant::now();
+        let plan = fixture.plan(&manifest).await;
+        let prepare = start.elapsed();
+        start = std::time::Instant::now();
+        assert_status(
+            fixture.upload(&plan.revision, wire.clone()),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        let upload = start.elapsed();
+        start = std::time::Instant::now();
+        assert_status(fixture.commit(&plan.revision), StatusCode::OK).await;
+        let commit = start.elapsed();
+        start = std::time::Instant::now();
+        assert!(fixture.plan(&manifest).await.missing.is_empty());
+        samples.push((prepare, upload, commit, start.elapsed()));
+    }
+    eprintln!("{count} files, {bytes} unique bytes, cold prepare/upload/commit and warm prepare:\n{samples:#?}");
+}
+
 fn project() -> Value {
     let tasks = if cfg!(windows) {
         let shell = std::env::var_os("SystemRoot")
@@ -509,6 +560,55 @@ async fn concurrent_batches_wait_for_the_same_blob_writer() {
     assert_eq!(
         std::fs::read(workspace.blob_path(&digest)).unwrap(),
         contents
+    );
+}
+
+#[tokio::test]
+async fn sync_recovers_concurrent_fragmented_uploads_after_disconnect() {
+    use futures_util::stream;
+    use tokio_util::bytes::Bytes;
+
+    let fixture = Fixture::new().await;
+    let large: Vec<_> = (0..(3 * 128 * 1024)).map(|n| (n % 251) as u8).collect();
+    let manifest = |first, second| json!({ "files": [item(first, b""), item(second, &large)] });
+    let first = fixture.plan(&manifest("a", "b")).await;
+    let second = fixture.plan(&manifest("c", "d")).await;
+    let wire = [frame(b""), frame(&large)].concat();
+    let send = |revision: &str, data: Vec<u8>| {
+        let data = stream::unfold((Bytes::from(data), 0), |(mut bytes, n)| async move {
+            if bytes.is_empty() {
+                return None;
+            }
+            let len = [1, 23, 39, 16_381, 4_093][n % 5].min(bytes.len());
+            if n % 7 == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            Some((Ok::<_, io::Error>(bytes.split_to(len)), (bytes, n + 1)))
+        });
+        fixture
+            .request(Method::PUT, &format!("/sync/{revision}"))
+            .body(reqwest::Body::wrap_stream(data))
+    };
+    tokio::join!(
+        assert_status(
+            send(&first.revision, wire[..521].to_vec()),
+            StatusCode::BAD_REQUEST
+        ),
+        assert_status(send(&second.revision, wire), StatusCode::NO_CONTENT),
+    );
+    assert!(fixture.plan(&manifest("a", "b")).await.missing.is_empty());
+    for revision in [&first.revision, &second.revision] {
+        assert_status(fixture.commit(revision), StatusCode::OK).await;
+    }
+    assert_eq!(
+        std::fs::read(fixture.workspace().join("blobs").join(hash(&large))).unwrap(),
+        large
+    );
+    assert_eq!(
+        std::fs::read_dir(fixture.workspace().join("blobs"))
+            .unwrap()
+            .count(),
+        2
     );
 }
 

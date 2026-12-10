@@ -1,9 +1,14 @@
+mod clipboard_stream;
+
 use super::{validate_offer, AppState, MAX_WIRE_ERROR_LENGTH};
 use crate::model::{
     AddressInfo, ClipboardSnapshot, HardwareMetrics, NodeInfo, PeerInfo, TransferAction,
-    TransferStatus, WireMessage, METRICS_NETWORK_CAPABILITY, METRICS_SYSTEM_CAPABILITY,
+    TransferStatus, WireMessage, CLIPBOARD_STREAM_CAPABILITY, METRICS_NETWORK_CAPABILITY,
+    METRICS_SYSTEM_CAPABILITY,
 };
-use crate::runtime::{is_allowed_peer_address, valid_history_deletions, NodeRuntime};
+use crate::runtime::{
+    is_allowed_peer_address, valid_history_deletions, NodeRuntime, QueuedMessage,
+};
 use axum::{
     extract::{
         ws::{Message, WebSocket},
@@ -12,10 +17,15 @@ use axum::{
     http::{header, HeaderMap},
     response::IntoResponse,
 };
+use clipboard_stream::{clipboard_snapshot, needs_stream, IncomingClipboard, OutgoingClipboard};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::VecDeque, io, net::SocketAddr, sync::Arc, time::Duration};
 
 pub(super) const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_PEER_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const LEGACY_DIALER_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const PEER_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const PEER_QUEUE_CAPACITY: usize = 64;
 const MAX_METRIC_GPU_COUNT: usize = 64;
 const MAX_METRIC_GPU_NAME_LENGTH: usize = 256;
 const MAX_METRIC_REASON_LENGTH: usize = 512;
@@ -24,6 +34,21 @@ const MAX_METRIC_DISK_COUNT: usize = 128;
 const MAX_METRIC_DISK_NAME_LENGTH: usize = 256;
 const MAX_METRIC_DISK_PATH_LENGTH: usize = 1_024;
 const MAX_METRIC_FILESYSTEM_LENGTH: usize = 128;
+
+pub(crate) enum PeerFrame {
+    Text(String),
+    ClipboardChunk(Vec<u8>),
+}
+
+async fn send_frame<Frame, Writer>(writer: &mut Writer, frame: Frame) -> bool
+where
+    Writer: Sink<Frame> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(PEER_SEND_TIMEOUT, writer.send(frame)).await,
+        Ok(Ok(()))
+    )
+}
 
 async fn send_wire<Frame, Writer>(
     writer: &mut Writer,
@@ -36,10 +61,46 @@ where
     let Ok(body) = serde_json::to_string(&message) else {
         return false;
     };
-    matches!(
-        tokio::time::timeout(Duration::from_secs(10), writer.send(text(body))).await,
-        Ok(Ok(()))
-    )
+    send_frame(writer, text(body)).await
+}
+
+fn legacy_clipboard_json(
+    message: &WireMessage,
+    snapshot: &ClipboardSnapshot,
+    limit: usize,
+) -> Option<String> {
+    if snapshot.text.as_deref().map_or(0, str::len)
+        + snapshot.image_png.as_deref().map_or(0, str::len)
+        >= limit
+    {
+        return None;
+    }
+
+    struct FrameBuffer {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+
+    impl io::Write for FrameBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.limit - self.bytes.len() {
+                return Err(io::Error::other("旧版对端的剪贴板帧已达上限"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut buffer = FrameBuffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut buffer, message).ok()?;
+    String::from_utf8(buffer.bytes).ok()
 }
 
 pub(super) async fn websocket(
@@ -48,14 +109,15 @@ pub(super) async fn websocket(
     headers: HeaderMap,
     connect_info: Option<ConnectInfo<SocketAddr>>,
 ) -> impl IntoResponse {
-    ws.max_message_size(32 * 1024 * 1024)
-        .max_frame_size(32 * 1024 * 1024)
+    let native_peer = !headers.contains_key(header::ORIGIN);
+    ws.max_message_size(MAX_PEER_MESSAGE_BYTES)
+        .max_frame_size(MAX_PEER_MESSAGE_BYTES)
         .on_upgrade(move |socket| {
             handle_socket(
                 socket,
                 state.runtime,
                 connect_info.map(|info| info.0),
-                !headers.contains_key(header::ORIGIN),
+                native_peer,
             )
         })
 }
@@ -69,7 +131,8 @@ async fn handle_socket(
     let (mut sender, reader) = socket.split();
     let mut receiver = reader.filter_map(|frame| {
         std::future::ready(match frame {
-            Ok(Message::Text(body)) => Some(serde_json::from_str(&body).map_err(|_| ())),
+            Ok(Message::Text(body)) => Some(Ok(PeerFrame::Text(body))),
+            Ok(Message::Binary(bytes)) if native_peer => Some(Ok(PeerFrame::ClipboardChunk(bytes))),
             Ok(Message::Close(_)) | Err(_) => Some(Err(())),
             _ => None,
         })
@@ -80,13 +143,29 @@ async fn handle_socket(
     if !send_wire(&mut sender, Message::Text, hello).await {
         return;
     }
-    match tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, receiver.next()).await {
-        Ok(Some(Ok(WireMessage::Hello { node }))) if native_peer => {
+    let Ok(Some(Ok(PeerFrame::Text(body)))) =
+        tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, receiver.next()).await
+    else {
+        return;
+    };
+    let hello = serde_json::from_str(&body);
+    drop(body);
+    match hello {
+        Ok(WireMessage::Hello { node }) if native_peer => {
             if let Some(peer) = incoming_peer_from_hello(node, &runtime, remote_address) {
-                run_native_peer(&runtime, peer, sender, receiver, Message::Text, false).await;
+                run_native_peer(
+                    &runtime,
+                    peer,
+                    sender,
+                    receiver,
+                    Message::Text,
+                    Message::Binary,
+                    false,
+                )
+                .await;
             }
         }
-        Ok(Some(Ok(WireMessage::Ping { at_ms }))) => {
+        Ok(WireMessage::Ping { at_ms }) => {
             let mut events = runtime.subscribe();
             let mut clipboard = runtime.subscribe_clipboard();
             if !send_wire(&mut sender, Message::Text, WireMessage::Pong { at_ms }).await {
@@ -102,8 +181,12 @@ async fn handle_socket(
                         continue;
                     }
                     inbound = receiver.next() => match inbound {
-                        Some(Ok(WireMessage::Ping { at_ms })) => WireMessage::Pong { at_ms },
-                        Some(Ok(WireMessage::Hello { .. }) | Err(())) | None => break,
+                        Some(Ok(PeerFrame::Text(body))) => match serde_json::from_str(&body) {
+                            Ok(WireMessage::Ping { at_ms }) => WireMessage::Pong { at_ms },
+                            Ok(WireMessage::Hello { .. }) | Err(_) => break,
+                            _ => continue,
+                        },
+                        Some(Err(())) | None => break,
                         _ => continue,
                     },
                     event = events.recv() => match event {
@@ -131,13 +214,18 @@ pub(crate) async fn run_native_peer<Frame, Writer, Reader>(
     mut writer: Writer,
     mut reader: Reader,
     text: fn(String) -> Frame,
+    binary: fn(Vec<u8>) -> Frame,
     send_hello: bool,
 ) -> bool
 where
     Writer: Sink<Frame> + Unpin,
-    Reader: Stream<Item = Result<WireMessage, ()>> + Unpin,
+    Reader: Stream<Item = Result<PeerFrame, ()>> + Unpin,
 {
-    let (outgoing, mut replies) = crate::runtime::peer_channel(64);
+    let can_stream = peer
+        .capabilities
+        .iter()
+        .any(|capability| capability == CLIPBOARD_STREAM_CAPABILITY);
+    let (outgoing, mut replies) = crate::runtime::peer_channel(PEER_QUEUE_CAPACITY);
     let Some(session) = runtime.attach_peer_session(peer, outgoing) else {
         return false;
     };
@@ -154,49 +242,151 @@ where
         return false;
     }
     let peer_id = session.node_id();
-    let initial_sync = sync_peer_state(runtime, peer_id);
-    tokio::pin!(initial_sync);
-    let mut syncing = true;
-    let mut maintenance = tokio::time::interval(Duration::from_secs(1));
-    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_pong = tokio::time::Instant::now();
-    while !runtime.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-        let message = tokio::select! {
-            _ = &mut initial_sync, if syncing => {
-                syncing = false;
-                continue;
+    let last_pong = parking_lot::Mutex::new(tokio::time::Instant::now());
+    let read = async {
+        let mut incoming: Option<IncomingClipboard> = None;
+        let mut deadline = tokio::time::Instant::now();
+        loop {
+            let frame = tokio::select! {
+                frame = reader.next() => frame,
+                _ = tokio::time::sleep_until(deadline), if incoming.is_some() => break,
+            };
+            match frame {
+                Some(Ok(PeerFrame::Text(body))) => {
+                    let message = serde_json::from_str(&body);
+                    drop(body);
+                    match message {
+                        Ok(WireMessage::ClipboardStreamStart(start))
+                            if can_stream && incoming.is_none() =>
+                        {
+                            let Some(stream) = IncomingClipboard::new(start) else {
+                                break;
+                            };
+                            incoming = Some(stream);
+                        }
+                        Ok(message) => {
+                            if matches!(&message, WireMessage::Pong { .. }) {
+                                *last_pong.lock() = tokio::time::Instant::now();
+                            }
+                            if !handle_wire_message(message, runtime, peer_id).await {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                Some(Ok(PeerFrame::ClipboardChunk(bytes))) => {
+                    if !incoming
+                        .as_mut()
+                        .is_some_and(|stream| stream.append(&bytes))
+                    {
+                        break;
+                    }
+                }
+                _ => break,
             }
-            _ = maintenance.tick() => {
-                runtime.flush_clipboard_resync(peer_id);
-                runtime.flush_history_deletions(peer_id);
-                continue;
-            }
-            _ = heartbeat.tick() => {
-                if last_pong.elapsed() > Duration::from_secs(30) {
+            deadline = tokio::time::Instant::now() + PEER_SEND_TIMEOUT + Duration::from_secs(5);
+            if incoming.as_ref().is_some_and(IncomingClipboard::complete) {
+                let Ok(snapshot) = incoming.take().unwrap().finish() else {
                     break;
-                }
-                WireMessage::Ping { at_ms: crate::clock::now_millis() }
+                };
+                runtime.touch_peer(peer_id);
+                receive_clipboard(runtime, peer_id, snapshot).await;
             }
-            message = replies.recv() => {
-                let Some(message) = message else { break };
-                message
-            }
-            inbound = reader.next() => {
-                let Some(Ok(message)) = inbound else { break };
-                if matches!(&message, WireMessage::Pong { .. }) {
-                    last_pong = tokio::time::Instant::now();
-                }
-                if !handle_wire_message(message, runtime, peer_id).await {
-                    break;
-                }
-                continue;
-            }
-        };
-        if !send_wire(&mut writer, text, message).await {
-            break;
         }
+    };
+    let write = async {
+        let legacy_limit = if send_hello {
+            MAX_PEER_MESSAGE_BYTES
+        } else {
+            LEGACY_DIALER_FRAME_BYTES
+        };
+        let initial_sync = sync_peer_state(runtime, peer_id);
+        tokio::pin!(initial_sync);
+        let mut syncing = true;
+        let mut maintenance = tokio::time::interval(Duration::from_secs(1));
+        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut active_clipboard: Option<(OutgoingClipboard, QueuedMessage)> = None;
+        let mut deferred_clipboards = VecDeque::new();
+        while !runtime.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            let queued = tokio::select! {
+                _ = &mut initial_sync, if syncing => {
+                    syncing = false;
+                    continue;
+                }
+                _ = maintenance.tick() => {
+                    runtime.flush_clipboard_resync(peer_id);
+                    runtime.flush_history_deletions(peer_id);
+                    continue;
+                }
+                _ = heartbeat.tick() => {
+                    if last_pong.lock().elapsed() > Duration::from_secs(30) {
+                        break;
+                    }
+                    if !send_wire(&mut writer, text, WireMessage::Ping { at_ms: crate::clock::now_millis() }).await {
+                        break;
+                    }
+                    continue;
+                }
+                next = replies.recv_queued() => {
+                    let Some(queued) = next else { break };
+                    if (active_clipboard.is_some() || !deferred_clipboards.is_empty())
+                        && matches!(&queued.message, WireMessage::ClipboardSnapshot { .. } | WireMessage::ClipboardUpdate { .. })
+                    {
+                        if deferred_clipboards.len() < PEER_QUEUE_CAPACITY {
+                            deferred_clipboards.push_back(queued);
+                        } else {
+                            runtime.mark_clipboard_resync(peer_id);
+                        }
+                        continue;
+                    }
+                    queued
+                }
+                _ = std::future::ready(()), if active_clipboard.is_none() && !deferred_clipboards.is_empty() => {
+                    deferred_clipboards.pop_front().unwrap()
+                }
+                _ = std::future::ready(()), if active_clipboard.is_some() => {
+                    let (stream, _) = active_clipboard.as_mut().unwrap();
+                    if let Some(chunk) = stream.next() {
+                        if !send_frame(&mut writer, binary(chunk)).await {
+                            break;
+                        }
+                    } else {
+                        active_clipboard = None;
+                    }
+                    continue;
+                }
+            };
+            if let Some(snapshot) = clipboard_snapshot(&queued.message).filter(needs_stream) {
+                if can_stream {
+                    let (start, stream) = OutgoingClipboard::new(snapshot);
+                    if !send_wire(&mut writer, text, WireMessage::ClipboardStreamStart(start)).await
+                    {
+                        break;
+                    }
+                    active_clipboard = Some((stream, queued));
+                    continue;
+                }
+                let Some(body) = legacy_clipboard_json(&queued.message, &snapshot, legacy_limit)
+                else {
+                    eprintln!("对端 {peer_id} 不支持大剪贴板分块，本次内容需对端升级后同步");
+                    continue;
+                };
+                if !send_frame(&mut writer, text(body)).await {
+                    break;
+                }
+            } else if !send_wire(&mut writer, text, queued.message).await {
+                break;
+            }
+        }
+    };
+    // 大消息写满 TCP 缓冲时仍须读取，双方才能同时发送。
+    tokio::select! {
+        _ = read => {}
+        _ = write => {}
     }
     true
 }
@@ -293,6 +483,7 @@ pub(crate) async fn handle_wire_message(
         WireMessage::Pong { .. }
         | WireMessage::ClipboardChanged { .. }
         | WireMessage::TransferHistoryDeleted { .. } => {}
+        WireMessage::ClipboardStreamStart(_) => return false,
         WireMessage::ClipboardUpdate { event } => {
             receive_clipboard(runtime, peer_id, event.into_snapshot(String::new())).await;
         }

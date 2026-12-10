@@ -1,12 +1,12 @@
 use super::{
     bind_addresses, bindable_addresses, default_node_name, interface_rank, is_cellular_interface,
     is_placeholder_node_name, load_or_create_config, load_or_create_config_with_hostname,
-    mobile_ca_url, network_addresses, network_addresses_for_bound, peer_channel,
-    prune_clipboard_history_records_with_limit, sync_node_name, valid_history_deletions,
-    ClipboardSnapshotRead, NodeProfile, NodeRuntime, PeerEndpoint, PeerEndpointSource,
-    UpdateFrequency, CLIPBOARD_HISTORY_FILE, CLIPBOARD_PAYLOAD_DIR, DESKTOP_TEMP_MARKER_DIR,
-    MAX_MOBILE_TRANSFER_RECORDS, TRANSFER_ACCEPTED_IDLE_TIMEOUT_MS, TRANSFER_ACTIVITY_TIMEOUT_MS,
-    TRANSFER_HISTORY_FILE, TRANSFER_HISTORY_LIMIT,
+    mobile_ca_url, network_addresses, peer_channel, prune_clipboard_history_records_with_limit,
+    sync_node_name, valid_history_deletions, ClipboardSnapshotRead, NodeProfile, NodeRuntime,
+    PeerEndpoint, PeerEndpointSource, UpdateFrequency, CLIPBOARD_HISTORY_FILE,
+    CLIPBOARD_PAYLOAD_DIR, DESKTOP_TEMP_MARKER_DIR, MAX_MOBILE_TRANSFER_RECORDS,
+    TRANSFER_ACCEPTED_IDLE_TIMEOUT_MS, TRANSFER_ACTIVITY_TIMEOUT_MS, TRANSFER_HISTORY_FILE,
+    TRANSFER_HISTORY_LIMIT,
 };
 use crate::model::{
     AddressInfo, ClipboardEvent, ClipboardHistoryMode, ClipboardSnapshot, DiskMetrics,
@@ -123,7 +123,7 @@ fn bound_addresses_publish_only_network_ipv4_in_access_order() {
     ]
     .into_iter()
     .collect();
-    let addresses = network_addresses_for_bound(37880, &bound);
+    let addresses = network_addresses(37880, &bound, &HashMap::new());
     assert_eq!(
         addresses
             .iter()
@@ -615,6 +615,7 @@ fn existing_install_opens_its_saved_identity_permissions_and_history() {
     assert_eq!(node.clipboard_history_settings().count, 42);
     assert_eq!(
         node.clipboard_history_detail("copy")
+            .unwrap()
             .unwrap()
             .snapshot
             .text
@@ -1392,6 +1393,37 @@ fn transfer_history_survives_restart_and_ignores_corruption() {
         .expect("start with corrupt history");
     assert!(recovered.transfer_history_snapshot(None).is_empty());
     let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn transfer_history_keeps_the_last_durable_snapshot_on_write_failure() {
+    let path = temp_data_dir();
+    let runtime = NodeRuntime::new(path.clone(), 0, "test".into()).unwrap();
+    assert!(runtime.add_transfer(incoming_history_offer(&runtime, "saved", "peer-a")));
+    runtime
+        .fail_transfer("saved", "interrupted".into(), TransferStatus::Failed)
+        .unwrap();
+    let history_file = path.join(TRANSFER_HISTORY_FILE);
+    let backup = path.join("history-backup");
+    let saved = runtime.transfer_history_snapshot(None);
+    std::fs::rename(&history_file, &backup).unwrap();
+    std::fs::create_dir(&history_file).unwrap();
+
+    complete_incoming(&runtime, "new", "peer-a");
+    runtime
+        .retry_transfer("saved", TransferStatus::Waiting)
+        .unwrap();
+    assert_eq!(runtime.transfer_history_snapshot(None), saved);
+    assert_eq!(
+        runtime.transfer("new").unwrap().progress.status,
+        TransferStatus::Completed
+    );
+
+    std::fs::remove_dir(&history_file).unwrap();
+    std::fs::rename(backup, history_file).unwrap();
+    let restarted = NodeRuntime::new(path.clone(), 0, "test".into()).unwrap();
+    assert_eq!(restarted.transfer_history_snapshot(None), saved);
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
@@ -2978,6 +3010,58 @@ fn local_clipboard_accepts_png_payloads() {
 }
 
 #[test]
+fn clipboard_never_accepts_only_text_from_oversized_mixed_input() {
+    let path = temp_data_dir();
+    let runtime = NodeRuntime::new(path.clone(), 0, "test".into()).unwrap();
+    let previous = runtime
+        .create_local_clipboard_named(Some("previous".into()), None, "local".into())
+        .unwrap();
+    let outcome = runtime.create_local_clipboard_named(
+        Some("caption".into()),
+        Some(vec![0; crate::model::CLIPBOARD_IMAGE_LIMIT + 1]),
+        "local".into(),
+    );
+    assert!(matches!(
+        outcome,
+        Err(super::ClipboardWriteError::Invalid(_))
+    ));
+    assert_eq!(
+        runtime.clipboard_snapshot().unwrap().event_id,
+        previous.event_id
+    );
+    assert_eq!(runtime.clipboard_history_list(None).unwrap().items.len(), 1);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn unreadable_clipboard_history_is_reported_and_does_not_change_current() {
+    let path = temp_data_dir();
+    let runtime = NodeRuntime::new(path.clone(), 0, "test".into()).unwrap();
+    let saved = runtime
+        .create_local_clipboard_named(Some("saved copy".into()), None, "local".into())
+        .unwrap();
+    let payload = runtime.clipboard_history.lock().records[0]
+        .text_path
+        .clone()
+        .unwrap();
+    std::fs::remove_file(super::clipboard_payload_dir(&path).join(payload)).unwrap();
+    assert!(runtime.clipboard_history_detail(&saved.event_id).is_err());
+    assert!(matches!(
+        runtime.restore_clipboard_history(&saved.event_id),
+        Err(super::ClipboardWriteError::Storage(_))
+    ));
+    assert_eq!(
+        runtime.clipboard_snapshot().unwrap().event_id,
+        saved.event_id
+    );
+    assert!(runtime
+        .restore_clipboard_history("missing")
+        .unwrap()
+        .is_none());
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn persisted_current_snapshot_advances_clock_after_restart() {
     let path = temp_data_dir();
     let runtime = NodeRuntime::new(path.clone(), 0, env!("CARGO_PKG_VERSION").into())
@@ -3239,12 +3323,12 @@ fn clipboard_history_thumbnail_is_generated_and_cleaned_up() {
         .expect("create image clipboard event");
 
     let thumbnail = runtime
-        .clipboard_history_thumbnail(&event.event_id)
+        .read_clipboard_history_thumbnail(&event.event_id)
         .expect("thumbnail");
     let decoded = image::load_from_memory(&thumbnail).expect("decode thumbnail");
     assert_eq!((decoded.width(), decoded.height()), (96, 72));
     assert!(runtime
-        .clipboard_history_thumbnail(&event.event_id)
+        .read_clipboard_history_thumbnail(&event.event_id)
         .is_some());
 
     let payload_dir = path.join(CLIPBOARD_PAYLOAD_DIR);
@@ -3260,9 +3344,11 @@ fn clipboard_history_thumbnail_is_generated_and_cleaned_up() {
         .event_id
         .clone();
     assert!(runtime
-        .clipboard_history_thumbnail(&text_event_id)
+        .read_clipboard_history_thumbnail(&text_event_id)
         .is_none());
-    assert!(runtime.clipboard_history_thumbnail("missing").is_none());
+    assert!(runtime
+        .read_clipboard_history_thumbnail("missing")
+        .is_none());
 
     runtime.clear_clipboard_history().expect("clear history");
     assert_eq!(
@@ -3358,6 +3444,7 @@ fn clipboard_history_write_failure_keeps_previous_record_and_payload() {
     std::fs::remove_dir(&history_path).expect("remove blocking directory");
     let detail = runtime
         .clipboard_history_detail(&old.event_id)
+        .expect("read clipboard detail")
         .expect("old history detail");
     assert_eq!(detail.snapshot.text.as_deref(), Some("old"));
     let _ = std::fs::remove_dir_all(path);
@@ -3825,10 +3912,52 @@ async fn outgoing_staging_survives_until_upload_starts() {
         .unwrap()
         .1
         .is_none());
-    runtime
-        .stopping
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    runtime.mark_stopping();
     let _ = std::fs::remove_dir_all(data_dir);
+}
+
+#[tokio::test]
+async fn outgoing_supervisor_wakes_for_acceptance_and_reconciliation() {
+    use futures_util::FutureExt;
+
+    let path = temp_data_dir();
+    let runtime = NodeRuntime::new(path.clone(), 0, "test".into()).unwrap();
+    let item = outgoing_test_item("payload.bin", b"pending");
+    let stage = || {
+        let offer = outgoing_test_offer(&runtime.node_id(), "receiver", vec![item.clone()]);
+        runtime.begin_outgoing_staging(offer.clone()).unwrap();
+        offer.transfer_id
+    };
+    let expired = stage();
+    Arc::make_mut(runtime.staged_outgoing.lock().get_mut(&expired).unwrap()).created_at_ms -=
+        super::OUTGOING_STAGING_RETENTION_MS + 1;
+    let [accepted, reconciled] = std::array::from_fn(|_| {
+        let id = stage();
+        runtime
+            .mark_outgoing_item_staged(&id, &item.item_id, item.sha256.clone())
+            .unwrap();
+        runtime.start_staged_transfer(&id).unwrap();
+        id
+    });
+    let mut supervisor = std::pin::pin!(runtime.run_outgoing_upload_supervisor());
+    assert!(supervisor.as_mut().now_or_never().is_none());
+    assert!(runtime.outgoing_staging_counts(&expired).is_none());
+    assert!(runtime.outgoing_uploads.lock().is_empty());
+
+    runtime.mark_transfer_accepted(&accepted, 0).unwrap();
+    assert!(supervisor.as_mut().now_or_never().is_none());
+    assert!(runtime.outgoing_uploads.lock().contains(&accepted));
+
+    let mut progress = runtime.transfer(&reconciled).unwrap().progress;
+    progress.retry_count = 1;
+    progress.status = TransferStatus::Accepted;
+    assert!(runtime.apply_peer_progress("receiver", progress, None));
+    assert!(supervisor.as_mut().now_or_never().is_none());
+    assert!(runtime.outgoing_uploads.lock().contains(&reconciled));
+
+    runtime.mark_stopping();
+    assert!(supervisor.as_mut().now_or_never().is_some());
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 async fn wait_for_outgoing_record(
@@ -3885,6 +4014,196 @@ async fn outgoing_receiver_fixture() -> (
         .expect("create sender runtime");
     register_peer_endpoint(&sender, receiver.node_info());
     (receiver, sender, address, server, sender_dir)
+}
+
+#[tokio::test]
+async fn cancelled_outgoing_prepares_release_queued_sources_before_a_slot_is_free() {
+    let path = temp_data_dir();
+    let runtime = NodeRuntime::new(path.clone(), 0, "test".into()).unwrap();
+    let source = path.join("source.txt");
+    std::fs::write(&source, b"queued source").unwrap();
+    let available_slots = runtime.outgoing_hash_slots.available_permits();
+    let slots = runtime
+        .outgoing_hash_slots
+        .clone()
+        .acquire_many_owned(available_slots.try_into().unwrap())
+        .await
+        .unwrap();
+    let owners = Arc::strong_count(&runtime);
+
+    for _ in 0..16 {
+        let preparing = runtime
+            .begin_outgoing_paths("receiver".into(), vec![source.display().to_string()])
+            .unwrap();
+        tokio::task::yield_now().await;
+        runtime.cancel_outgoing_prepare(&preparing.transfer_id);
+        assert!(runtime
+            .outgoing_prepare_view(&preparing.transfer_id)
+            .is_none());
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while Arc::strong_count(&runtime) != owners {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("已取消的清单不应继续等待摘要槽位");
+    assert_eq!(runtime.outgoing_hash_slots.available_permits(), 0);
+    drop(slots);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn outgoing_upload_waits_for_verified_address_after_a_misdirected_response() {
+    use axum::{http::StatusCode, response::IntoResponse, routing, Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let data = tempfile::tempdir().unwrap();
+    let sender = NodeRuntime::new(data.path().join("sender"), 0, "test".into()).unwrap();
+    let receiver = NodeRuntime::new(data.path().join("receiver"), 0, "test".into()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut node = receiver.node_info();
+    node.port = listener.local_addr().unwrap().port();
+    register_peer_endpoint(&sender, node.clone());
+
+    let probes = Arc::new(AtomicUsize::new(0));
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let routes = Router::new()
+        .route(
+            "/api/v1/info",
+            routing::get({
+                let probes = probes.clone();
+                move || async move {
+                    if probes.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Json(node).into_response()
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/transfers/:transfer_id/items/:item_id",
+            routing::put({
+                let uploads = uploads.clone();
+                move || async move {
+                    uploads.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::MISDIRECTED_REQUEST
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+    let bytes = b"staged fixture";
+    let item = outgoing_test_item("fixture.bin", bytes);
+    let offer = outgoing_test_offer(&sender.node_id(), &receiver.node_id(), vec![item.clone()]);
+    let id = &offer.transfer_id;
+    sender.begin_outgoing_staging(offer.clone()).unwrap();
+    let path = sender.outgoing_staged_target(id, &item.item_id).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    sender
+        .mark_outgoing_item_staged(id, &item.item_id, item.sha256)
+        .unwrap();
+    sender.start_staged_transfer(id).unwrap();
+    sender.mark_transfer_accepted(id, 0).unwrap();
+
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        sender.upload_outgoing_transfer(id),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(error.contains("无法重新验证接收端节点"));
+    assert_eq!(uploads.load(Ordering::SeqCst), 1);
+    assert!(probes.load(Ordering::SeqCst) > 1);
+    assert_eq!(
+        sender.transfer(id).unwrap().progress.status,
+        TransferStatus::Failed
+    );
+    assert!(path.exists());
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn outgoing_upload_refinds_a_receiver_that_moved_between_info_and_put() {
+    use axum::{http::StatusCode, response::IntoResponse, routing, Json, Router};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let (receiver, sender, _, live_task, sender_dir) = outgoing_receiver_fixture().await;
+    let live = receiver.node_info();
+    let stale_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut stale = live.clone();
+    stale.port = stale_listener.local_addr().unwrap().port();
+    register_peer_endpoint(&sender, stale.clone());
+    let discovering_sender = sender.clone();
+    let moved = Arc::new(AtomicBool::new(false));
+    let reject_before_rediscovery = moved.clone();
+    let stale_routes = Router::new()
+        .route(
+            "/api/v1/info",
+            routing::get(move || async move {
+                if moved.load(Ordering::SeqCst) {
+                    register_peer_endpoint(&discovering_sender, live);
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                } else {
+                    Json(stale).into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/transfers/:transfer_id/items/:item_id",
+            routing::put(move || async move {
+                assert!(!reject_before_rediscovery.swap(true, Ordering::SeqCst));
+                StatusCode::MISDIRECTED_REQUEST
+            }),
+        );
+    let stale_task = tokio::spawn(async move {
+        axum::serve(stale_listener, stale_routes).await.unwrap();
+    });
+
+    let bytes = b"upload after endpoint rotation";
+    let item = outgoing_test_item("payload.bin", bytes);
+    let offer = outgoing_test_offer(&sender.node_id(), &receiver.node_id(), vec![item.clone()]);
+    let id = &offer.transfer_id;
+    sender.begin_outgoing_staging(offer.clone()).unwrap();
+    std::fs::write(
+        sender.outgoing_staged_target(id, &item.item_id).unwrap(),
+        bytes,
+    )
+    .unwrap();
+    sender
+        .mark_outgoing_item_staged(id, &item.item_id, item.sha256)
+        .unwrap();
+    sender.start_staged_transfer(id).unwrap();
+    sender.mark_transfer_accepted(id, 0).unwrap();
+    receiver.add_transfer(offer.clone());
+    let destination = receiver.data_dir.join("received");
+    std::fs::create_dir_all(&destination).unwrap();
+    receiver
+        .set_transfer_acceptance(id, destination.clone())
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), sender.upload_outgoing_transfer(id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read(destination.join("payload.bin")).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        sender.transfer(id).unwrap().progress.status,
+        TransferStatus::Completed
+    );
+    for task in [stale_task, live_task] {
+        task.abort();
+        let _ = task.await;
+    }
+    std::fs::remove_dir_all(sender_dir).unwrap();
+    std::fs::remove_dir_all(&receiver.data_dir).unwrap();
 }
 
 #[tokio::test]

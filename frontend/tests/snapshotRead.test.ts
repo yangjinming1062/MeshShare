@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { snapshotRead } from '../src/snapshotRead.ts';
+import { desktopOverviewDue, snapshotRead } from '../src/snapshotRead.ts';
+
+test('desktop idle reconciliation runs once per six polling ticks and interactive views still read every tick', () => {
+  for (const interactive of [false, true]) {
+    const times: number[] = [];
+    let last = 0;
+    for (let now = 2500; now <= 60_000; now += 2500) {
+      if (!desktopOverviewDue(now - last, interactive)) continue;
+      last = now;
+      times.push(now);
+    }
+    assert.deepEqual(times, interactive
+      ? Array.from({ length: 24 }, (_, index) => (index + 1) * 2500)
+      : [15_000, 30_000, 45_000, 60_000]);
+  }
+});
 
 test('concurrent timers share one read and later events request one fresh snapshot', async () => {
   const finishes: Array<() => void> = [];

@@ -48,7 +48,7 @@ meshshare-cli wait /private/path/invite.json JOB_ID
 meshshare-cli fetch /private/path/invite.json JOB_ID report ./report.json
 ```
 
-使用 `sync` 返回的 `revision` 和 `run` 返回的 `job_id`。Git 目录会同步已跟踪文件和未忽略的新文件，包含本地已保存的未提交改动，已删除的文件从下一份工作副本消失。稀疏检出时请先检出需要同步的文件，或用 `--exclude RELATIVE_PATH` 显式排除。同步逐项读取工作树，请在修改完成后开始同步。扫描检测到文件变动时会终止并指出路径。其他目录会选择普通文件。可重复使用 `--exclude RELATIVE_PATH` 缩小同步范围，例如跳过依赖和构建缓存。工作区同步使用普通文件与跨平台相对路径。
+使用 `sync` 返回的 `revision` 和 `run` 返回的 `job_id`。Git 目录会同步已跟踪文件和未忽略的新文件，包含本地已保存的未提交改动，已删除的文件从下一份工作副本消失。稀疏检出时请先检出需要同步的文件，或用 `--exclude RELATIVE_PATH` 显式排除。同步逐项读取工作树，请在修改完成后开始同步。扫描检测到文件内容或元数据发生变动时会终止并指出路径，其中 Unix 检查包括可执行权限。其他目录会选择普通文件。可重复使用 `--exclude RELATIVE_PATH` 缩小同步范围，例如跳过依赖和构建缓存。工作区同步使用普通文件与跨平台相对路径。
 
 从 Windows 同步 Git 工作树时，可执行位取自 Git 索引。需要在 Linux 或 macOS 上直接运行的脚本可用 `git update-index --chmod=+x PATH` 标记。
 

@@ -242,28 +242,6 @@ pub(super) fn interface_rank(name: &str) -> u8 {
     1
 }
 
-pub(super) fn interface_names() -> HashMap<Ipv4Addr, String> {
-    let mut names = HashMap::new();
-    match if_addrs::get_if_addrs() {
-        Ok(interfaces) => {
-            for interface in interfaces {
-                if let IpAddr::V4(address) = interface.ip() {
-                    names.entry(address).or_insert(interface.name);
-                }
-            }
-        }
-        Err(error) => eprintln!("读取本机网卡名称失败：{error}"),
-    }
-    names
-}
-
-pub(super) fn network_addresses_for_bound(
-    port: u16,
-    bound: &BTreeSet<Ipv4Addr>,
-) -> Vec<AddressInfo> {
-    network_addresses(port, bound, &interface_names())
-}
-
 pub(super) fn network_addresses(
     port: u16,
     bound: &BTreeSet<Ipv4Addr>,
@@ -308,21 +286,56 @@ pub(super) fn network_addresses(
     addresses
 }
 
-pub fn bind_addresses() -> BTreeSet<Ipv4Addr> {
-    let mut addresses = BTreeSet::from([Ipv4Addr::LOCALHOST]);
-    match if_addrs::get_if_addrs() {
-        Ok(interfaces) => {
-            addresses.extend(bindable_addresses(
-                NodeProfile::current(),
-                interfaces.into_iter().map(|interface| {
-                    let ip = interface.ip();
-                    (interface.name, ip)
-                }),
-            ));
-        }
-        Err(error) => eprintln!("读取本机网卡失败：{error}"),
+pub(crate) struct ListenerInterfaces {
+    pub(crate) candidates: BTreeSet<Ipv4Addr>,
+    names: HashMap<Ipv4Addr, String>,
+}
+
+impl ListenerInterfaces {
+    pub(crate) fn read(profile: NodeProfile) -> Self {
+        Self::from_interfaces(profile, read_interfaces())
     }
+
+    pub(crate) fn from_interfaces(
+        profile: NodeProfile,
+        interfaces: impl IntoIterator<Item = (String, IpAddr)>,
+    ) -> Self {
+        let mut candidates = BTreeSet::from([Ipv4Addr::LOCALHOST]);
+        let mut names = HashMap::new();
+        for (name, ip) in interfaces {
+            let IpAddr::V4(address) = ip else { continue };
+            if !is_network_ipv4(address) {
+                continue;
+            }
+            if allowed_interface(profile, &name) {
+                candidates.insert(address);
+            }
+            names.entry(address).or_insert(name);
+        }
+        Self { candidates, names }
+    }
+}
+
+fn read_interfaces() -> impl Iterator<Item = (String, IpAddr)> {
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_else(|error| {
+        eprintln!("读取本机网卡失败：{error}");
+        Vec::new()
+    });
+    interfaces.into_iter().map(|interface| {
+        let ip = interface.ip();
+        (interface.name, ip)
+    })
+}
+
+pub fn bind_addresses() -> BTreeSet<Ipv4Addr> {
+    let mut addresses = bindable_addresses(NodeProfile::current(), read_interfaces());
+    addresses.insert(Ipv4Addr::LOCALHOST);
     addresses
+}
+
+fn allowed_interface(profile: NodeProfile, name: &str) -> bool {
+    // Android 的 socket 跟随 Wi-Fi/以太网，无法在蜂窝地址或系统 VPN 地址上监听。
+    !profile.is_android() || !(is_cellular_interface(name) || is_android_vpn_interface(name))
 }
 
 pub(super) fn bindable_addresses(
@@ -331,10 +344,7 @@ pub(super) fn bindable_addresses(
 ) -> BTreeSet<Ipv4Addr> {
     interfaces
         .into_iter()
-        // 蜂窝地址在局域网内没有可达意义，Android 上也不应让节点绑定到运营商地址。
-        .filter(|(name, _)| !(profile.is_android() && is_cellular_interface(name)))
-        // Android 原生插件会把进程 socket 固定到 Wi-Fi/以太网；VPN 地址不能在该网络上监听。
-        .filter(|(name, _)| !(profile.is_android() && is_android_vpn_interface(name)))
+        .filter(|(name, _)| allowed_interface(profile, name))
         .filter_map(|(_, ip)| match ip {
             IpAddr::V4(address) if is_network_ipv4(address) => Some(address),
             _ => None,
@@ -343,14 +353,15 @@ pub(super) fn bindable_addresses(
 }
 
 impl NodeRuntime {
-    pub fn set_listening_addresses(
+    pub(crate) fn set_listening_addresses(
         &self,
         http: &BTreeSet<Ipv4Addr>,
         https: impl Iterator<Item = Ipv4Addr>,
         https_port: u16,
+        interfaces: &ListenerInterfaces,
     ) {
         let mut node = self.node.write();
-        node.addresses = network_addresses_for_bound(node.port, http);
+        node.addresses = network_addresses(node.port, http, &interfaces.names);
         node.mobile_addresses = https
             .filter(|ip| http.contains(ip) && is_network_ipv4(*ip))
             .map(|ip| AddressInfo {
@@ -360,5 +371,37 @@ impl NodeRuntime {
                 kind: "mobile_https".to_string(),
             })
             .collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listener_candidates_and_advertisement_use_the_same_interfaces() {
+        let cellular = Ipv4Addr::new(10, 136, 144, 220);
+        let bridge = Ipv4Addr::new(172, 20, 0, 1);
+        let wifi = Ipv4Addr::new(192, 168, 1, 20);
+        let interfaces = || {
+            [("rmnet0", cellular), ("docker0", bridge), ("wlan0", wifi)]
+                .map(|(name, address)| (name.into(), address.into()))
+        };
+        let android = ListenerInterfaces::from_interfaces(NodeProfile::Android, interfaces());
+        assert_eq!(
+            android.candidates,
+            BTreeSet::from([Ipv4Addr::LOCALHOST, bridge, wifi])
+        );
+        let desktop = ListenerInterfaces::from_interfaces(NodeProfile::Desktop, interfaces());
+        assert!(desktop.candidates.contains(&cellular));
+        let active = BTreeSet::from([Ipv4Addr::LOCALHOST, bridge, wifi]);
+        let addresses = network_addresses(37880, &active, &desktop.names);
+        assert_eq!(
+            addresses
+                .iter()
+                .map(|address| address.address.as_str())
+                .collect::<Vec<_>>(),
+            ["192.168.1.20", "172.20.0.1"]
+        );
     }
 }

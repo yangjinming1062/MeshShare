@@ -8,7 +8,7 @@
   import { clipboardHistoryKind, formatHistoryTime, formatSize } from '../format';
   import type { ClipboardHistoryDetail, ClipboardHistoryItem } from '../types';
 
-  export let open: boolean;
+  export let open = false;
   export let items: ClipboardHistoryItem[];
   export let selected: ClipboardHistoryDetail | null;
   export let detailLoading: boolean;
@@ -24,9 +24,12 @@
   let searchEl: HTMLInputElement | null = null;
   let listEl: HTMLDivElement | null = null;
 
-  $: filtered = filterClipboardHistory(items, query);
+  $: if (!open) {
+    query = '';
+    failedThumbs = new Set<string>();
+  }
+  $: filtered = open ? filterClipboardHistory(items, query) : [];
   $: selectedId = selected?.item.event_id ?? '';
-  $: if (!open && query) updateQuery('');
   $: if (selectedId) void revealSelected();
 
   function updateQuery(value: string) {
@@ -37,6 +40,11 @@
   function clearQuery() {
     updateQuery('');
     searchEl?.focus();
+  }
+
+  async function focusSearch() {
+    await tick();
+    if (open) searchEl?.focus();
   }
 
   async function revealSelected() {
@@ -77,118 +85,120 @@
   }
 </script>
 
-<Dialog {open} title="剪贴板历史" width={840} bodyClass="sheet-body--clip-history" {onClose} onOpened={() => searchEl?.focus()}>
-  <div class="clip-history" class:is-detail={!!selected}>
-    <div class="clip-history-toolbar">
-      <div class="clip-history-search">
-        <span class="clip-history-search-icon" aria-hidden="true"><Icon name="search" size={14} /></span>
-        <input
-          bind:this={searchEl}
-          class="field"
-          type="search"
-          placeholder="搜索文字、来源或类型"
-          aria-label="搜索剪贴板历史"
-          autocomplete="off"
-          spellcheck="false"
-          value={query}
-          on:input={(event) => updateQuery(event.currentTarget.value)}
-          on:keydown={handleSearchKey}
-        />
-        {#if query}
-          <button type="button" class="btn-icon clip-history-search-clear" aria-label="清空搜索" on:click={clearQuery}>
-            <Icon name="close" size={13} />
-          </button>
-        {/if}
-      </div>
-      <span class="clip-history-count" role="status">
-        {#if query}{filtered.length} / {items.length} 条{:else}{items.length} 条{#if retentionLabel} · {retentionLabel}{/if}{/if}
-      </span>
-    </div>
-
-    <div class="clip-history-panes">
-      <div class="clip-history-list" bind:this={listEl}>
-        {#each filtered as item (item.event_id)}
-          <button
-            type="button"
-            class="clip-history-row"
-            aria-current={selectedId === item.event_id ? 'true' : undefined}
-            aria-label={rowLabel(item)}
-            title={item.text_preview ?? ''}
-            on:click={() => onSelect(item)}
-          >
-            <span class="clip-history-tile" aria-hidden="true">
-              {#if item.has_image && !failedThumbs.has(item.event_id)}
-                <img
-                  src={clipboardHistoryThumbnailUrl(item.event_id)}
-                  alt=""
-                  loading="lazy"
-                  decoding="async"
-                  on:error={() => markThumbFailed(item.event_id)}
-                />
-              {:else if item.has_image}
-                <span class="clip-history-tile-label">PNG</span>
-              {:else}
-                <span class="clip-history-tile-label">T</span>
-              {/if}
-            </span>
-            <span class="clip-history-copy">
-              <span class="clip-history-primary">{previewText(item)}</span>
-              <span class="clip-history-meta">{item.source_name} · {formatSize(item.size_bytes)}</span>
-            </span>
-            <span class="clip-history-time">{formatHistoryTime(item.updated_at_ms)}</span>
-          </button>
-        {:else}
+<Dialog {open} title="剪贴板历史" width={840} bodyClass="sheet-body--clip-history" {onClose} onOpened={focusSearch}>
+  {#if open}
+    <div class="clip-history" class:is-detail={!!selected}>
+      <div class="clip-history-toolbar">
+        <div class="clip-history-search">
+          <span class="clip-history-search-icon" aria-hidden="true"><Icon name="search" size={14} /></span>
+          <input
+            bind:this={searchEl}
+            class="field"
+            type="search"
+            placeholder="搜索文字、来源或类型"
+            aria-label="搜索剪贴板历史"
+            autocomplete="off"
+            spellcheck="false"
+            value={query}
+            on:input={(event) => updateQuery(event.currentTarget.value)}
+            on:keydown={handleSearchKey}
+          />
           {#if query}
-            <div class="clip-history-placeholder">
-              <strong>没有匹配「{query}」的记录</strong>
-              <button type="button" class="btn btn-ghost btn-sm" on:click={clearQuery}>清空搜索</button>
+            <button type="button" class="btn-icon clip-history-search-clear" aria-label="清空搜索" on:click={clearQuery}>
+              <Icon name="close" size={13} />
+            </button>
+          {/if}
+        </div>
+        <span class="clip-history-count" role="status">
+          {#if query}{filtered.length} / {items.length} 条{:else}{items.length} 条{#if retentionLabel} · {retentionLabel}{/if}{/if}
+        </span>
+      </div>
+
+      <div class="clip-history-panes">
+        <div class="clip-history-list" bind:this={listEl}>
+          {#each filtered as item (item.event_id)}
+            <button
+              type="button"
+              class="clip-history-row"
+              aria-current={selectedId === item.event_id ? 'true' : undefined}
+              aria-label={rowLabel(item)}
+              title={item.text_preview ?? ''}
+              on:click={() => onSelect(item)}
+            >
+              <span class="clip-history-tile" aria-hidden="true">
+                {#if item.has_image && !failedThumbs.has(item.event_id)}
+                  <img
+                    src={clipboardHistoryThumbnailUrl(item.event_id)}
+                    alt=""
+                    loading="lazy"
+                    decoding="async"
+                    on:error={() => markThumbFailed(item.event_id)}
+                  />
+                {:else if item.has_image}
+                  <span class="clip-history-tile-label">PNG</span>
+                {:else}
+                  <span class="clip-history-tile-label">T</span>
+                {/if}
+              </span>
+              <span class="clip-history-copy">
+                <span class="clip-history-primary">{previewText(item)}</span>
+                <span class="clip-history-meta">{item.source_name} · {formatSize(item.size_bytes)}</span>
+              </span>
+              <span class="clip-history-time">{formatHistoryTime(item.updated_at_ms)}</span>
+            </button>
+          {:else}
+            {#if query}
+              <div class="clip-history-placeholder">
+                <strong>没有匹配「{query}」的记录</strong>
+                <button type="button" class="btn btn-ghost btn-sm" on:click={clearQuery}>清空搜索</button>
+              </div>
+            {:else}
+              <div class="clip-history-placeholder">
+                <strong>还没有剪贴板历史</strong>
+                <span>在任意设备复制文字或截图后，这里会保存最近内容。</span>
+              </div>
+            {/if}
+          {/each}
+        </div>
+
+        <div class="clip-history-detail" aria-busy={detailLoading}>
+          {#if selected}
+            {@const { image_png, text } = selected.snapshot}
+            <div class="clip-history-detail-head">
+              <button type="button" class="btn btn-ghost btn-sm clip-history-back" on:click={() => onSelect(null)}>
+                <Icon name="arrow-left" size={14} /> 返回列表
+              </button>
+              <div class="clip-history-detail-meta">
+                <strong>{selected.item.source_name}</strong>
+                <span class="muted">
+                  {clipboardHistoryKind(selected.item)} · {formatHistoryTime(selected.item.updated_at_ms)} · {formatSize(selected.item.size_bytes)}
+                  {#if detailLoading} · 正在读取…{/if}
+                </span>
+              </div>
             </div>
+            <div class="clip-history-detail-body">
+              {#if image_png}
+                <ClipboardImage imagePng={image_png} sizeBytes={selected.item.size_bytes} />
+              {/if}
+              {#if text}
+                <textarea class="field clip-preview-text" aria-label="剪贴板历史文字" readonly value={text}></textarea>
+              {:else if !image_png}
+                <div class="empty">这条历史没有可预览的内容。</div>
+              {/if}
+              <p class="hint">恢复会写入本机系统剪贴板，并向在线设备广播。</p>
+            </div>
+          {:else if detailLoading}
+            <div class="clip-history-placeholder"><strong>正在读取…</strong></div>
           {:else}
             <div class="clip-history-placeholder">
-              <strong>还没有剪贴板历史</strong>
-              <span>在任意设备复制文字或截图后，这里会保存最近内容。</span>
+              <strong>选择一条记录查看内容</strong>
+              <span>可按 ↑ ↓ 切换</span>
             </div>
           {/if}
-        {/each}
-      </div>
-
-      <div class="clip-history-detail" aria-busy={detailLoading}>
-        {#if selected}
-          {@const { image_png, text } = selected.snapshot}
-          <div class="clip-history-detail-head">
-            <button type="button" class="btn btn-ghost btn-sm clip-history-back" on:click={() => onSelect(null)}>
-              <Icon name="arrow-left" size={14} /> 返回列表
-            </button>
-            <div class="clip-history-detail-meta">
-              <strong>{selected.item.source_name}</strong>
-              <span class="muted">
-                {clipboardHistoryKind(selected.item)} · {formatHistoryTime(selected.item.updated_at_ms)} · {formatSize(selected.item.size_bytes)}
-                {#if detailLoading} · 正在读取…{/if}
-              </span>
-            </div>
-          </div>
-          <div class="clip-history-detail-body">
-            {#if image_png}
-              <ClipboardImage imagePng={image_png} sizeBytes={selected.item.size_bytes} />
-            {/if}
-            {#if text}
-              <textarea class="field clip-preview-text" aria-label="剪贴板历史文字" readonly value={text}></textarea>
-            {:else if !image_png}
-              <div class="empty">这条历史没有可预览的内容。</div>
-            {/if}
-            <p class="hint">恢复会写入本机系统剪贴板，并向在线设备广播。</p>
-          </div>
-        {:else if detailLoading}
-          <div class="clip-history-placeholder"><strong>正在读取…</strong></div>
-        {:else}
-          <div class="clip-history-placeholder">
-            <strong>选择一条记录查看内容</strong>
-            <span>可按 ↑ ↓ 切换</span>
-          </div>
-        {/if}
+        </div>
       </div>
     </div>
-  </div>
+  {/if}
 
   <svelte:fragment slot="footer">
     <button type="button" class="btn btn-ghost clip-history-clear" disabled={busy || !items.length} on:click={onClear}>清空历史</button>

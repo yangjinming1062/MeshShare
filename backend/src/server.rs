@@ -2,10 +2,12 @@
 mod agent;
 mod socket;
 use crate::control::{accept_transfer_at, ControlPlane, SettingsPatch, SettingsSnapshot};
+use crate::fsutil::sha256_hex;
 use crate::model::{
     ClipboardHistoryDetail, ClipboardSnapshot, HardwareMetrics, MobileSession, MobileTransferView,
     NodeInfo, PeerInfo, TransferAction, TransferAttempt, TransferHistoryEntry, TransferOffer,
-    TransferProgress, TransferStatus, WireMessage, CLIPBOARD_TEXT_LIMIT, MAX_WIRE_ERROR_LENGTH,
+    TransferProgress, TransferStatus, WireMessage, CLIPBOARD_IMAGE_BASE64_LIMIT,
+    CLIPBOARD_IMAGE_LIMIT, CLIPBOARD_JSON_LIMIT, CLIPBOARD_TEXT_LIMIT, MAX_WIRE_ERROR_LENGTH,
 };
 use crate::runtime::{
     validate_receive_directory, ClipboardSnapshotRead, NodeRuntime, OutgoingPrepareView,
@@ -24,13 +26,14 @@ use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures_util::StreamExt;
+use ring::digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 #[cfg(test)]
 pub(crate) use socket::handle_wire_message;
 #[cfg(not(target_os = "android"))]
 pub(crate) use socket::validate_node_info;
-pub(crate) use socket::{peer_from_hello, run_native_peer};
+pub(crate) use socket::{peer_from_hello, run_native_peer, PeerFrame, MAX_PEER_MESSAGE_BYTES};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -88,8 +91,8 @@ async fn stream_body_to_file(
     mut on_chunk: impl FnMut(u64) -> Result<(), ApiError>,
 ) -> Result<(u64, String), ApiError> {
     let mut stream = body.into_data_stream();
-    let mut file = tokio::io::BufWriter::with_capacity(128 * 1024, file);
-    let mut hasher = Sha256::new();
+    let mut file = tokio::io::BufWriter::with_capacity(limit.min(128 * 1024) as usize, file);
+    let mut hasher = digest::Context::new(&digest::SHA256);
     let mut total = 0u64;
     let mut disk_guard = DiskSpaceGuard::new(disk_root.to_path_buf());
     loop {
@@ -126,7 +129,7 @@ async fn stream_body_to_file(
     file.flush()
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    Ok((total, format!("{:x}", hasher.finalize())))
+    Ok((total, sha256_hex(hasher.finish())))
 }
 
 #[derive(Clone)]
@@ -251,7 +254,9 @@ pub fn router_with_control(
         .route("/api/v1/settings/update-check", post(request_update_check))
         .route(
             "/api/v1/clipboard",
-            get(clipboard_state).post(post_clipboard),
+            get(clipboard_state)
+                .post(post_clipboard)
+                .layer(DefaultBodyLimit::max(CLIPBOARD_JSON_LIMIT)),
         )
         .route("/api/v1/clipboard/status", get(clipboard_status))
         .route("/api/v1/clipboard/preview/:id", get(clipboard_preview))
@@ -827,6 +832,7 @@ async fn clipboard_history_detail(
         state
             .runtime
             .clipboard_history_detail(&event_id)
+            .map_err(|error| ApiError::internal(format!("{error:#}")))?
             .map(Json)
             .ok_or_else(|| ApiError::not_found("剪贴板历史不存在"))
     })
@@ -840,14 +846,13 @@ async fn clipboard_history_thumbnail(
     if event_id.is_empty() || event_id.len() > 256 {
         return Err(ApiError::bad_request("剪贴板历史 ID 无效"));
     }
-    blocking(move || {
-        let bytes = state
-            .runtime
-            .clipboard_history_thumbnail(&event_id)
-            .ok_or_else(|| ApiError::not_found("剪贴板历史缩略图不可用"))?;
-        Ok(clipboard_png_response(bytes))
-    })
-    .await
+    let bytes = state
+        .runtime
+        .clipboard_history_thumbnail(event_id)
+        .await
+        .map_err(|error| ApiError::internal(format!("生成剪贴板缩略图失败：{error}")))?
+        .ok_or_else(|| ApiError::not_found("剪贴板历史缩略图不可用"))?;
+    Ok(clipboard_png_response(bytes))
 }
 
 fn clipboard_png_response(bytes: impl Into<axum::body::Bytes>) -> Response {
@@ -881,6 +886,7 @@ async fn restore_clipboard_history(
 
 fn clipboard_write_error(error: crate::runtime::ClipboardWriteError) -> ApiError {
     match error {
+        crate::runtime::ClipboardWriteError::Paused => ApiError::bad_request("剪贴板同步已暂停"),
         crate::runtime::ClipboardWriteError::Invalid(reason) => ApiError::bad_request(reason),
         crate::runtime::ClipboardWriteError::Storage(error) => {
             ApiError::internal(format!("{error:#}"))
@@ -910,24 +916,6 @@ async fn post_clipboard(
     Json(payload): Json<ClipboardRequest>,
 ) -> Result<Json<ClipboardSnapshot>, ApiError> {
     blocking(move || {
-        let image_bytes = payload
-            .image_png
-            .as_deref()
-            .map(|value| {
-                BASE64
-                    .decode(value)
-                    .map_err(|_| ApiError::bad_request("image_png 无效"))
-            })
-            .transpose()?;
-        if image_bytes
-            .as_ref()
-            .is_some_and(|value| value.len() > crate::model::CLIPBOARD_IMAGE_LIMIT)
-        {
-            return Err(ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "图片超过 16 MiB 限制",
-            ));
-        }
         if payload
             .text
             .as_ref()
@@ -945,6 +933,23 @@ async fn post_clipboard(
         {
             return Err(ApiError::bad_request("剪贴板来源名称过长"));
         }
+        let image_limit = || ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "图片超过 16 MiB 限制");
+        let image_bytes = payload
+            .image_png
+            .as_deref()
+            .map(|value| {
+                if value.len() > CLIPBOARD_IMAGE_BASE64_LIMIT {
+                    return Err(image_limit());
+                }
+                let bytes = BASE64
+                    .decode(value)
+                    .map_err(|_| ApiError::bad_request("image_png 无效"))?;
+                if bytes.len() > CLIPBOARD_IMAGE_LIMIT {
+                    return Err(image_limit());
+                }
+                Ok(bytes)
+            })
+            .transpose()?;
         state
             .runtime
             .create_local_clipboard_named(
@@ -1046,8 +1051,8 @@ fn validate_offer(offer: &TransferOffer, require_digest: bool) -> Result<(), Api
     if offer.items.is_empty() || listed_bytes != Some(offer.total_bytes) {
         return Err(ApiError::bad_request("传输清单为空或总大小不匹配"));
     }
-    let mut item_ids = HashSet::new();
-    let mut relative_paths = HashSet::new();
+    let mut item_ids = HashSet::with_capacity(offer.items.len());
+    let mut relative_paths = HashSet::with_capacity(offer.items.len());
     for item in &offer.items {
         let digest_ok = if item.sha256.is_empty() {
             !require_digest
@@ -1066,7 +1071,7 @@ fn validate_offer(offer: &TransferOffer, require_digest: bool) -> Result<(), Api
             || item.relative_path.len() > 4_096
             || item.relative_path.contains('\0')
             || item.name.contains('\0')
-            || !item_ids.insert(item.item_id.clone())
+            || !item_ids.insert(item.item_id.as_str())
             || !relative_paths.insert(normalize_relative_path(&item.relative_path))
         {
             return Err(ApiError::bad_request("传输清单包含无效项目"));
@@ -1075,15 +1080,21 @@ fn validate_offer(offer: &TransferOffer, require_digest: bool) -> Result<(), Api
     Ok(())
 }
 
-fn normalize_relative_path(value: &str) -> String {
-    Path::new(value)
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+fn normalize_relative_path(value: &str) -> Cow<'_, str> {
+    if value.split('/').all(|segment| !matches!(segment, "" | ".")) {
+        return Cow::Borrowed(value);
+    }
+    let mut path = String::with_capacity(value.len());
+    for segment in value
+        .split('/')
+        .filter(|segment| !matches!(*segment, "" | "."))
+    {
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(segment);
+    }
+    Cow::Owned(path)
 }
 
 pub(crate) fn encode_path_segment(value: &str) -> String {
@@ -1211,6 +1222,18 @@ impl UploadFile {
 
     fn keep(mut self) {
         self.linked_target = None;
+    }
+
+    fn commit_to(&mut self, target: PathBuf) -> Result<(), ApiError> {
+        commit_received_file(&self.path, &target).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                ApiError::conflict(format!("目标已存在：{}", target.display()))
+            } else {
+                ApiError::internal(format!("无法提交接收文件：{error}"))
+            }
+        })?;
+        self.linked_target = Some(target);
+        Ok(())
     }
 }
 
@@ -1413,8 +1436,7 @@ async fn stage_mobile_body(
     body: Body,
     origin: Option<(&crate::runtime::ManagedMobilePath, &fs::File)>,
 ) -> Result<(), ApiError> {
-    let _item_lock;
-    let (session_id, staged_directory, index, item, staged) = {
+    let (session_id, staged_directory, index, item, staged, item_lock) = {
         let transfers = state.runtime.mobile_transfers.read();
         let record = transfers
             .get(transfer_id)
@@ -1438,13 +1460,13 @@ async fn stage_mobile_body(
         {
             return Err(ApiError::conflict("手机传输尚未被接受"));
         }
-        _item_lock = TransferItemLock::new(&state.runtime, transfer_id, item_id)?;
         (
             record.session_id.clone(),
             record.staged_directory.clone(),
             index,
             item.clone(),
             staged,
+            TransferItemLock::new(&state.runtime, transfer_id, item_id)?,
         )
     };
     if state.runtime.touch_mobile_session(&session_id).is_none() {
@@ -1457,22 +1479,16 @@ async fn stage_mobile_body(
     if staged {
         return Ok(());
     }
-    ensure_directory_without_symlink(&staged_directory).await?;
-    let target = prepare_target(&staged_directory, &item.relative_path).await?;
-    state
-        .runtime
-        .begin_mobile_upload(transfer_id)
-        .ok_or_else(|| ApiError::conflict("手机传输已结束"))?;
-    let temp = target.with_extension(format!("meshshare-{}.part", uuid::Uuid::new_v4()));
-    let (mut upload, file) = match UploadFile::create(temp, None).await {
-        Ok(upload) => upload,
-        Err(error) => {
-            fail_mobile_upload(&state.runtime, transfer_id, error.message.clone()).await;
-            return Err(error);
-        }
-    };
-    let stream_result =
-        stream_body_to_file(body, file, item.size, &staged_directory, |_chunk_bytes| {
+    let prepared = async {
+        ensure_directory_without_symlink(&staged_directory).await?;
+        let target = prepare_target(&staged_directory, &item.relative_path).await?;
+        state
+            .runtime
+            .begin_mobile_upload(transfer_id)
+            .ok_or_else(|| ApiError::conflict("手机传输已结束"))?;
+        let temp = target.with_extension(format!("meshshare-{}.part", uuid::Uuid::new_v4()));
+        let (upload, file) = UploadFile::create(temp, None).await?;
+        let (total, digest) = stream_body_to_file(body, file, item.size, &staged_directory, |_| {
             if state.runtime.touch_mobile_session(&session_id).is_none() {
                 return Err(ApiError::not_found("手机会话已过期"));
             }
@@ -1483,9 +1499,23 @@ async fn stage_mobile_body(
             }
             Ok(())
         })
-        .await;
-    let (total, digest) = match stream_result {
-        Ok(value) => value,
+        .await?;
+        if let Some((source, file)) = origin {
+            source
+                .verify_file(file)
+                .await
+                .map_err(ApiError::bad_request)?;
+            ensure_remote_file_access(state)?;
+        }
+        if total != item.size || !digest_matches(&item.sha256, &digest) {
+            return Err(ApiError::bad_request("文件校验失败"));
+        }
+        let target = prepare_target(&staged_directory, &item.relative_path).await?;
+        Ok((upload, target, total, digest))
+    }
+    .await;
+    let (mut upload, target, total, digest) = match prepared {
+        Ok(prepared) => prepared,
         Err(error) => {
             if error.status != StatusCode::REQUEST_TIMEOUT {
                 fail_mobile_upload(&state.runtime, transfer_id, error.message.clone()).await;
@@ -1493,37 +1523,30 @@ async fn stage_mobile_body(
             return Err(error);
         }
     };
-    if let Some((source, file)) = origin {
-        source
-            .verify_file(file)
-            .await
-            .map_err(ApiError::bad_request)?;
-    }
-    if total != item.size || !digest_matches(&item.sha256, &digest) {
-        fail_mobile_upload(&state.runtime, transfer_id, "文件校验失败".to_string()).await;
-        return Err(ApiError::bad_request("文件校验失败"));
-    }
-    let target = prepare_target(&staged_directory, &item.relative_path).await?;
     let runtime = state.runtime.clone();
     let transfer_id = transfer_id.to_owned();
     let item_id = item_id.to_owned();
-    blocking(move || {
-        let _item_lock = _item_lock;
-        std::fs::hard_link(&upload.path, &target).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                ApiError::conflict(format!("目标已存在：{}", target.display()))
-            } else {
-                ApiError::internal(error.to_string())
-            }
-        })?;
-        upload.linked_target = Some(target);
-        runtime
-            .stage_mobile_item(&transfer_id, index, &item_id, total, digest)
-            .ok_or_else(|| ApiError::conflict("手机传输已取消或完成"))?;
-        upload.keep();
-        Ok(())
+    // 响应断开时，继续提交文件并登记结果。
+    tokio::spawn(async move {
+        let staging = runtime.clone();
+        let id = transfer_id.clone();
+        let result = blocking(move || {
+            let _item_lock = item_lock;
+            upload.commit_to(target)?;
+            staging
+                .stage_mobile_item(&id, index, &item_id, total, digest)
+                .ok_or_else(|| ApiError::conflict("手机传输已取消或完成"))?;
+            upload.keep();
+            Ok(())
+        })
+        .await;
+        if let Err(error) = &result {
+            fail_mobile_upload(&runtime, &transfer_id, error.message.clone()).await;
+        }
+        result
     })
     .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
 }
 
 /// Windows 上，显式完成请求可能先于下载响应关闭文件句柄。
@@ -1552,7 +1575,7 @@ async fn cleanup_mobile_item_artifacts(runtime: &NodeRuntime, transfer_id: &str,
             return;
         };
         (
-            record.staged_directory.join(&item.relative_path),
+            record.staged_path(item),
             (record.progress.status == TransferStatus::Completed)
                 .then(|| record.staged_directory.clone()),
         )
@@ -1576,7 +1599,7 @@ async fn download_mobile_item(
         .runtime
         .touch_mobile_session(&session_id)
         .ok_or_else(|| ApiError::not_found("手机会话已过期"))?;
-    let (directory, item) = {
+    let (directory, item, path) = {
         let transfers = state.runtime.mobile_transfers.read();
         let record = transfers
             .get(&transfer_id)
@@ -1597,9 +1620,12 @@ async fn download_mobile_item(
         {
             return Err(ApiError::conflict("文件尚未准备好下载"));
         }
-        (record.staged_directory.clone(), item.clone())
+        (
+            record.staged_directory.clone(),
+            item.clone(),
+            record.staged_path(item),
+        )
     };
-    let path = directory.join(&item.relative_path);
     let metadata = fs::symlink_metadata(&path)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -2282,15 +2308,9 @@ async fn upload_item(
         {
             return Err(ApiError::conflict("传输已取消"));
         }
-        commit_received_file(&guard.path, &target).map_err(|error| {
-            let error = if error.kind() == std::io::ErrorKind::AlreadyExists {
-                ApiError::conflict(format!("目标已存在：{}", target.display()))
-            } else {
-                ApiError::internal(format!("无法提交接收文件：{error}"))
-            };
-            fail_upload(&state.runtime, &transfer_id, generation, error)
-        })?;
-        guard.linked_target = Some(target);
+        guard
+            .commit_to(target)
+            .map_err(|error| fail_upload(&state.runtime, &transfer_id, generation, error))?;
         let progress = state
             .runtime
             .mark_item_received(&transfer_id, &item_id, total, digest, generation)
@@ -2430,8 +2450,8 @@ async fn resolve_target(
         return Err(ApiError::bad_request("接收目录包含符号链接或非目录"));
     }
     let mut parent = destination.to_path_buf();
-    let components = Path::new(relative_path).components().collect::<Vec<_>>();
-    let Some((file_component, directory_components)) = components.split_last() else {
+    let mut directory_components = Path::new(relative_path).components();
+    let Some(file_component) = directory_components.next_back() else {
         return Err(ApiError::bad_request("传输路径为空"));
     };
     let Component::Normal(file_name) = file_component else {
@@ -2484,7 +2504,7 @@ async fn existing_file_matches(
     let mut file = fs::File::open(path)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    let mut hasher = Sha256::new();
+    let mut hasher = digest::Context::new(&digest::SHA256);
     let mut buffer = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
@@ -2495,13 +2515,16 @@ async fn existing_file_matches(
         if read == 0 {
             break;
         }
-        total = total
+        let Some(next) = total
             .checked_add(read as u64)
-            .ok_or_else(|| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "文件大小溢出"))?;
+            .filter(|count| *count <= expected_size)
+        else {
+            return Ok(false);
+        };
+        total = next;
         hasher.update(&buffer[..read]);
     }
-    Ok(total == expected_size
-        && format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected_sha256))
+    Ok(total == expected_size && sha256_hex(hasher.finish()).eq_ignore_ascii_case(expected_sha256))
 }
 
 async fn ensure_directory_without_symlink(path: &Path) -> Result<(), ApiError> {

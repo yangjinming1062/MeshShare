@@ -1,11 +1,9 @@
 use super::*;
 use anyhow::Context;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use image::imageops::FilterType;
-use image::ImageFormat;
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -27,37 +25,6 @@ pub(super) fn clipboard_thumbnail_name(image_path: &str) -> String {
         .and_then(|value| value.to_str())
         .unwrap_or(image_path);
     format!("{stem}.thumb.png")
-}
-
-/// 首次请求时生成并落盘；写盘失败仍返回内存中的缩略图。
-pub(super) fn load_or_create_clipboard_thumbnail(
-    data_dir: &Path,
-    record: &ClipboardHistoryRecord,
-) -> Option<Vec<u8>> {
-    let image_name = record.image_path.as_deref()?;
-    if !safe_clipboard_payload_name(image_name, "png") {
-        return None;
-    }
-    let directory = clipboard_payload_dir(data_dir);
-    let thumb_name = clipboard_thumbnail_name(image_name);
-    if let Some(bytes) = std::fs::read(directory.join(&thumb_name))
-        .ok()
-        .filter(|bytes| crate::clipboard::is_valid_png(bytes))
-    {
-        return Some(bytes);
-    }
-    let source = std::fs::read(directory.join(image_name)).ok()?;
-    let thumbnail = crate::clipboard::decode_png(&source).ok()?.resize_to_fill(
-        CLIPBOARD_THUMBNAIL_WIDTH,
-        CLIPBOARD_THUMBNAIL_HEIGHT,
-        FilterType::Triangle,
-    );
-    let mut bytes = Vec::new();
-    thumbnail
-        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
-        .ok()?;
-    let _ = crate::fsutil::atomic_write(&directory.join(&thumb_name), &bytes);
-    Some(bytes)
 }
 
 pub(super) fn is_clipboard_index_temp_name(name: &str, base: &str) -> bool {
@@ -215,9 +182,20 @@ pub(super) fn persist_clipboard_current(
 }
 
 pub(super) fn load_clipboard_current(data_dir: &Path) -> Option<ClipboardSnapshot> {
-    let contents = std::fs::read(data_dir.join(CLIPBOARD_CURRENT_FILE)).ok()?;
-    let snapshot = serde_json::from_slice::<ClipboardSnapshot>(&contents).ok()?;
-    validated_clipboard_image(&snapshot).ok().map(|_| snapshot)
+    let snapshot = (|| -> anyhow::Result<Option<ClipboardSnapshot>> {
+        let contents = match std::fs::read(data_dir.join(CLIPBOARD_CURRENT_FILE)) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let snapshot = serde_json::from_slice(&contents)?;
+        validated_clipboard_image(&snapshot)?;
+        Ok(Some(snapshot))
+    })();
+    snapshot.unwrap_or_else(|error| {
+        eprintln!("读取当前剪贴板失败，尝试读取历史：{error:#}");
+        None
+    })
 }
 
 pub(super) fn write_clipboard_payload(
@@ -278,28 +256,14 @@ pub(super) fn load_history_snapshot(
     data_dir: &Path,
     record: &ClipboardHistoryRecord,
 ) -> anyhow::Result<ClipboardSnapshot> {
-    let directory = clipboard_payload_dir(data_dir);
-    let text = record
-        .text_path
-        .as_deref()
-        .map(|path| std::fs::read_to_string(directory.join(path)))
-        .transpose()?;
-    let image_png = record
-        .image_path
-        .as_deref()
-        .map(|path| {
-            std::fs::read(directory.join(path))
-                .map(|bytes| BASE64.encode(bytes))
-                .map_err(anyhow::Error::from)
-        })
-        .transpose()?;
+    let HistoryPayload { text, image_png } = record.read_payload(data_dir)?;
     Ok(ClipboardSnapshot {
         event_id: record.event_id.clone(),
         source_node_id: record.source_node_id.clone(),
         source_name: record.source_name.clone(),
         clock: record.clock.clone(),
         text: text.map(Into::into),
-        image_png: image_png.map(Into::into),
+        image_png: image_png.map(|bytes| BASE64.encode(bytes).into()),
         updated_at_ms: record.updated_at_ms,
     })
 }
@@ -328,18 +292,19 @@ pub(super) fn validated_clipboard_image(
             && (snapshot.text.is_some() || snapshot.image_png.is_some()),
         "剪贴板事件标识或来源无效"
     );
-    let image = snapshot
-        .image_png
-        .as_deref()
-        .map(|value| BASE64.decode(value))
-        .transpose()?;
+    let encoded = snapshot.image_png.as_deref();
     if snapshot
         .text
-        .as_ref()
+        .as_deref()
         .is_some_and(|value| value.len() > CLIPBOARD_TEXT_LIMIT)
-        || image
-            .as_ref()
-            .is_some_and(|value| value.len() > CLIPBOARD_IMAGE_LIMIT)
+        || encoded.is_some_and(|value| value.len() > crate::model::CLIPBOARD_IMAGE_BASE64_LIMIT)
+    {
+        return Err(anyhow::anyhow!("剪贴板内容超过大小限制"));
+    }
+    let image = encoded.map(|value| BASE64.decode(value)).transpose()?;
+    if image
+        .as_ref()
+        .is_some_and(|value| value.len() > CLIPBOARD_IMAGE_LIMIT)
     {
         return Err(anyhow::anyhow!("剪贴板内容超过大小限制"));
     }
@@ -408,7 +373,36 @@ pub(super) struct ClipboardHistory {
     pub(super) revision: Uuid,
 }
 
+impl ClipboardHistory {
+    fn record(&self, event_id: &str) -> Option<&Arc<ClipboardHistoryRecord>> {
+        self.records
+            .iter()
+            .find(|record| record.event_id == event_id)
+    }
+}
+
+struct HistoryPayload {
+    text: Option<String>,
+    image_png: Option<Vec<u8>>,
+}
+
 impl ClipboardHistoryRecord {
+    fn read_payload(&self, data_dir: &Path) -> std::io::Result<HistoryPayload> {
+        let directory = clipboard_payload_dir(data_dir);
+        Ok(HistoryPayload {
+            text: self
+                .text_path
+                .as_deref()
+                .map(|path| std::fs::read_to_string(directory.join(path)))
+                .transpose()?,
+            image_png: self
+                .image_path
+                .as_deref()
+                .map(|path| std::fs::read(directory.join(path)))
+                .transpose()?,
+        })
+    }
+
     fn payload_names(&self) -> impl Iterator<Item = Cow<'_, str>> {
         self.text_path
             .iter()
@@ -555,31 +549,71 @@ impl NodeRuntime {
         })
     }
 
-    pub fn clipboard_history_detail(&self, event_id: &str) -> Option<ClipboardHistoryDetail> {
-        let _update_guard = self.clipboard_update.lock();
+    pub fn clipboard_history_detail(
+        &self,
+        event_id: &str,
+    ) -> anyhow::Result<Option<ClipboardHistoryDetail>> {
         let history = self.clipboard_history.lock();
-        history
-            .records
-            .iter()
-            .find(|record| record.event_id == event_id)
-            .and_then(|record| {
-                load_history_snapshot(&self.data_dir, record)
-                    .ok()
-                    .map(|snapshot| ClipboardHistoryDetail {
-                        item: self.history_item(record),
-                        snapshot,
-                    })
-            })
+        let Some(record) = history.record(event_id) else {
+            return Ok(None);
+        };
+        let snapshot =
+            load_history_snapshot(&self.data_dir, record).context("读取剪贴板历史载荷失败")?;
+        Ok(Some(ClipboardHistoryDetail {
+            item: self.history_item(record),
+            snapshot,
+        }))
     }
 
-    pub fn clipboard_history_thumbnail(&self, event_id: &str) -> Option<Vec<u8>> {
-        let _update_guard = self.clipboard_update.lock();
+    pub(crate) async fn clipboard_history_thumbnail(
+        self: &Arc<Self>,
+        event_id: String,
+    ) -> Result<Option<Vec<u8>>, tokio::task::JoinError> {
+        let worker = self.clipboard_preview_worker.clone().lock_owned().await;
+        let runtime = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _worker = worker;
+            runtime.read_clipboard_history_thumbnail(&event_id)
+        })
+        .await
+    }
+
+    pub(super) fn read_clipboard_history_thumbnail(&self, event_id: &str) -> Option<Vec<u8>> {
+        let directory = clipboard_payload_dir(&self.data_dir);
+        let (record, path, source) = {
+            let history = self.clipboard_history.lock();
+            let record = history.record(event_id)?;
+            let image_name = record.image_path.as_deref()?;
+            if !safe_clipboard_payload_name(image_name, "png") {
+                return None;
+            }
+            let path = directory.join(clipboard_thumbnail_name(image_name));
+            if let Some(bytes) = std::fs::read(&path)
+                .ok()
+                .filter(|bytes| crate::clipboard::is_valid_png(bytes))
+            {
+                return Some(bytes);
+            }
+            (
+                record.clone(),
+                path,
+                std::fs::read(directory.join(image_name)).ok()?,
+            )
+        };
+        let bytes = crate::clipboard::clipboard_thumbnail_png(
+            &source,
+            CLIPBOARD_THUMBNAIL_WIDTH,
+            CLIPBOARD_THUMBNAIL_HEIGHT,
+        )?;
         let history = self.clipboard_history.lock();
-        history
-            .records
-            .iter()
-            .find(|record| record.event_id == event_id)
-            .and_then(|record| load_or_create_clipboard_thumbnail(&self.data_dir, record))
+        // 清理或替换条目可以在解码期间继续；只为仍有效的条目落盘。
+        if history
+            .record(event_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &record))
+        {
+            let _ = crate::fsutil::atomic_write(&path, &bytes);
+        }
+        Some(bytes)
     }
 
     fn history_item(&self, record: &ClipboardHistoryRecord) -> ClipboardHistoryItem {
@@ -650,6 +684,7 @@ impl RecentClipboardEvents {
 
 #[derive(Debug)]
 pub(crate) enum ClipboardWriteError {
+    Paused,
     Invalid(String),
     Storage(anyhow::Error),
 }
@@ -657,6 +692,15 @@ pub(crate) enum ClipboardWriteError {
 struct AcceptedClipboard {
     snapshot: ClipboardSnapshot,
     history: anyhow::Result<()>,
+}
+
+impl AcceptedClipboard {
+    fn require_history(self) -> Result<ClipboardSnapshot, ClipboardWriteError> {
+        self.history
+            .context("当前剪贴板已更新，保存历史失败")
+            .map_err(ClipboardWriteError::Storage)?;
+        Ok(self.snapshot)
+    }
 }
 
 impl NodeRuntime {
@@ -796,12 +840,12 @@ impl NodeRuntime {
 
     /// 系统读操作可能等待其他应用。若共享状态期间已更新，保留较新的事件。
     #[cfg(all(any(feature = "gui", test), not(target_os = "android")))]
-    pub fn create_local_clipboard(
+    pub(crate) fn create_local_clipboard(
         &self,
         text: Option<String>,
         image_png: Option<Vec<u8>>,
         observed_event_id: Option<&str>,
-    ) -> anyhow::Result<Option<ClipboardSnapshot>> {
+    ) -> Result<Option<ClipboardSnapshot>, ClipboardWriteError> {
         let mut recent = self.clipboard_update.lock();
         if self.clipboard_event_id().as_deref() != observed_event_id {
             return Ok(None);
@@ -820,8 +864,7 @@ impl NodeRuntime {
                 }
                 Ok(Some(accepted.snapshot))
             }
-            Err(ClipboardWriteError::Invalid(_)) => Ok(None),
-            Err(ClipboardWriteError::Storage(error)) => Err(error),
+            Err(error) => Err(error),
         }
     }
 
@@ -831,18 +874,14 @@ impl NodeRuntime {
         image_png: Option<Vec<u8>>,
         source_name: String,
     ) -> Result<ClipboardSnapshot, ClipboardWriteError> {
-        let accepted = self.write_local_clipboard_locked(
+        self.write_local_clipboard_locked(
             &mut self.clipboard_update.lock(),
             text,
             image_png,
             source_name,
             ClipboardSource::Local,
-        )?;
-        accepted
-            .history
-            .context("当前剪贴板已更新，保存历史失败")
-            .map_err(ClipboardWriteError::Storage)?;
-        Ok(accepted.snapshot)
+        )?
+        .require_history()
     }
 
     fn write_local_clipboard_locked(
@@ -855,7 +894,7 @@ impl NodeRuntime {
     ) -> Result<AcceptedClipboard, ClipboardWriteError> {
         let invalid = |message: &str| ClipboardWriteError::Invalid(message.into());
         if !self.sync_enabled.load(Ordering::SeqCst) {
-            return Err(invalid("剪贴板同步已暂停"));
+            return Err(ClipboardWriteError::Paused);
         }
         if source_name.len() > 256
             || text
@@ -864,13 +903,13 @@ impl NodeRuntime {
         {
             return Err(invalid("剪贴板来源或大小无效"));
         }
-        let image_png =
-            image_png.filter(|value| value.len() <= crate::model::CLIPBOARD_IMAGE_LIMIT);
-        if image_png
-            .as_deref()
-            .is_some_and(|image| !crate::clipboard::is_valid_png(image))
-        {
-            return Err(invalid("剪贴板图片不是有效的 PNG"));
+        if let Some(image) = image_png.as_deref() {
+            if image.len() > CLIPBOARD_IMAGE_LIMIT {
+                return Err(invalid("图片超过 16 MiB 限制"));
+            }
+            if !crate::clipboard::is_valid_png(image) {
+                return Err(invalid("剪贴板图片不是有效的 PNG"));
+            }
         }
         if text.is_none() && image_png.is_none() {
             return Err(invalid("剪贴板内容为空"));
@@ -895,23 +934,26 @@ impl NodeRuntime {
         &self,
         event_id: &str,
     ) -> Result<Option<ClipboardSnapshot>, ClipboardWriteError> {
-        let Some(detail) = self.clipboard_history_detail(event_id) else {
-            return Ok(None);
+        let mut recent = self.clipboard_update.lock();
+        let HistoryPayload { text, image_png } = {
+            let history = self.clipboard_history.lock();
+            let Some(record) = history.record(event_id) else {
+                return Ok(None);
+            };
+            record
+                .read_payload(&self.data_dir)
+                .context("读取剪贴板历史载荷失败")
+                .map_err(ClipboardWriteError::Storage)?
         };
-        let image = detail
-            .snapshot
-            .image_png
-            .as_deref()
-            .and_then(|value| BASE64.decode(value).ok());
         let source_name = self.node.read().node_name.clone();
-        self.create_local_clipboard_named(
-            detail
-                .snapshot
-                .text
-                .map(crate::model::ClipboardValue::into_string),
-            image,
+        self.write_local_clipboard_locked(
+            &mut recent,
+            text,
+            image_png,
             source_name,
-        )
+            ClipboardSource::Local,
+        )?
+        .require_history()
         .map(Some)
     }
 

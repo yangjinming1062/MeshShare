@@ -23,7 +23,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, watch};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
@@ -49,7 +48,7 @@ use transfer_history::*;
 pub use config::UpdateFrequency;
 pub(crate) use outgoing::ManagedMobilePath;
 pub use outgoing::OutgoingPrepareView;
-pub(crate) use peers::peer_channel;
+pub(crate) use peers::{peer_channel, QueuedMessage};
 
 pub use config::validate_receive_directory;
 pub use network::bind_addresses;
@@ -57,7 +56,7 @@ pub use network::bind_addresses;
 pub(crate) use network::is_tailscale_ipv4;
 pub(crate) use network::{
     fetch_node_info, is_allowed_peer_address, node_http_client, normalize_peer_http_base,
-    PeerEndpoint, PeerEndpointSource,
+    ListenerInterfaces, PeerEndpoint, PeerEndpointSource,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -143,9 +142,11 @@ pub struct NodeRuntime {
     transfer_locks: Mutex<HashSet<(String, String)>>,
     desktop_temp_files: Mutex<HashSet<PathBuf>>,
     source_scans: AtomicU64,
+    outgoing_hash_slots: Arc<tokio::sync::Semaphore>,
     staged_outgoing: Mutex<HashMap<String, Arc<StagedOutgoing>>>,
     outgoing_prepares: Mutex<HashMap<String, OutgoingPrepare>>,
     outgoing_uploads: Mutex<HashSet<String>>,
+    outgoing_changed: tokio::sync::Notify,
     pub events: broadcast::Sender<WireMessage>,
     pub sync_enabled: AtomicBool,
     pub stopping: AtomicBool,
@@ -211,6 +212,7 @@ impl NodeProfile {
                     REMOTE_FILES_CAPABILITY.to_string(),
                     crate::model::MANAGED_MOBILE_PATHS_CAPABILITY.to_string(),
                     TRANSFER_HISTORY_CAPABILITY.to_string(),
+                    crate::model::CLIPBOARD_STREAM_CAPABILITY.to_owned(),
                 ];
                 #[cfg(all(feature = "node-cli", not(target_os = "android")))]
                 caps.push(crate::agent::CAPABILITY.to_owned());
@@ -231,6 +233,7 @@ impl NodeProfile {
                 "transfer.file".to_string(),
                 "transfer.folder".to_string(),
                 CLIPBOARD_VIEW_CAPABILITY.to_string(),
+                crate::model::CLIPBOARD_STREAM_CAPABILITY.to_owned(),
                 METRICS_NETWORK_CAPABILITY.to_string(),
                 METRICS_SYSTEM_VIEW_CAPABILITY.to_string(),
                 METRICS_GPU_VIEW_CAPABILITY.to_string(),
@@ -284,9 +287,10 @@ const MAX_MOBILE_MANIFEST_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MOBILE_CA_BYTES: usize = 64 * 1024;
 const MAX_SEEN_CLIPBOARD_EVENTS: usize = 4_096;
 const OUTGOING_STAGING_DIR: &str = "outgoing";
-const OUTGOING_UPLOAD_IDLE_POLL_MS: u64 = 500;
+const OUTGOING_UPLOAD_ACTIVE_POLL_MS: i64 = 500;
 pub(crate) const TRANSFER_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTGOING_ITEM_UPLOAD_ATTEMPTS: usize = 4;
+const MAX_CONCURRENT_OUTGOING_HASHES: usize = 8;
 const OUTGOING_HASH_CHUNK_BYTES: usize = 256 * 1024;
 const OUTGOING_PREPARE_MAX_SELECTION: usize = 512;
 const OUTGOING_PREPARE_MAX_ITEMS: usize = 20_000;
@@ -448,9 +452,13 @@ impl NodeRuntime {
             transfer_locks: Mutex::new(HashSet::new()),
             desktop_temp_files: Mutex::new(desktop_temp_files),
             source_scans: AtomicU64::new(0),
+            outgoing_hash_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_OUTGOING_HASHES,
+            )),
             staged_outgoing: Mutex::new(HashMap::new()),
             outgoing_prepares: Mutex::new(HashMap::new()),
             outgoing_uploads: Mutex::new(HashSet::new()),
+            outgoing_changed: tokio::sync::Notify::new(),
             events,
             sync_enabled: AtomicBool::new(true),
             stopping: AtomicBool::new(false),

@@ -5,8 +5,8 @@ mod workspace;
 
 use anyhow::{ensure, Context, Result};
 use parking_lot::Mutex;
+use ring::digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -21,7 +21,9 @@ pub use cli::run_cli;
 pub use job::run_windows_job_child;
 pub(crate) use job::{Job, JobView, RunRequest};
 pub use skill::handle_installer_command;
-pub(crate) use workspace::{Manifest, Snapshot, SyncPlan, Workspace, MAX_MANIFEST_BYTES};
+pub(crate) use workspace::{
+    Manifest, Snapshot, SyncPlan, Workspace, WorkspaceRevoked, MAX_MANIFEST_BYTES,
+};
 
 const CLI_VERSION: u32 = 1;
 pub(crate) const CAPABILITY: &str = "agent.workspace.v2";
@@ -215,7 +217,23 @@ fn read_optional_json<T: serde::de::DeserializeOwned>(
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::fsutil::sha256_hex(digest::digest(&digest::SHA256, bytes))
+}
+
+fn sha256_reader(mut reader: impl Read, buffer: &mut [u8]) -> io::Result<(u64, String)> {
+    let mut hash = digest::Context::new(&digest::SHA256);
+    let mut bytes = 0;
+    loop {
+        match reader.read(buffer) {
+            Ok(0) => return Ok((bytes, crate::fsutil::sha256_hex(hash.finish()))),
+            Ok(count) => {
+                hash.update(&buffer[..count]);
+                bytes += count as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub(super) fn valid_digest(value: &str) -> bool {

@@ -26,3 +26,7 @@ export function snapshotRead(read: () => Promise<void>) {
     },
   };
 }
+
+export function desktopOverviewDue(elapsedMs: number, interactive: boolean): boolean {
+  return interactive || elapsedMs >= 15_000;
+}

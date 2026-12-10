@@ -3,11 +3,11 @@
   import { open } from '@tauri-apps/plugin-dialog';
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
-  import { applyBrowserUploadProgress, buildOffer, FAILED_UPLOAD_POLL_MS, uploadItems, randomId, uploadFileWithRetry, type BrowserUploadRetry } from './upload';
-  import { snapshotRead } from './snapshotRead';
+  import { applyBrowserUploadProgress, beginMobileCreationRecovery, buildOffer, FAILED_UPLOAD_POLL_MS, reportUploadFailure, startMobileCreationProbe, uploadItems, randomId, uploadFileWithRetry, type BrowserUploadRetry, type MobileCreationRecovery, type UploadAttempt } from './upload';
+  import { desktopOverviewDue, snapshotRead } from './snapshotRead';
   import { filesFromDataTransfer } from './drop';
   import { HEADLESS_CAPABILITY, REMOTE_MANAGEMENT_CAPABILITY, canOpenRemoteSettings, peerTargetBase, peerTargetCandidates, type PeerWebContext } from './peers';
-  import { ApiError, NODE_PROTOCOL_VERSION, isTransportFailure, withPeerAddress, apiUrl, cancelOutgoingStaging, clearClipboardHistory, clearTransferHistory, completeMobileItem, createMobileSession, createMobileTransfer, sendManagedPathsToMobile, createOutgoingStaging, dismissMobileTransfer, dismissTransfer, getClipboard, isNewerClipboardSnapshot, getClipboardHistory, getClipboardHistoryDetail, getInfo, getMetrics, getMobileSessions, getMobileTransfers, getPeers, getSettings, getTransferHistory, getTransfers, initApi, mobileDownloadUrl, patchSettings, request, requestUpdateCheck, restartService, requestWithTimeout, outgoingPathsApi, restoreClipboardHistory, setApiTarget, startOutgoingStaging, websocketUrl, type ManagedRequestTarget, type RequestTarget } from './api';
+  import { ApiError, MobileTransferCreationUnconfirmed, NODE_PROTOCOL_VERSION, isTransportFailure, withPeerAddress, apiUrl, cancelOutgoingStaging, clearClipboardHistory, clearTransferHistory, completeMobileItem, createMobileSession, createMobileTransfer, sendManagedPathsToMobile, createOutgoingStaging, dismissMobileTransfer, dismissTransfer, getClipboard, isNewerClipboardSnapshot, getClipboardHistory, getClipboardHistoryDetail, getInfo, getMetrics, getMobileSessions, getMobileTransfers, getPeers, getSettings, getTransferHistory, getTransfers, initApi, mobileDownloadUrl, patchSettings, request, requestUpdateCheck, restartService, requestWithTimeout, outgoingPathsApi, restoreClipboardHistory, setApiTarget, startOutgoingStaging, websocketUrl, type ManagedRequestTarget, type RequestTarget } from './api';
   import { fetchAndSaveMobileFile, isSavedMobileFileCurrent, type MobileDirectoryHandle, type SavedMobileFile } from './mobileSave';
   import { clearResolvedFailure, mergeTransferProgress, reconcileTransfers } from './transferProgress';
   import type { AndroidReceiveStorage, AddressInfo, ClipboardHistoryDetail, ClipboardHistoryItem, ClipboardHistoryMode, ClipboardHistorySettings, ClipboardSnapshot, ClipboardStatus, HardwareMetrics, MobileSession, MobileTransferView, MonitorTarget, NodeInfo, NodeSettings, NodeSettingsPatch, PeerInfo, PhoneTransfer, ReceiveMode, ReceiveSettings, SendRecipient, TransferFailure, TransferHistoryEntry, TransferItem, TransferOffer, TransferPrepare, TransferProgress, UpdateFrequency, UpdateStatus, WireMessage } from './types';
@@ -35,7 +35,8 @@
   let peers: PeerInfo[] = [];
   let clipboard: ClipboardSnapshot | null = null;
   let clipboardReadError = '';
-  let clipboardRequest: AbortController | undefined;
+  let clipboardScope = new AbortController();
+  let clipboardHistoryReadError = '';
   let historyRevision = '';
   let clipboardHistoryGeneration = 0;
   let clipboardHistory: ClipboardHistoryItem[] = [];
@@ -134,8 +135,7 @@
   // 打开二维码窗口时已知的网页会话；之后出现新会话说明有浏览器临时加入。
   let mobileAccessKnownSessions = new Set<string>();
   let clipboardHistoryOpen = false;
-  let historyDetailLoading = false;
-  let historyDetailToken = 0;
+  let historyDetailRequest: { eventId: string; controller: AbortController } | undefined;
   let clearHistoryOpen = false;
   // window.prompt 在部分桌面 WebView（macOS）上不可用，统一走内联输入对话框。
   let pathPrompt: { title: string; initial: string; settings: boolean; resolve: (value: string | null) => void } | null = null;
@@ -151,9 +151,15 @@
     pathPrompt = null;
   }
   type TransferRoute = { target: string; peer: PeerInfo };
-  type UploadFiles = { files: File[]; offer: TransferOffer; completedItemIds: Set<string>; attempts: number; controller?: AbortController };
+  type UploadFiles = { files: File[]; offer: TransferOffer; completedItemIds: Set<string> };
   type PendingUpload = TransferRoute & UploadFiles & BrowserUploadRetry & { polling?: boolean };
-  type MobileUpload = UploadFiles & { sessionId: string; readonly base: string; failure?: TransferFailure };
+  type MobileUpload = UploadFiles & UploadAttempt & {
+    sessionId: string;
+    readonly base: string;
+    failure?: TransferFailure;
+    creation?: MobileCreationRecovery;
+    replaces?: string;
+  };
   const pendingUploads = new Map<string, PendingUpload>();
   let remoteMode = false;
   const pendingMobileUploads = new Map<string, MobileUpload>();
@@ -171,6 +177,9 @@
   const REMOTE_FILES_CAPABILITY = 'management.files.v1';
   const WS_RECONNECT_BASE_MS = 1500;
   const WS_RECONNECT_MAX_MS = 30000;
+  const WS_PING_MS = 15_000;
+  const WS_HEALTH_WINDOW_MS = 2 * WS_PING_MS + 5_000;
+  const METRICS_PUSH_GRACE_MS = 5_000;
   const NATIVE_TRANSFER_RESYNC_MS = 15_000;
   const NATIVE_ACCEPT_TIMEOUT_MS = 30_000;
   let mobileReceiveDirectory: MobileDirectoryHandle | null = null;
@@ -178,11 +187,20 @@
   let wsReconnectTimer: number | undefined;
   let wsReconnectAttempt = 0;
   let wsPingTimer: number | undefined;
+  let lastWireMessageAt = -Infinity;
+  let lastMetricsPushAt = -Infinity;
+  let overviewCheckedAt = -Infinity;
   let targetGeneration = 0;
   let nativeTransferReadAt = -Infinity;
   let rediscoveringGeneration: number | undefined;
   const nodeRead = snapshotRead(refreshTarget);
+  const transferRead = snapshotRead(() => {
+    const generation = targetGeneration;
+    return refreshTransfers(() => !pageStopped && generation === targetGeneration, activeBaseUrl);
+  });
   const clipboardRead = snapshotRead(readSharedClipboard);
+  const clipboardHistoryRead = snapshotRead(readClipboardMetadata);
+  const refreshClipboard = (invalidate = false) => Promise.all([clipboardRead.refresh(invalidate), clipboardHistoryRead.refresh(invalidate)]);
   const historyRead = snapshotRead(loadTransferHistory);
   const refresh = () => nodeRead.refresh(true);
   const FAILURE_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -192,9 +210,14 @@
 
   function resetSnapshotReads() {
     nodeRead.reset();
+    transferRead.reset();
     clipboardRead.reset();
+    clipboardHistoryRead.reset();
     historyRead.reset();
-    clipboardRequest?.abort();
+    clipboardScope.abort();
+    clipboardScope = new AbortController();
+    historyDetailRequest?.controller.abort();
+    historyDetailRequest = undefined;
     nativeTransferReadAt = -Infinity;
     transferDetails.clear();
   }
@@ -418,13 +441,17 @@
 
   onMount(() => {
     pageStopped = false;
-    const resumeNotice = () => {
-      if (document.visibilityState !== 'hidden') resyncNotice();
+    const onVisible = () => {
+      if (document.visibilityState === 'hidden' || pageStopped) return;
+      resyncNotice();
       // 从系统授权页返回后重新确认公共下载目录是否可用。
-      if (isAndroidApp && document.visibilityState !== 'hidden') void refreshAndroidReceiveStorage();
+      if (isAndroidApp) void refreshAndroidReceiveStorage();
+      if (isDesktopWindow && activeBaseUrl && !remoteTarget) {
+        void nodeRead.refresh(true).catch(() => { /* 定时刷新处理断线。 */ });
+      }
     };
-    document.addEventListener('visibilitychange', resumeNotice);
-    window.addEventListener('focus', resumeNotice);
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
     let timer: number | undefined;
     const eventUnlisteners: (() => void)[] = [];
     const readMonitorSelection = () => {
@@ -461,11 +488,11 @@
         connectWebSocket();
         timer = window.setInterval(() => {
           void refreshRemoteSettings();
-          if (remoteTarget && [...pendingMobileUploads.values()].some(upload => !upload.failure)) {
+          if (remoteTarget && localMobileReadDue(performance.now())) {
             void readLocalMobileTransfers().catch(error => console.error('读取本机网页传输失败', error));
           }
           const generation = targetGeneration;
-          void nodeRead.refresh().catch(async (error) => {
+          void refreshPeriodic(generation).catch(async (error) => {
             if (pageStopped || generation !== targetGeneration) return;
             if (remoteTarget) {
               settingsSnapshot = null;
@@ -490,8 +517,8 @@
       monitorSelectionRead.reset();
       cancelMonitorSessionFocus();
       resetSnapshotReads();
-      document.removeEventListener('visibilitychange', resumeNotice);
-      window.removeEventListener('focus', resumeNotice);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
       window.clearTimeout(noticeTimer);
       if (timer) window.clearInterval(timer);
       for (const { controller } of prepareTasks.values()) controller.abort();
@@ -520,7 +547,29 @@
     }
   }
 
+  function hasLiveSocket(now: number): boolean {
+    return ws?.readyState === WebSocket.OPEN && now - lastWireMessageAt < WS_HEALTH_WINDOW_MS;
+  }
+
+  async function refreshPeriodic(generation: number): Promise<void> {
+    if (!isDesktopWindow || remoteTarget) return nodeRead.refresh();
+    const now = performance.now();
+    const needsFastOverview = settingsOpen || mobileAccessOpen || !hasLiveSocket(now);
+    if (document.visibilityState !== 'hidden' && desktopOverviewDue(now - overviewCheckedAt, needsFastOverview)) {
+      overviewCheckedAt = now;
+      // 托盘隐藏并不一定反映到 WebView 的 Page Visibility 状态。
+      const visible = await import('@tauri-apps/api/window')
+        .then(({ getCurrentWindow }) => getCurrentWindow().isVisible()).catch(() => true);
+      if (pageStopped || generation !== targetGeneration) return;
+      if (visible) return nodeRead.refresh();
+    }
+    if (transfers.some(({ status }) => isActiveTransferStatus(status)) || localMobileReadDue(now)) {
+      return transferRead.refresh();
+    }
+  }
+
   async function refreshTarget() {
+    overviewCheckedAt = performance.now();
     const generation = targetGeneration;
     const target = activeBaseUrl;
     if (remoteTarget && !target) {
@@ -538,22 +587,20 @@
       suspendRemoteTarget();
       return;
     }
-    void clipboardRead.refresh().catch(error => {
-      if (!current()) return;
-      const message = error instanceof Error ? error.message : '无法读取共享剪贴板';
-      if (message !== clipboardReadError) showTransientNotice(message, 6000);
-      clipboardReadError = message;
-    });
+    void refreshClipboard();
     const results = await Promise.allSettled([
       refreshOverview(current, generation, target, nextNode),
-      refreshTransfers(current, target),
+      transferRead.refresh(true),
     ]);
     for (const result of results) if (result.status === 'rejected') throw result.reason;
   }
 
   async function refreshOverview(current: () => boolean, generation: number, target: string, nextNode: NodeInfo) {
+    const now = performance.now();
+    const useMetricsPush = isDesktopWindow && !remoteTarget && hasLiveSocket(now) && now - lastMetricsPushAt < METRICS_PUSH_GRACE_MS;
+    const metricsAtRequest = metrics;
     const [nextPeers, nextMetrics, sessions] = await Promise.all([
-      getPeers(target), getMetrics(target),
+      getPeers(target), useMetricsPush ? undefined : getMetrics(target),
       isDesktopWindow ? getMobileSessions(target) : [],
     ]);
     if (!current()) return;
@@ -562,7 +609,9 @@
     node = nextNode;
     if (!remoteMode) localNodeId = nextNode.node_id;
     peers = nextPeers.filter((peer) => peer.online);
-    metrics = nextMetrics;
+    if (nextMetrics !== undefined && (metrics === metricsAtRequest || (nextMetrics && nextMetrics.sampled_at_ms >= (metrics?.sampled_at_ms ?? 0)))) {
+      metrics = nextMetrics;
+    }
     if (selectedMetricsPeer) {
       selectedMetricsPeer = peers.find((peer) => peer.node_id === selectedMetricsPeer?.node_id) ?? null;
     }
@@ -583,11 +632,13 @@
     const now = performance.now();
     const readNative = !isWeb && (ws?.readyState !== WebSocket.OPEN || now - nativeTransferReadAt >= NATIVE_TRANSFER_RESYNC_MS);
     if (readNative) nativeTransferReadAt = now;
-    const [native, views] = await Promise.all([readNative ? getTransfers(target).catch((error) => {
+    const [nativeRead, mobileRead] = await Promise.allSettled([readNative ? getTransfers(target).catch((error) => {
       if (current() && nativeTransferReadAt === now) nativeTransferReadAt = -Infinity;
       throw error;
     }) : undefined, refreshMobileTransfers(current, target)]);
     if (!current()) return;
+    const native = nativeRead.status === 'fulfilled' ? nativeRead.value : undefined;
+    const views = mobileRead.status === 'fulfilled' ? mobileRead.value : mobileTransfers;
     const mobileIds = new Set([...mobileAtRequest, ...views].map(({ progress }) => progress.transfer_id));
     const nextTransfers = isWeb ? [] : [
       ...(native ?? transfers.filter((item) => !mobileIds.has(item.transfer_id) && !pendingUploads.has(item.transfer_id))),
@@ -598,28 +649,41 @@
     for (const transfer of transfers) observeFailure(transfer);
     pruneFailures();
     await historyRead.refresh();
+    if (nativeRead.status === 'rejected') throw nativeRead.reason;
+    if (mobileRead.status === 'rejected') throw mobileRead.reason;
+  }
+
+  function localMobileReadDue(now: number): boolean {
+    for (const upload of pendingMobileUploads.values()) {
+      if (!upload.failure && (upload.creation?.nextPollAt ?? 0) <= now) return true;
+    }
+    return false;
   }
 
   /** 页面持有的源文件只属于本机。查看其他节点期间仍按本机的确认、取消和完成状态推进上传。 */
   function readLocalMobileTransfers(): Promise<MobileTransferView[]> {
     if (localMobileRead) return localMobileRead;
     const uploads = [...pendingMobileUploads];
+    const startedAt = performance.now();
+    for (const [, upload] of uploads) {
+      if (upload.creation) startMobileCreationProbe(upload.creation, startedAt);
+    }
     localMobileRead = getMobileTransfers(undefined, localBaseUrl).then(views => {
       if (pageStopped || !uploads.length) return views;
-      const progressById = new Map(views.map(({ progress }) => [progress.transfer_id, progress]));
+      const byId = new Map(views.map((view) => [view.progress.transfer_id, view]));
       for (const [id, upload] of uploads) {
         if (pendingMobileUploads.get(id) !== upload) continue;
-        const progress = progressById.get(id);
-        if (!progress) {
+        const view = byId.get(id);
+        if (view?.session_id === upload.sessionId) {
+          applyMobileUploadView(upload, view);
+        } else if (upload.creation) {
+          if (startedAt >= upload.creation.confirmAbsentAfter) {
+            upload.creation = undefined;
+            retainMobileUploadFailure(upload, '节点未找到原网页传输，可重试建单');
+          }
+        } else {
           // 建单失败的源文件仍用于手动重试，已从节点清单移除的任务可以释放。
           if (!upload.failure) forgetPendingTransfer(id);
-        } else if (progress.status === 'accepted' || progress.status === 'uploading') {
-          void uploadPendingFiles(upload);
-        } else if (progress.status === 'failed') {
-          upload.controller?.abort();
-          upload.failure ??= { progress: { ...progress, direction: 'send' }, failed_at_ms: Date.now(), retryable: true };
-        } else if (progress.status !== 'waiting') {
-          forgetPendingTransfer(id);
         }
       }
       return views;
@@ -896,10 +960,13 @@
             status = '已连接';
             statusKind = 'ok';
             sendPing();
-            wsPingTimer = window.setInterval(sendPing, 15000);
+            wsPingTimer = window.setInterval(sendPing, WS_PING_MS);
           }
         }
-        if (identified) handleWireMessage(message);
+        if (identified) {
+          lastWireMessageAt = performance.now();
+          handleWireMessage(message);
+        }
       } catch {
         // A malformed event must not break the live UI.
       }
@@ -932,13 +999,14 @@
       return;
     }
     if (type === 'ClipboardChanged') {
-      void clipboardRead.refresh(true).catch(() => {});
+      void refreshClipboard(true);
       return;
     }
     if (type === 'MetricsUpdate') {
       const nextMetrics = payload.metrics;
       if (nextMetrics.node_id === node?.node_id) {
         metrics = nextMetrics;
+        lastMetricsPushAt = performance.now();
       } else {
         peers = peers.map((peer) => peer.node_id === nextMetrics.node_id
           ? { ...peer, metrics: nextMetrics, metrics_stale: false }
@@ -1109,7 +1177,7 @@
       '无法更新剪贴板历史设置',
     );
     if (saved && scope.isCurrent() && node?.node_id === scope.nodeId) {
-      await clipboardRead.refresh(true).catch((error) => console.error('刷新剪贴板历史失败', error));
+      await clipboardHistoryRead.refresh(true);
     }
   }
 
@@ -1124,34 +1192,51 @@
   }
 
   async function readSharedClipboard() {
-    const generation = targetGeneration;
-    const historyGeneration = clipboardHistoryGeneration;
-    const target = activeBaseUrl;
+    const { signal } = clipboardScope;
     const knownSnapshot = clipboard;
-    const controller = new AbortController();
-    clipboardRequest = controller;
-    const [snapshot, response] = await Promise.all([
-      getClipboard(target, controller, knownSnapshot ?? undefined),
-      getClipboardHistory(target, controller, historyRevision),
-    ]).finally(() => {
-      // 历史请求可能先失败，此时快照仍在传输。
-      controller.abort();
-      if (clipboardRequest === controller) clipboardRequest = undefined;
-    });
-    if (generation !== targetGeneration || pageStopped) return;
-    clipboardReadError = '';
-    if (snapshot !== undefined && (clipboard === knownSnapshot || (snapshot && isNewerClipboardSnapshot(snapshot, clipboard)))) {
-      clipboard = snapshot;
+    try {
+      const snapshot = await getClipboard(activeBaseUrl, signal, knownSnapshot ?? undefined);
+      if (signal.aborted) return;
+      clipboardReadError = '';
+      if (snapshot !== undefined && (clipboard === knownSnapshot || (snapshot && isNewerClipboardSnapshot(snapshot, clipboard)))) {
+        clipboard = snapshot;
+      }
+      if (document.activeElement?.id !== 'clipboard-editor') syncClipboardDraft();
+    } catch (error) {
+      if (signal.aborted) return;
+      const message = error instanceof Error ? error.message : '无法读取共享剪贴板';
+      if (message !== clipboardReadError) showTransientNotice(message, 6000);
+      clipboardReadError = message;
     }
-    if (document.activeElement?.id !== 'clipboard-editor') syncClipboardDraft();
-    if (!response || historyGeneration !== clipboardHistoryGeneration) return;
-    historyRevision = response.revision;
-    if (isWeb) webHistorySettings = response.settings;
-    clipboardHistory = response.items;
-    if (selectedClipboardHistory && !clipboardHistory.some((item) => item.event_id === selectedClipboardHistory?.item.event_id)) {
-      selectedClipboardHistory = null;
-      historyDetailToken += 1;
-      historyDetailLoading = false;
+  }
+
+  async function readClipboardMetadata() {
+    const { signal } = clipboardScope;
+    const generation = clipboardHistoryGeneration;
+    const current = () => !signal.aborted && generation === clipboardHistoryGeneration;
+    try {
+      const response = await getClipboardHistory(activeBaseUrl, signal, historyRevision);
+      if (!current()) return;
+      clipboardHistoryReadError = '';
+      if (!response) return;
+      historyRevision = response.revision;
+      if (isWeb) webHistorySettings = response.settings;
+      clipboardHistory = response.items;
+      if (selectedClipboardHistory && !response.items.some((item) => item.event_id === selectedClipboardHistory?.item.event_id)) {
+        selectedClipboardHistory = null;
+      }
+      if (historyDetailRequest && !response.items.some((item) => item.event_id === historyDetailRequest?.eventId)) {
+        historyDetailRequest.controller.abort();
+        historyDetailRequest = undefined;
+      }
+    } catch (error) {
+      if (!current()) return;
+      const message = error instanceof Error ? error.message : '无法读取剪贴板历史';
+      if (message !== clipboardHistoryReadError) {
+        console.error('读取剪贴板历史失败', error);
+        if (clipboardHistoryOpen) showTransientNotice(message, 6000);
+      }
+      clipboardHistoryReadError = message;
     }
   }
 
@@ -1228,10 +1313,10 @@
         if (eventId || document.activeElement?.id !== 'clipboard-editor') syncClipboardDraft();
       }
       if (eventId) {
-        await clipboardRead.refresh(true).catch((error) => console.error('刷新剪贴板历史失败', error));
+        await refreshClipboard(true);
         if (!current()) return;
       } else if (!newer) {
-        void clipboardRead.refresh(true).catch((error) => console.error('刷新剪贴板失败', error));
+        void refreshClipboard(true);
       }
       showTransientNotice(eventId ? '已恢复并同步剪贴板内容' : '已同步到在线设备');
     } catch (error) {
@@ -1243,27 +1328,29 @@
 
   function openClipboardHistoryBrowser() {
     clipboardHistoryOpen = true;
-    void clipboardRead.refresh(true).catch((error) => console.error('刷新剪贴板历史失败', error));
+    clipboardHistoryReadError = '';
+    void clipboardHistoryRead.refresh(true);
   }
 
   async function selectClipboardHistory(item: ClipboardHistoryItem | null) {
-    const token = ++historyDetailToken;
+    historyDetailRequest?.controller.abort();
     if (!item) {
       selectedClipboardHistory = null;
-      historyDetailLoading = false;
+      historyDetailRequest = undefined;
       return;
     }
-    historyDetailLoading = true;
+    const controller = new AbortController();
+    historyDetailRequest = { eventId: item.event_id, controller };
+    const current = () => !pageStopped && historyDetailRequest?.controller === controller;
     try {
-      const detail = await getClipboardHistoryDetail(item.event_id);
-      if (token !== historyDetailToken) return;
-      selectedClipboardHistory = detail;
+      const detail = await getClipboardHistoryDetail(item.event_id, controller.signal);
+      if (current()) selectedClipboardHistory = detail;
     } catch (error) {
-      if (token === historyDetailToken) {
+      if (current()) {
         showTransientNotice(error instanceof Error ? error.message : '无法读取历史剪贴板内容', 6000);
       }
     } finally {
-      if (token === historyDetailToken) historyDetailLoading = false;
+      if (current()) historyDetailRequest = undefined;
     }
   }
 
@@ -1280,7 +1367,7 @@
       void selectClipboardHistory(null);
       clearHistoryOpen = false;
       showTransientNotice('已清空本机剪贴板历史');
-      void clipboardRead.refresh(true).catch((error) => console.error('刷新剪贴板历史失败', error));
+      void clipboardHistoryRead.refresh(true);
     } catch (error) {
       if (generation === targetGeneration && !pageStopped) showTransientNotice(error instanceof Error ? error.message : '无法清空剪贴板历史', 6000);
     } finally {
@@ -1381,8 +1468,9 @@
    */
   async function sendPaths(peer: PeerInfo, paths: string[], managed: boolean) {
     const generation = targetGeneration;
-    if (managed && !remoteTarget) return;
-    const api = outgoingPathsApi(activeBaseUrl, managed ? remoteTarget?.node_id : undefined);
+    const ownerNodeId = managed ? remoteTarget?.node_id : localNodeId;
+    if (!ownerNodeId) return;
+    const api = outgoingPathsApi(activeBaseUrl, ownerNodeId, managed);
     let prepareId = '';
     const controller = new AbortController();
     try {
@@ -1404,11 +1492,7 @@
       while (!controller.signal.aborted) {
         await new Promise((resolve) => window.setTimeout(resolve, 600));
         if (controller.signal.aborted) return;
-        const status = await api.status(prepareId).catch((error) => {
-          if (error instanceof ApiError && error.status === 404) return null;
-          throw error;
-        });
-        // 准备条目消失表示清单已发给接收端（或任务被取消）。
+        const status = await api.status(prepareId);
         if (!status || controller.signal.aborted) break;
         if (status.state === 'failed') {
           await api.cancel(prepareId).catch(() => undefined);
@@ -1521,7 +1605,7 @@
     return error instanceof Error ? error.message : '文件传输失败';
   }
 
-  async function onTransferRoute<T>(route: TransferRoute, perform: (base: string, nodeId: string) => Promise<T>): Promise<T> {
+  async function onTransferRoute<T>(route: TransferRoute, perform: (base: string, nodeId: string) => Promise<T>, isCurrent?: () => boolean): Promise<T> {
     const peer = peers.find((candidate) => candidate.node_id === route.peer.node_id) ?? route.peer;
     return withPeerAddress(peer.node_id, [route.target, ...targetCandidates(peer)], async (base) => {
       // HTTPS 网页的请求先由同源接入节点处理，代理在转发时重新绑定最终接收节点。
@@ -1530,7 +1614,7 @@
       const result = await perform(base, hop);
       route.target = base;
       return result;
-    });
+    }, isCurrent);
   }
 
   async function createTransferOnCandidates(offer: TransferOffer, route: TransferRoute): Promise<TransferProgress> {
@@ -1563,6 +1647,7 @@
     peers = [];
     clipboard = null;
     clipboardReadError = '';
+    clipboardHistoryReadError = '';
     clipboardDraft = '';
     clipboardDraftEdited = false;
     clipboardHistoryBusy = false;
@@ -1590,6 +1675,8 @@
   function disconnectTargetSocket() {
     ws?.close();
     ws = null;
+    lastWireMessageAt = -Infinity;
+    lastMetricsPushAt = -Infinity;
     window.clearTimeout(wsReconnectTimer);
     wsReconnectTimer = undefined;
     window.clearInterval(wsPingTimer);
@@ -1842,12 +1929,16 @@
     }
   }
 
-  function recordSendFailure(offer: TransferOffer, error: string) {
-    observeFailure({
+  function failedSendProgress(offer: TransferOffer, error: string): TransferProgress {
+    return {
       transfer_id: offer.transfer_id, offer, status: 'failed', direction: 'send', error,
       awaiting_offer_reply: false, completed_items: 0, total_items: offer.items.length,
       completed_bytes: 0, total_bytes: offer.total_bytes,
-    });
+    };
+  }
+
+  function recordSendFailure(offer: TransferOffer, error: string) {
+    observeFailure(failedSendProgress(offer, error));
     showTransientNotice(error, 6000);
   }
 
@@ -1892,54 +1983,107 @@
     const generation = targetGeneration;
     const upload: MobileUpload = { files, completedItemIds: new Set(), attempts: 0, sessionId: session.session_id, offer, base };
     try {
-      const view = await createMobileTransfer(session.session_id, offer, base);
+      const view = await submitMobileOffer(upload);
+      if (pageStopped) return;
+      trackMobileOffer(upload, view, generation);
+      if (generation === targetGeneration && view?.progress.status === 'waiting') showTransientNotice('已发送，等待网页端确认', 3600);
+    } catch (error) {
       if (pageStopped) return;
       pendingMobileUploads.set(offer.transfer_id, upload);
-      if (generation !== targetGeneration) return;
-      recordProgress({ ...view.progress, direction: 'send' });
-      showTransientNotice('已发送，等待网页端确认', 3600);
+      retainMobileUploadFailure(upload, error instanceof Error ? error.message : '无法发送到网页端');
+    }
+  }
+
+  async function submitMobileOffer(upload: MobileUpload): Promise<MobileTransferView | null> {
+    try {
+      return await createMobileTransfer(upload.sessionId, upload.offer, upload.base);
     } catch (error) {
-      if (!pageStopped && generation === targetGeneration) {
-        pendingMobileUploads.set(offer.transfer_id, upload);
-        recordSendFailure(offer, error instanceof Error ? error.message : '无法发送到网页端');
-      }
+      if (!(error instanceof MobileTransferCreationUnconfirmed)) throw error;
+      upload.creation = beginMobileCreationRecovery(performance.now());
+      return null;
+    }
+  }
+
+  function trackMobileOffer(upload: MobileUpload, view: MobileTransferView | null, generation: number) {
+    pendingMobileUploads.set(upload.offer.transfer_id, upload);
+    if (view) applyMobileUploadView(upload, view);
+    if (generation !== targetGeneration) return;
+    if (view) recordProgress({ ...view.progress, direction: 'send' });
+    else showTransientNotice('网页传输建单结果待确认，正在查询原任务', 6000);
+  }
+
+  function retainMobileUploadFailure(upload: MobileUpload, message: string) {
+    const progress = failedSendProgress(upload.offer, message);
+    upload.failure = { progress, failed_at_ms: Date.now(), retryable: true };
+    if (!remoteTarget) {
+      observeFailure(progress);
+      showTransientNotice(message, 6000);
+    }
+  }
+
+  function applyMobileUploadView(upload: MobileUpload, { progress }: MobileTransferView) {
+    upload.creation = undefined;
+    if (upload.replaces) {
+      const previous = upload.replaces;
+      upload.replaces = undefined;
+      dismissedFailures.set(previous, Date.now());
+      if (!remoteTarget) failures = failures.filter(({ progress }) => progress.transfer_id !== previous);
+      void dismissMobileTransfer(previous, upload.base).catch((error) => {
+        if (!(error instanceof ApiError && error.status === 404)) console.warn('移除旧的网页传输记录失败', error);
+      });
+    }
+    if (progress.status === 'failed') {
+      upload.controller?.abort();
+      upload.failure ??= { progress: { ...progress, direction: 'send' }, failed_at_ms: Date.now(), retryable: true };
+    } else {
+      upload.failure = undefined;
+      if (progress.status === 'accepted' || progress.status === 'uploading') void uploadPendingFiles(upload);
+      else if (progress.status !== 'waiting') forgetPendingTransfer(progress.transfer_id);
     }
   }
 
   async function uploadPendingFiles(pending: PendingUpload | MobileUpload, retryCount = 0) {
-    if (pending.controller || pending.attempts >= MAX_UPLOAD_ATTEMPTS) return;
+    if (pending.controller || (pending.attempts >= MAX_UPLOAD_ATTEMPTS && !pending.failureToReport)) return;
     const mobile = 'sessionId' in pending;
     const id = pending.offer.transfer_id;
     const generation = targetGeneration;
     const visible = () => !pageStopped && (mobile ? activeBaseUrl === pending.base : generation === targetGeneration);
     const path = (mobile ? '/api/v1/mobile/transfers/' : '/api/v1/transfers/') + encodeURIComponent(id);
     const attemptQuery = mobile ? '' : '?retry_count=' + retryCount;
-    const route = <T,>(send: (base: string, nodeId: string) => Promise<T>) =>
-      mobile ? send(pending.base, pending.offer.source_node_id) : onTransferRoute(pending, send);
     const controller = new AbortController();
+    const { signal } = controller;
+    const route = <T,>(send: (base: string, nodeId: string) => Promise<T>) =>
+      mobile ? send(pending.base, pending.offer.source_node_id) : onTransferRoute(pending, send, () => !signal.aborted);
     pending.controller = controller;
     try {
-      await uploadItems(pending.offer, pending.files, controller.signal, (item, file) => route((base, nodeId) =>
-        uploadFileWithRetry(apiUrl(path + '/items/' + encodeURIComponent(item.item_id) + attemptQuery, base), file, item.media_type, nodeId, controller.signal)
-      ), pending.completedItemIds);
-      controller.signal.throwIfAborted();
-      pending.attempts = 0;
-      if (visible()) showTransientNotice(mobile ? '文件已准备好，网页端可以下载' : '文件发送完成');
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      const message = mobile
-        ? (error instanceof Error ? error.message : '网页端文件上传失败')
-        : describeTransferFailure(error, pending.peer.node_name, pending.target);
-      pending.attempts += 1;
-      if (pending.attempts >= MAX_UPLOAD_ATTEMPTS) {
-        const failed = message + '，已停止重试';
-        await route((base, nodeId) => requestWithTimeout(path + '/fail' + attemptQuery, {
-          method: 'POST', headers: { 'X-MeshShare-Target': nodeId }, body: JSON.stringify({ error: failed }),
-        }, base)).catch(() => undefined);
-        if (visible()) showTransientNotice(failed, 8000);
-      } else if (visible()) {
-        showTransientNotice(`${message}，连接恢复后将继续（${pending.attempts}/${MAX_UPLOAD_ATTEMPTS}）`, 6000);
+      if (!pending.failureToReport) {
+        try {
+          await route((base, nodeId) => uploadItems(pending.offer, pending.files, signal, (item, file) =>
+            uploadFileWithRetry(apiUrl(path + '/items/' + encodeURIComponent(item.item_id) + attemptQuery, base), file, item.media_type, nodeId, signal),
+          pending.completedItemIds));
+          signal.throwIfAborted();
+          pending.attempts = 0;
+          if (visible()) showTransientNotice(mobile ? '文件已准备好，网页端可以下载' : '文件发送完成');
+          return;
+        } catch (error) {
+          if (signal.aborted) return;
+          const message = mobile
+            ? (error instanceof Error ? error.message : '网页端文件上传失败')
+            : describeTransferFailure(error, pending.peer.node_name, pending.target);
+          pending.attempts += 1;
+          if (pending.attempts < MAX_UPLOAD_ATTEMPTS) {
+            if (visible()) showTransientNotice(`${message}，连接恢复后将继续（${pending.attempts}/${MAX_UPLOAD_ATTEMPTS}）`, 6000);
+            return;
+          }
+          pending.failureToReport = message + '，已停止重试';
+          if (visible()) showTransientNotice(pending.failureToReport, 8000);
+        }
       }
+      await reportUploadFailure(pending, signal, (message) => route((base, nodeId) => requestWithTimeout(path + '/fail' + attemptQuery, {
+        method: 'POST', headers: { 'X-MeshShare-Target': nodeId }, body: JSON.stringify({ error: message }), signal,
+      }, base)));
+    } catch (error) {
+      if (!signal.aborted) console.warn('接收节点尚未确认上传失败', error);
     } finally {
       pending.controller = undefined;
     }
@@ -2017,16 +2161,24 @@
     try {
       const mobile = pendingMobileUploads.get(id);
       if (mobile) {
-        const offer = { ...mobile.offer, transfer_id: randomId(), created_at_ms: Date.now() };
-        const view = await createMobileTransfer(mobile.sessionId, offer, mobile.base);
-        forgetPendingTransfer(id);
-        pendingMobileUploads.set(offer.transfer_id, { ...mobile, offer, failure: undefined, controller: undefined, attempts: 0, completedItemIds: new Set() });
-        if (generation !== targetGeneration) return;
-        transfers = transfers.filter((item) => item.transfer_id !== id);
-        recordProgress({ ...view.progress, direction: 'send' });
-        if (mobileTransfers.some((view) => view.progress.transfer_id === id)) {
-          await dismissMobileTransfer(id, mobile.base);
+        const views = await getMobileTransfers(mobile.sessionId, mobile.base);
+        if (pageStopped || pendingMobileUploads.get(id) !== mobile) return;
+        const previous = views.find(({ progress }) => progress.transfer_id === id);
+        if (previous && previous.progress.status !== 'failed') {
+          applyMobileUploadView(mobile, previous);
+          if (generation === targetGeneration) recordProgress({ ...previous.progress, direction: 'send' });
+          return;
         }
+        const offer = previous ? { ...mobile.offer, transfer_id: randomId(), created_at_ms: Date.now() } : mobile.offer;
+        const retry: MobileUpload = {
+          sessionId: mobile.sessionId, base: mobile.base, files: mobile.files, offer,
+          attempts: 0, completedItemIds: new Set(), replaces: previous ? id : mobile.replaces,
+        };
+        const view = await submitMobileOffer(retry);
+        if (pageStopped || pendingMobileUploads.get(id) !== mobile) return;
+        forgetPendingTransfer(id);
+        trackMobileOffer(retry, view, generation);
+        if (generation !== targetGeneration) return;
       } else {
         const pending = pendingUploads.get(id);
         const peer = pending?.peer ?? peers.find((item) => item.node_id === failure.progress.offer?.target_node_id);
@@ -2420,7 +2572,7 @@
     open={clipboardHistoryOpen}
     items={clipboardHistory}
     selected={selectedClipboardHistory}
-    detailLoading={historyDetailLoading}
+    detailLoading={!!historyDetailRequest}
     busy={clipboardHistoryBusy}
     retentionLabel={clipboardHistoryRetentionLabel(clipboardHistorySettings)}
     onSelect={selectClipboardHistory}

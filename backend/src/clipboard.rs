@@ -1,7 +1,9 @@
 #[cfg(feature = "gui")]
 use crate::model::ClipboardSession;
 #[cfg(all(feature = "gui", not(target_os = "android")))]
-use crate::model::ClipboardSnapshot;
+use crate::model::{ClipboardSnapshot, ClipboardStatus};
+#[cfg(all(feature = "gui", not(target_os = "android")))]
+use crate::runtime::ClipboardWriteError;
 #[cfg(feature = "gui")]
 use crate::runtime::NodeRuntime;
 #[cfg(all(feature = "gui", not(target_os = "android")))]
@@ -9,7 +11,7 @@ use arboard::{Clipboard, Error as ClipboardError, ImageData};
 #[cfg(all(feature = "gui", not(target_os = "android")))]
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use image::Limits;
-use image::{DynamicImage, ImageFormat, ImageReader};
+use image::{imageops::FilterType, DynamicImage, ImageFormat, ImageReader};
 use sha2::{Digest, Sha256};
 #[cfg(all(feature = "gui", not(target_os = "android")))]
 use std::borrow::Cow;
@@ -56,7 +58,7 @@ pub fn start_monitor(runtime: Arc<NodeRuntime>) {
 fn monitor_loop(runtime: Arc<NodeRuntime>, changes: ClipboardChanges) {
     const POLL_INTERVAL: Duration = Duration::from_millis(350);
     let session = current_session();
-    let mut last_hash = String::new();
+    let mut observed = ObservedClipboard::default();
     'monitor: loop {
         if runtime.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             break;
@@ -125,7 +127,10 @@ fn monitor_loop(runtime: Arc<NodeRuntime>, changes: ClipboardChanges) {
                 match result {
                     Ok(hash) => {
                         if let Some(hash) = hash {
-                            last_hash = hash;
+                            observed = ObservedClipboard {
+                                hash,
+                                rejection: None,
+                            };
                         }
                         runtime.set_clipboard_available(session);
                         continue;
@@ -158,16 +163,32 @@ fn monitor_loop(runtime: Arc<NodeRuntime>, changes: ClipboardChanges) {
                 if generation.is_none() || generation == changes.current() {
                     match read {
                         Ok(read) => {
-                            let published = read.payload.is_some_and(|payload| {
-                                sync_system_clipboard_payload(
+                            let handled = if let Some(payload) = read.payload {
+                                match sync_system_clipboard_payload(
                                     &runtime,
                                     payload,
                                     observed_event_id.as_deref(),
-                                    &mut last_hash,
-                                )
-                            });
-                            // 部分读取或发布失败时，下次可以重试这一代。
-                            if published && read.complete {
+                                    &mut observed,
+                                ) {
+                                    Ok(handled) => handled,
+                                    Err(error) => {
+                                        runtime.set_clipboard_unavailable(
+                                            session,
+                                            format!("{error:#}"),
+                                            true,
+                                        );
+                                        runtime.wait_for_system_clipboard_write(
+                                            Duration::from_secs(2),
+                                        );
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                observed = ObservedClipboard::default();
+                                true
+                            };
+                            // 部分读取时，下次可以重试这一代。
+                            if handled && read.complete {
                                 last_change = generation;
                             }
                         }
@@ -179,8 +200,22 @@ fn monitor_loop(runtime: Arc<NodeRuntime>, changes: ClipboardChanges) {
                     }
                 }
             }
-            runtime.set_clipboard_available(session);
-            runtime.wait_for_system_clipboard_write(POLL_INTERVAL);
+            if let Some(reason) = &observed.rejection {
+                runtime.set_clipboard_status(ClipboardStatus {
+                    session,
+                    available: false,
+                    retrying: false,
+                    message: Some(reason.clone()),
+                });
+            } else {
+                runtime.set_clipboard_available(session);
+            }
+            let delay = if generation.is_none() && observed.rejection.is_some() {
+                Duration::from_secs(2)
+            } else {
+                POLL_INTERVAL
+            };
+            runtime.wait_for_system_clipboard_write(delay);
         }
     }
 }
@@ -197,38 +232,64 @@ fn retry_is_current(
 }
 
 #[cfg(all(feature = "gui", not(target_os = "android")))]
+#[derive(Default)]
+struct ObservedClipboard {
+    hash: String,
+    rejection: Option<String>,
+}
+
+#[cfg(all(feature = "gui", not(target_os = "android")))]
+impl ObservedClipboard {
+    fn publish(
+        &mut self,
+        hash: String,
+        publish: impl FnOnce() -> Result<(), ClipboardWriteError>,
+    ) -> anyhow::Result<bool> {
+        if hash == self.hash {
+            return Ok(true);
+        }
+        self.rejection = match publish() {
+            Ok(()) => None,
+            Err(ClipboardWriteError::Invalid(reason)) => Some(reason),
+            Err(ClipboardWriteError::Paused) => return Ok(false),
+            Err(ClipboardWriteError::Storage(error)) => return Err(error),
+        };
+        self.hash = hash;
+        Ok(true)
+    }
+}
+
+#[cfg(all(feature = "gui", not(target_os = "android")))]
 fn sync_system_clipboard_payload(
     runtime: &NodeRuntime,
     (text, image): ClipboardPayload,
     observed_event_id: Option<&str>,
-    last_hash: &mut String,
-) -> bool {
+    observed: &mut ObservedClipboard,
+) -> anyhow::Result<bool> {
     #[cfg(target_os = "macos")]
     let large_image = image
         .as_ref()
         .is_some_and(|image| image.bytes.len() >= 16 * 1024 * 1024);
     let hash = system_payload_hash(text.as_deref(), image.as_ref());
-    let handled = if hash == *last_hash {
-        drop(image);
-        true
-    } else {
-        let image_png = image.and_then(encode_image);
-        match runtime.create_local_clipboard(text, image_png, observed_event_id) {
-            Ok(_) => {
-                *last_hash = hash;
-                true
-            }
-            Err(error) => {
-                eprintln!("保存系统剪贴板失败：{error:#}");
-                false
-            }
-        }
-    };
+    let result = observed.publish(hash, move || {
+        let image_png = image
+            .map(|image| {
+                encode_image(image).ok_or_else(|| {
+                    ClipboardWriteError::Invalid(
+                        "系统剪贴板图片无法编码为 PNG 或像素尺寸超限".into(),
+                    )
+                })
+            })
+            .transpose()?;
+        runtime
+            .create_local_clipboard(text, image_png, observed_event_id)
+            .map(|_| ())
+    });
     #[cfg(target_os = "macos")]
     if large_image {
         release_image_allocations();
     }
-    handled
+    result
 }
 
 #[cfg(all(feature = "gui", target_os = "macos"))]
@@ -345,33 +406,35 @@ fn read_payload(clipboard: &mut Clipboard) -> Result<ClipboardRead, String> {
 
 #[cfg(all(feature = "gui", not(target_os = "android")))]
 fn encode_image(image: ImageData<'_>) -> Option<Vec<u8>> {
-    let rgba = image::RgbaImage::from_raw(
+    let (width, height) = (
         u32::try_from(image.width).ok()?,
         u32::try_from(image.height).ok()?,
-        image.bytes.into_owned(),
-    )?;
-    let mut bytes = Vec::new();
-    DynamicImage::ImageRgba8(rgba)
-        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
-        .ok()?;
-    Some(bytes)
+    );
+    if width > MAX_CLIPBOARD_IMAGE_DIMENSION
+        || height > MAX_CLIPBOARD_IMAGE_DIMENSION
+        || image.bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_ALLOCATION
+    {
+        return None;
+    }
+    let rgba = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())?;
+    encode_png(DynamicImage::ImageRgba8(rgba))
 }
 
 /// 系统返回的是像素，PNG 的编码方式可能与写入前不同。
 #[cfg(all(feature = "gui", not(target_os = "android")))]
 fn system_payload_hash(text: Option<&str>, image: Option<&ImageData<'_>>) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     if let Some(image) = image {
         hasher.update(b"rgba\0");
-        hasher.update(image.width.to_le_bytes());
-        hasher.update(image.height.to_le_bytes());
+        hasher.update(&image.width.to_le_bytes());
+        hasher.update(&image.height.to_le_bytes());
         hasher.update(&image.bytes);
     }
     if let Some(text) = text {
         hasher.update(b"text\0");
         hasher.update(text.as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    crate::fsutil::sha256_hex(hasher.finish())
 }
 
 pub(crate) fn decode_png(bytes: &[u8]) -> Result<DynamicImage, String> {
@@ -434,18 +497,66 @@ pub(crate) fn clipboard_preview_png(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let scale = |size: u32| ((size * EDGE + edge / 2) / edge).max(1);
-    let (width, height) = (scale(source_width), scale(source_height));
-    let (color, depth) = reader.output_color_type();
+    let preview = sample_png(
+        &mut reader,
+        [0, 0, source_width, source_height],
+        scale(source_width),
+        scale(source_height),
+    )?;
+    encode_png(preview)
+}
+
+pub(crate) fn clipboard_thumbnail_png(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    const OVERSAMPLE: u32 = 8;
+    let mut reader = png_rows(bytes, png::Transformations::normalize_to_color8())?;
+    let (source_width, source_height) = reader.info().size();
+    let crop_width = source_width.min(source_height * width / height);
+    let crop_height = source_height.min(source_width * height / width);
+    // 大图按行取样后做三角滤波；小图和隔行图走完整解码。
+    let thumbnail = if crop_width >= width * OVERSAMPLE
+        && crop_height >= height * OVERSAMPLE
+        && !reader.info().interlaced
+    {
+        let thumbnail = sample_png(
+            &mut reader,
+            [
+                (source_width - crop_width) / 2,
+                (source_height - crop_height) / 2,
+                crop_width,
+                crop_height,
+            ],
+            width * OVERSAMPLE,
+            height * OVERSAMPLE,
+        )?;
+        // 历史载荷可能自写入后已损坏，中心裁剪结束后仍检查后续像素。
+        while reader.next_row().ok()?.is_some() {}
+        thumbnail.resize_exact(width, height, FilterType::Triangle)
+    } else {
+        drop(reader);
+        decode_png(bytes)
+            .ok()?
+            .resize_to_fill(width, height, FilterType::Triangle)
+    };
+    encode_png(thumbnail)
+}
+
+fn sample_png(
+    reader: &mut png::Reader<Cursor<&[u8]>>,
+    [left, top, source_width, source_height]: [u32; 4],
+    width: u32,
+    height: u32,
+) -> Option<DynamicImage> {
+    let color = reader.output_color_type().0;
     let channels = color.samples();
     let mut pixels = Vec::with_capacity(width as usize * height as usize * channels);
     let source_coordinate = |index, target, source| (index * 2 + 1) * source / (target * 2);
     let offsets: Vec<_> = (0..width)
-        .map(|x| source_coordinate(x, width, source_width) as usize * channels)
+        .map(|x| (left + source_coordinate(x, width, source_width)) as usize * channels)
         .collect();
     let mut target_y = 0;
-    for y in 0..source_height {
+    for y in 0..top + source_height {
         let row = reader.next_row().ok()??;
-        if y == source_coordinate(target_y, height, source_height) {
+        if y == top + source_coordinate(target_y, height, source_height) {
             for &offset in &offsets {
                 pixels.extend_from_slice(row.data().get(offset..offset + channels)?);
             }
@@ -455,19 +566,22 @@ pub(crate) fn clipboard_preview_png(bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    let mut output = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut output, width, height);
-        encoder.set_color(color);
-        encoder.set_depth(depth);
-        encoder.set_compression(png::Compression::Fast);
-        encoder
-            .write_header()
-            .ok()?
-            .write_image_data(&pixels)
-            .ok()?;
-    }
-    Some(output)
+    use png::ColorType::*;
+    Some(match color {
+        Grayscale => DynamicImage::ImageLuma8(image::GrayImage::from_raw(width, height, pixels)?),
+        GrayscaleAlpha => {
+            DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(width, height, pixels)?)
+        }
+        Rgb => DynamicImage::ImageRgb8(image::RgbImage::from_raw(width, height, pixels)?),
+        Rgba => DynamicImage::ImageRgba8(image::RgbaImage::from_raw(width, height, pixels)?),
+        Indexed => return None,
+    })
+}
+
+fn encode_png(image: DynamicImage) -> Option<Vec<u8>> {
+    let mut output = Cursor::new(Vec::new());
+    image.write_to(&mut output, ImageFormat::Png).ok()?;
+    Some(output.into_inner())
 }
 
 pub fn payload_hash(text: Option<&str>, image_png: Option<&[u8]>) -> String {
@@ -527,6 +641,107 @@ mod tests {
     use super::is_valid_png;
     use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
     use std::io::Cursor;
+
+    #[test]
+    #[cfg(all(feature = "gui", not(target_os = "android")))]
+    fn only_new_content_retries_permanent_system_clipboard_errors() {
+        use crate::runtime::ClipboardWriteError;
+
+        let mut observed = super::ObservedClipboard::default();
+        assert!(observed
+            .publish("oversize".into(), || {
+                Err(ClipboardWriteError::Invalid("图片超过 16 MiB 限制".into()))
+            })
+            .unwrap());
+        assert!(observed
+            .publish("oversize".into(), || panic!(
+                "should not encode the same image again"
+            ))
+            .unwrap());
+        assert_eq!(observed.rejection.as_deref(), Some("图片超过 16 MiB 限制"));
+        assert!(observed
+            .publish("new copy".into(), || {
+                Err(ClipboardWriteError::Storage(anyhow::anyhow!(
+                    "disk unavailable"
+                )))
+            })
+            .is_err());
+        assert!(observed.publish("new copy".into(), || Ok(())).unwrap());
+        assert!(observed.rejection.is_none());
+    }
+
+    #[test]
+    fn large_history_thumbnail_keeps_center_crop_and_transparency() {
+        let rgba = RgbaImage::from_fn(1200, 600, |x, _| {
+            if (200..1000).contains(&x) {
+                Rgba([0, 120, 0, 128])
+            } else {
+                Rgba([255, 0, 0, 255])
+            }
+        });
+        let source = super::encode_png(DynamicImage::ImageRgba8(rgba)).unwrap();
+        let thumbnail = super::clipboard_thumbnail_png(&source, 96, 72).unwrap();
+        let decoded = super::decode_png(&thumbnail).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (96, 72));
+        assert!(decoded
+            .pixels()
+            .all(|pixel| *pixel == Rgba([0, 120, 0, 128])));
+    }
+
+    #[test]
+    fn history_thumbnail_rejects_corrupt_rows_after_the_center_crop() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 800, 1600);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_compression(png::Compression::NoCompression);
+            let pixels = vec![32; 800 * 1600];
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        assert!(super::clipboard_thumbnail_png(&bytes, 96, 72).is_some());
+        bytes.truncate(bytes.len() * 4 / 5);
+        assert!(super::clipboard_thumbnail_png(&bytes, 96, 72).is_none());
+    }
+
+    #[test]
+    #[ignore = "读取 MESHSHARE_BENCH_PNG 指定的输入，比较首次缩略图生成"]
+    fn thumbnail_measure_real_png() {
+        use std::{hint::black_box, time::Instant};
+
+        let input = std::fs::read(std::env::var_os("MESHSHARE_BENCH_PNG").unwrap()).unwrap();
+        let workload =
+            std::env::var("MESHSHARE_BENCH_THUMBNAIL").unwrap_or_else(|_| "sample".into());
+        let generate = match workload.as_str() {
+            "sample" => super::clipboard_thumbnail_png,
+            "full" => |bytes: &[u8], width, height| {
+                let decoded = super::decode_png(bytes).ok()?;
+                super::encode_png(decoded.resize_to_fill(
+                    width,
+                    height,
+                    super::FilterType::Triangle,
+                ))
+            },
+            _ => panic!("MESHSHARE_BENCH_THUMBNAIL must be full or sample"),
+        };
+        let mut elapsed: Vec<_> = (0..41)
+            .map(|_| {
+                let start = Instant::now();
+                black_box(generate(&input, 96, 72).unwrap());
+                start.elapsed()
+            })
+            .collect();
+        elapsed.sort_unstable();
+        println!(
+            "{workload}, {} bytes, p50 {:?}, p95 {:?}",
+            input.len(),
+            elapsed[20],
+            elapsed[38]
+        );
+    }
 
     #[test]
     fn png_validation_rejects_excessive_dimensions() {

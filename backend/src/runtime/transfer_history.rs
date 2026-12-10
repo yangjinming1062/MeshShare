@@ -8,6 +8,29 @@ pub(super) struct TransferHistoryStore {
     pub(super) pending_deletions: HashMap<String, Vec<TransferHistoryRevision>>,
 }
 
+impl TransferHistoryStore {
+    fn commit(&mut self, data_dir: &Path, next: Self) -> anyhow::Result<()> {
+        crate::fsutil::atomic_write_json(&transfer_history_path(data_dir), &next)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn commit_entries(
+        &mut self,
+        data_dir: &Path,
+        entries: Vec<TransferHistoryEntry>,
+    ) -> anyhow::Result<()> {
+        let previous = std::mem::replace(&mut self.entries, entries);
+        match crate::fsutil::atomic_write_json(&transfer_history_path(data_dir), self) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.entries = previous;
+                Err(error)
+            }
+        }
+    }
+}
+
 impl NodeRuntime {
     fn history_entry(&self, record: &TransferRecord) -> TransferHistoryEntry {
         let receive = match record.progress.direction.as_deref() {
@@ -84,12 +107,11 @@ impl NodeRuntime {
 
     fn push_transfer_history(&self, entry: TransferHistoryEntry) {
         let mut store = self.transfer_history.lock();
-        store
-            .entries
-            .retain(|item| item.transfer_id != entry.transfer_id);
-        store.entries.insert(0, entry);
-        store.entries.truncate(TRANSFER_HISTORY_LIMIT);
-        if let Err(error) = persist_transfer_history(&self.data_dir, &store) {
+        let mut entries = store.entries.clone();
+        entries.retain(|item| item.transfer_id != entry.transfer_id);
+        entries.insert(0, entry);
+        entries.truncate(TRANSFER_HISTORY_LIMIT);
+        if let Err(error) = store.commit_entries(&self.data_dir, entries) {
             eprintln!("保存传输历史失败：{error}");
         }
     }
@@ -113,11 +135,10 @@ impl NodeRuntime {
         };
         entry.finished_at_ms = store.entries[index].finished_at_ms;
         if store.entries[index] != entry {
-            let mut next = store.clone();
-            next.entries[index] = entry;
-            match persist_transfer_history(&self.data_dir, &next) {
-                Ok(()) => *store = next,
-                Err(error) => eprintln!("更新传输历史失败：{error}"),
+            let mut entries = store.entries.clone();
+            entries[index] = entry;
+            if let Err(error) = store.commit_entries(&self.data_dir, entries) {
+                eprintln!("更新传输历史失败：{error}");
             }
         }
     }
@@ -138,14 +159,16 @@ impl NodeRuntime {
 
     pub(super) fn remove_transfer_history_entry(&self, transfer_id: &str) {
         let mut store = self.transfer_history.lock();
-        let before = store.entries.len();
-        store
+        if !store
             .entries
-            .retain(|entry| entry.transfer_id != transfer_id);
-        if store.entries.len() == before {
+            .iter()
+            .any(|entry| entry.transfer_id == transfer_id)
+        {
             return;
         }
-        if let Err(error) = persist_transfer_history(&self.data_dir, &store) {
+        let mut entries = store.entries.clone();
+        entries.retain(|entry| entry.transfer_id != transfer_id);
+        if let Err(error) = store.commit_entries(&self.data_dir, entries) {
             eprintln!("保存传输历史失败：{error}");
         }
     }
@@ -198,8 +221,7 @@ impl NodeRuntime {
         if cleared == 0 {
             return Ok(0);
         }
-        persist_transfer_history(&self.data_dir, &next)?;
-        *store = next;
+        store.commit(&self.data_dir, next)?;
         drop(store);
         for peer in peers {
             self.flush_history_deletions(&peer);
@@ -251,8 +273,7 @@ impl NodeRuntime {
         });
         let removed = store.entries.len() - next.entries.len();
         if removed != 0 {
-            persist_transfer_history(&self.data_dir, &next)?;
-            *store = next;
+            store.commit(&self.data_dir, next)?;
         }
         Ok((removed, confirmed))
     }
@@ -305,8 +326,7 @@ impl NodeRuntime {
             } else {
                 next.pending_deletions.insert(peer_id.to_owned(), remaining);
             }
-            persist_transfer_history(&self.data_dir, &next)?;
-            *store = next;
+            store.commit(&self.data_dir, next)?;
         }
         Ok(())
     }
@@ -353,11 +373,4 @@ pub(super) fn load_transfer_history(data_dir: &Path) -> TransferHistoryStore {
         !ids.is_empty()
     });
     store
-}
-
-pub(super) fn persist_transfer_history(
-    data_dir: &Path,
-    store: &TransferHistoryStore,
-) -> anyhow::Result<()> {
-    crate::fsutil::atomic_write_json(&transfer_history_path(data_dir), store)
 }

@@ -83,7 +83,9 @@ async function fetchNode(path: string, options: RequestInit, target: RequestTarg
   });
   if (!response.ok) {
     if (response.status === 421 && managed && isCurrent()) managed.onMismatch();
-    throw await responseError(response);
+    const error = await responseError(response);
+    options.signal?.throwIfAborted();
+    throw error;
   }
   return response;
 }
@@ -132,17 +134,19 @@ export async function withPeerAddress<T>(
   perform: (base: string, node: NodeInfo) => Promise<T>,
   isCurrent: () => boolean = () => true,
 ): Promise<T> {
-  const deadline = Date.now() + 12000;
+  let probeBudget = 12000;
   let lastError: unknown;
   for (const base of new Set(candidates)) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0 || !isCurrent()) break;
+    if (probeBudget <= 0 || !isCurrent()) break;
+    const started = performance.now();
     let info: NodeInfo;
     try {
-      info = await verifyPeerAddress(nodeId, base, Math.min(READ_TIMEOUT_MS, remaining));
+      info = await verifyPeerAddress(nodeId, base, Math.min(READ_TIMEOUT_MS, probeBudget));
     } catch (error) {
       lastError = error;
       continue;
+    } finally {
+      probeBudget -= performance.now() - started;
     }
     if (!isCurrent()) break;
     try {
@@ -216,14 +220,18 @@ export function clipboardPreviewPath(event: ClipboardVersion): string {
 }
 
 /** 大快照按读取空闲时间超时，收到响应头或下一块内容即重新计时。 */
-export async function getClipboard(target = baseUrl, controller = new AbortController(), known?: ClipboardVersion): Promise<ClipboardSnapshot | null | undefined> {
+export function getClipboard(target = baseUrl, signal?: AbortSignal, known?: ClipboardVersion): Promise<ClipboardSnapshot | null | undefined> {
   const path = known
     ? `/api/v1/clipboard?known_event_id=${encodeURIComponent(known.event_id)}&known_clock=${clipboardClockKey(known.clock)}`
     : '/api/v1/clipboard';
-  return readClipboardJson<ClipboardSnapshot | null>(path, target, controller);
+  return readClipboardJson<ClipboardSnapshot | null>(path, target, signal);
 }
 
-async function readClipboardJson<T>(path: string, target: string, controller: AbortController): Promise<T | undefined> {
+async function readClipboardJson<T>(path: string, target: string, signal?: AbortSignal): Promise<T | undefined> {
+  signal?.throwIfAborted();
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal?.reason);
+  signal?.addEventListener('abort', cancel, { once: true });
   const abort = () => controller.abort(new DOMException('读取剪贴板超时', 'AbortError'));
   let timer = setTimeout(abort, READ_TIMEOUT_MS);
   const resetTimer = () => {
@@ -241,8 +249,12 @@ async function readClipboardJson<T>(path: string, target: string, controller: Ab
       },
     }));
     return await readJson<T>(new Response(body, { headers: response.headers }), path);
+  } catch (error) {
+    controller.signal.throwIfAborted();
+    throw error;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
   }
 }
 
@@ -257,11 +269,16 @@ export function restartService(target: ManagedRequestTarget): Promise<void> {
   }, SETTINGS_WRITE_TIMEOUT_MS);
 }
 
-export function getClipboardHistory(target: string, controller: AbortController, revision: string) {
+export function getClipboardHistory(target: string, signal: AbortSignal, revision: string) {
   const query = revision ? '?known_revision=' + encodeURIComponent(revision) : '';
-  return readClipboardJson<ClipboardHistoryResponse>('/api/v1/clipboard/history' + query, target, controller);
+  return readClipboardJson<ClipboardHistoryResponse>('/api/v1/clipboard/history' + query, target, signal);
 }
-export const getClipboardHistoryDetail = (eventId: string, target = baseUrl) => request<ClipboardHistoryDetail>(`/api/v1/clipboard/history/${encodeURIComponent(eventId)}`, {}, target);
+export async function getClipboardHistoryDetail(eventId: string, signal: AbortSignal, target = baseUrl): Promise<ClipboardHistoryDetail> {
+  const path = `/api/v1/clipboard/history/${encodeURIComponent(eventId)}`;
+  const detail = await readClipboardJson<ClipboardHistoryDetail>(path, target, signal);
+  if (!detail) throw new Error('节点未返回历史剪贴板内容');
+  return detail;
+}
 export const clipboardHistoryThumbnailUrl = (eventId: string, target = baseUrl) => apiUrl(`/api/v1/clipboard/history/${encodeURIComponent(eventId)}/thumbnail`, target);
 export const restoreClipboardHistory = (eventId: string, target = baseUrl) => request<ClipboardSnapshot>(`/api/v1/clipboard/history/${encodeURIComponent(eventId)}/restore`, { method: 'POST' }, target);
 export const clearClipboardHistory = (target = baseUrl) => request<{ cleared: number }>('/api/v1/clipboard/history', { method: 'DELETE' }, target);
@@ -272,7 +289,31 @@ export const clearTransferHistory = (sessionId?: string, target = baseUrl) => re
 export const dismissMobileTransfer = (transferId: string, target = baseUrl) => request<TransferProgress>(`/api/v1/mobile/transfers/${encodeURIComponent(transferId)}`, { method: 'DELETE' }, target);
 export const createMobileSession = (label?: string, target = baseUrl) => request<MobileSession>('/api/v1/mobile/sessions', { method: 'POST', body: JSON.stringify({ label }) }, target);
 export const getMobileSessions = (target = baseUrl) => requestList<MobileSession>('/api/v1/mobile/sessions', target);
-export const createMobileTransfer = (sessionId: string, offer: TransferOffer, target: string) => request<MobileTransferView>('/api/v1/mobile/transfers', { method: 'POST', body: JSON.stringify({ session_id: sessionId, offer }) }, target);
+export class MobileTransferCreationUnconfirmed extends Error {
+  constructor(cause: unknown) {
+    super('暂未收到网页传输建单确认', { cause });
+  }
+}
+
+export async function createMobileTransfer(sessionId: string, offer: TransferOffer, target: string): Promise<MobileTransferView> {
+  try {
+    return await requestWithTimeout<MobileTransferView>('/api/v1/mobile/transfers', {
+      method: 'POST', body: JSON.stringify({ session_id: sessionId, offer }),
+    }, target);
+  } catch (error) {
+    const ambiguous = !(error instanceof ApiError) || isTransportFailure(error);
+    if (!ambiguous && error.status !== 400) throw error;
+    // 建单确认可能丢失。只查原会话中的原任务，避免让接收者看到重复请求。
+    const existing = await getMobileTransfers(sessionId, target).catch((confirmationError: unknown) => {
+      if (confirmationError instanceof ApiError && confirmationError.status === 404) throw error;
+      throw new MobileTransferCreationUnconfirmed(error);
+    });
+    const transfer = existing.find(({ session_id, progress }) => session_id === sessionId && progress.transfer_id === offer.transfer_id);
+    if (transfer) return transfer;
+    if (ambiguous) throw new MobileTransferCreationUnconfirmed(error);
+    throw error;
+  }
+}
 export const sendManagedPathsToMobile = (sessionId: string, paths: string[], target: string) => request<MobileTransferView>(
   '/api/v1/management/mobile/outgoing/paths', { method: 'POST', body: JSON.stringify({ session_id: sessionId, paths }) }, target,
 );
@@ -287,17 +328,37 @@ export const browseManagedPath = (path: string, target: RequestTarget = baseUrl,
   requestWithTimeout<BrowseListing>(`/api/v1/management/files?path=${encodeURIComponent(path)}`, { signal }, target, FILE_BROWSE_TIMEOUT_MS);
 
 /** 按路径发送的准备任务始终由创建它的节点读取、取消和清理。 */
-export function outgoingPathsApi(owner: string, managedNodeId?: string) {
-  const root = managedNodeId ? '/api/v1/management/outgoing' : '/api/v1/outgoing';
-  const headers = managedNodeId ? { 'X-MeshShare-Target': managedNodeId } : undefined;
+export function outgoingPathsApi(owner: string, ownerNodeId: string, managed = false) {
+  const root = managed ? '/api/v1/management/outgoing' : '/api/v1/outgoing';
+  const headers = { 'X-MeshShare-Target': ownerNodeId };
   return {
     create: (targetNodeId: string, paths: string[]) => request<OutgoingPrepareView>(root + '/paths', {
       method: 'POST', headers, body: JSON.stringify({ target_node_id: targetNodeId, paths }),
     }, owner),
-    status: (id: string) => requestWithTimeout<OutgoingPrepareView>(root + '/' + encodeURIComponent(id), { headers }, owner),
+    status: async (id: string): Promise<OutgoingPrepareView | null> => {
+      const pathId = encodeURIComponent(id);
+      try {
+        return await requestWithTimeout<OutgoingPrepareView>(root + '/' + pathId, { headers }, owner);
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 404)) throw error;
+      }
+      const notConfirmed = '节点未确认接管发送任务，请核对传输列表';
+      const progress = await requestWithTimeout<TransferProgress>(`/api/v1/transfers/${pathId}/status`, { headers }, owner)
+        .catch((error: unknown) => {
+          if (error instanceof ApiError && error.status === 404) throw new Error(notConfirmed);
+          throw error;
+        });
+      if (progress.transfer_id !== id || progress.direction !== 'send' || progress.offer?.source_node_id !== ownerNodeId) {
+        throw new Error(notConfirmed);
+      }
+      if (progress.status === 'failed' || progress.status === 'cancelled' || progress.status === 'rejected') {
+        throw new Error(progress.error ?? '节点未能继续发送');
+      }
+      return null;
+    },
     cancel: async (id: string) => {
       // 离开管理页后仍只能取消原节点上的准备任务。
-      if (managedNodeId && owner !== baseUrl) await verifyPeerAddress(managedNodeId, owner);
+      if (managed && owner !== baseUrl) await verifyPeerAddress(ownerNodeId, owner);
       return request(root + '/' + encodeURIComponent(id) + '/cancel', { method: 'POST', headers }, owner);
     },
   };

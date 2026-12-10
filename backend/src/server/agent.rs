@@ -4,7 +4,7 @@ use super::{
 };
 use crate::agent::{
     Job, JobView, Manifest, Project, ProjectView, RunRequest, Snapshot, SyncPlan, Workspace,
-    MAX_MANIFEST_BYTES,
+    WorkspaceRevoked, MAX_MANIFEST_BYTES,
 };
 use axum::extract::{DefaultBodyLimit, Path, Request};
 use axum::http::{header, HeaderMap};
@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, RequestExt};
 use futures_util::StreamExt;
-use sha2::{Digest, Sha256};
+use ring::digest;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
@@ -147,6 +147,13 @@ fn storage_error(error: impl std::fmt::Display) -> ApiError {
     ApiError::internal("工作区存储操作失败，请检查目标节点日志")
 }
 
+fn sync_error(error: anyhow::Error) -> ApiError {
+    if error.is::<WorkspaceRevoked>() {
+        return deny_grant();
+    }
+    storage_error(error)
+}
+
 async fn on_disk<T: Send + 'static>(
     task: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -168,7 +175,7 @@ async fn prepare(
             Snapshot::new(manifest).map_err(|error| ApiError::bad_request(error.to_string()))?;
         auth.workspace
             .prepare(snapshot)
-            .map_err(storage_error)?
+            .map_err(sync_error)?
             .map(Json)
             .ok_or_else(|| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "工作区已有过多待提交版本"))
     })
@@ -273,7 +280,7 @@ async fn receive_blobs(
             }
         })
         .await?;
-        let mut hash = Sha256::new();
+        let mut hash = digest::Context::new(&digest::SHA256);
         while remaining != 0 {
             let limit = remaining.min(buffer.len() as u64) as usize;
             let count = read_upload(&mut data, &mut buffer[..limit]).await?;
@@ -292,7 +299,7 @@ async fn receive_blobs(
             remaining -= count as u64;
             hash.update(&buffer[..count]);
         }
-        if format!("{:x}", hash.finalize()) != digest {
+        if crate::fsutil::sha256_hex(hash.finish()) != digest {
             return Err(ApiError::conflict("上传内容与源码清单不一致，请重新同步"));
         }
         if let Some(blob) = &mut upload {
@@ -307,13 +314,10 @@ async fn receive_blobs(
         let snapshot = snapshot.clone();
         let digest = digest.to_owned();
         on_disk(move || {
-            if !workspace.is_authorized() {
-                return Err(deny_grant());
-            }
             let (temporary, _writer) = publication.unzip();
             workspace
                 .finish_blob_upload(temporary, &snapshot.revision, &digest)
-                .map_err(storage_error)
+                .map_err(sync_error)
         })
         .await?;
     }
@@ -327,7 +331,7 @@ async fn commit(
         let plan = auth
             .workspace
             .commit(&revision)
-            .map_err(storage_error)?
+            .map_err(sync_error)?
             .ok_or_else(|| ApiError::conflict("同步清单已过期，请重新同步"))?;
         if !plan.missing.is_empty() {
             return Err(ApiError::conflict("同步仍缺少文件，请重新同步"));

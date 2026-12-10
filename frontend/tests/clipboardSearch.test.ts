@@ -41,3 +41,14 @@ test('contiguous and prefix matches rank first, then recency breaks ties', () =>
     'scattered',
   ]);
 });
+
+test('repeated Unicode whitespace retains prefix and separator rankings', () => {
+  const items = [
+    item({ event_id: 'separated', text_preview: 'A\t\u3000B', updated_at_ms: 3 }),
+    item({ event_id: 'after-space', text_preview: 'x\r\n\u00A0AB', updated_at_ms: 2 }),
+    item({ event_id: 'prefix', text_preview: '\n\u3000\u00A0AB', updated_at_ms: 1 }),
+  ];
+  assert.deepEqual(filterClipboardHistory(items, '\u3000AB\t笔记本\r\n').map(({ event_id }) => event_id), [
+    'prefix', 'after-space', 'separated',
+  ]);
+});

@@ -2,10 +2,6 @@ import type { ClipboardHistoryItem } from './types';
 
 const SEPARATOR = /[\s·\-_/]/;
 
-function normalize(value: string): string {
-  return value.toLowerCase().replace(/\s+/g, ' ').trim();
-}
-
 /** 单词按字符子序列匹配：连续命中权重最高，字符串开头次之，分隔符之后再次之。 */
 function tokenScore(token: string, text: string): number | null {
   let score = 0;
@@ -22,8 +18,7 @@ function tokenScore(token: string, text: string): number | null {
   return score;
 }
 
-function scoreTokens(tokens: string[], text: string): number | null {
-  const haystack = normalize(text);
+function scoreTokens(tokens: string[], haystack: string): number | null {
   let total = 0;
   for (const token of tokens) {
     const score = tokenScore(token, haystack);
@@ -35,18 +30,15 @@ function scoreTokens(tokens: string[], text: string): number | null {
 
 /** 搜索覆盖列表已有的文字预览、来源设备与内容类型，不读取完整正文。 */
 function haystack(item: ClipboardHistoryItem): string {
-  return [
-    item.text_preview ?? '',
-    item.source_name,
-    item.has_image ? '图片' : '',
-    item.has_text ? '文字' : '',
-  ].join(' ');
+  // 词内没有空白。保留原空白段仍有相同的邻接与分隔权重，只需去掉开头空白以保留前缀权重。
+  return `${item.text_preview ?? ''} ${item.source_name}${item.has_image ? ' 图片' : ''}${item.has_text ? ' 文字' : ''}`
+    .trimStart().toLowerCase();
 }
 
 export function filterClipboardHistory(items: ClipboardHistoryItem[], query: string): ClipboardHistoryItem[] {
-  const normalized = normalize(query);
+  const normalized = query.trim().toLowerCase();
   if (!normalized) return items;
-  const tokens = normalized.split(' ');
+  const tokens = normalized.split(/\s+/);
   const matches: Array<{ item: ClipboardHistoryItem; score: number }> = [];
   for (const item of items) {
     const score = scoreTokens(tokens, haystack(item));

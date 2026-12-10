@@ -1,8 +1,10 @@
-use super::{job::Job, read_optional_json, sha256, valid_digest};
+use super::{job::Job, read_optional_json, sha256_reader, valid_digest};
+use crate::fsutil::sha256_hex;
 use anyhow::{bail, ensure, Context, Result};
 use parking_lot::Mutex as SyncMutex;
+use ring::digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
@@ -21,6 +23,8 @@ const RETAINED_JOBS: usize = 3;
 const MAX_PENDING_SYNCS: usize = 8;
 const SYNC_IDLE: Duration = Duration::from_secs(30 * 60);
 const UPLOAD_PREFIX: &str = ".upload-";
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_PORTABLE_COMPONENT_BYTES: usize = 255;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +50,10 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     pub(crate) fn new(manifest: Manifest) -> Result<Self> {
+        Self::with_component_limit(manifest, MAX_PORTABLE_COMPONENT_BYTES)
+    }
+
+    fn with_component_limit(manifest: Manifest, max_component_bytes: usize) -> Result<Self> {
         ensure!(manifest.files.len() <= MAX_FILES, "源码文件数超出限制");
         let mut blobs = BTreeMap::new();
         let mut tree = HashMap::new();
@@ -54,7 +62,7 @@ impl Snapshot {
         for item in &manifest.files {
             ensure!(
                 item.path.as_str() > previous
-                    && valid_relative_path(&item.path)
+                    && relative_path_within_limit(&item.path, max_component_bytes)
                     && valid_digest(&item.digest),
                 "文件清单包含无效、乱序或重复项目"
             );
@@ -66,14 +74,19 @@ impl Snapshot {
             bytes = bytes.checked_add(item.size).context("源码大小溢出")?;
         }
         ensure!(bytes <= MAX_WORKSPACE_BYTES, "源码总大小超出限制");
-        let serialized = serde_json::to_vec(&manifest)?;
-        ensure!(
-            serialized.len() <= MAX_MANIFEST_BYTES,
-            "源码清单超出大小限制"
-        );
+        drop(tree);
+        let mut digest = ManifestDigest {
+            hash: digest::Context::new(&digest::SHA256),
+            size: 0,
+        };
+        {
+            let mut writer = BufWriter::new(&mut digest);
+            serde_json::to_writer(&mut writer, &manifest)?;
+            writer.flush()?;
+        }
         Ok(Self {
             manifest,
-            revision: sha256(&serialized),
+            revision: sha256_hex(digest.hash.finish()),
             blobs,
             bytes,
         })
@@ -96,13 +109,18 @@ impl Snapshot {
             "磁盘空间不足以创建项目工作副本"
         );
         let mut buffer = vec![0u8; 128 * 1024];
+        let mut parent = "";
         for item in &self.manifest.files {
             ensure!(!cancel.is_cancelled(), "任务已取消");
             let mut source = File::open(workspace.blob_path(&item.digest))
                 .with_context(|| format!("无法读取源码 {}，请重新同步", item.path))?
                 .take(item.size + 1);
-            let destination = output.join(&item.path);
-            fs::create_dir_all(destination.parent().context("源文件缺少上级目录")?)?;
+            if let Some((directory, _)) = item.path.rsplit_once('/') {
+                if directory != parent {
+                    fs::create_dir_all(output.join(directory))?;
+                    parent = directory;
+                }
+            }
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -110,9 +128,9 @@ impl Snapshot {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(if item.executable { 0o700 } else { 0o600 });
             }
-            let mut target = options.open(&destination)?;
+            let mut target = options.open(output.join(&item.path))?;
             let mut size = 0;
-            let mut digest = Sha256::new();
+            let mut digest = digest::Context::new(&digest::SHA256);
             loop {
                 ensure!(!cancel.is_cancelled(), "任务已取消");
                 let read = source.read(&mut buffer)?;
@@ -123,7 +141,7 @@ impl Snapshot {
                 digest.update(&buffer[..read]);
                 target.write_all(&buffer[..read])?;
             }
-            if size != item.size || format!("{:x}", digest.finalize()) != item.digest {
+            if size != item.size || sha256_hex(digest.finish()) != item.digest {
                 drop(source);
                 if let Err(error) = workspace.invalidate_blob(&item.digest, item.size) {
                     eprintln!("清理损坏的 Agent 源码缓存失败：{error:#}");
@@ -135,12 +153,40 @@ impl Snapshot {
     }
 }
 
+struct ManifestDigest {
+    hash: digest::Context,
+    size: usize,
+}
+
+impl Write for ManifestDigest {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.size += bytes.len();
+        if self.size > MAX_MANIFEST_BYTES {
+            return Err(io::Error::other("源码清单超出大小限制"));
+        }
+        self.hash.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) fn valid_relative_path(path: &str) -> bool {
+    relative_path_within_limit(path, MAX_PATH_BYTES)
+}
+
+pub(super) fn valid_source_path(path: &str) -> bool {
+    relative_path_within_limit(path, MAX_PORTABLE_COMPONENT_BYTES)
+}
+
+fn relative_path_within_limit(path: &str, max_component_bytes: usize) -> bool {
     !path.is_empty()
-        && path.len() <= 4096
-        && path.split('/').take(129).count() <= 128
-        && path.split('/').all(|name| {
-            !name.is_empty()
+        && path.len() <= MAX_PATH_BYTES
+        && path.split('/').enumerate().all(|(index, name)| {
+            index < 128
+                && (1..=max_component_bytes).contains(&name.len())
                 && !name.ends_with(['.', ' '])
                 && !name
                     .chars()
@@ -150,45 +196,45 @@ pub(super) fn valid_relative_path(path: &str) -> bool {
 }
 
 fn windows_reserved_name(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|number| {
-            matches!(
-                number,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        || stem.split_at_checked(3).is_some_and(|(prefix, number)| {
+            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && matches!(
+                    number,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
         })
 }
 
-fn check_path_tree<'a>(
-    mut children: &mut HashMap<String, PathEntry<'a>>,
-    path: &'a str,
-) -> Result<()> {
+type PathTree<'a> = HashMap<Cow<'a, str>, PathEntry<'a>>;
+
+fn check_path_tree<'a>(mut children: &mut PathTree<'a>, path: &'a str) -> Result<()> {
     let mut parts = path.split('/').peekable();
     while let Some(name) = parts.next() {
-        let is_file = parts.peek().is_none();
-        let entry = children
-            .entry(name.to_lowercase())
-            .or_insert_with(|| PathEntry {
-                name,
-                is_file,
-                children: HashMap::new(),
-            });
+        let directory = parts.peek().is_some();
+        let key = if name
+            .bytes()
+            .any(|byte| !byte.is_ascii() || byte.is_ascii_uppercase())
+        {
+            Cow::Owned(name.to_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
+        let entry = children.entry(key).or_insert_with(|| PathEntry {
+            name,
+            children: directory.then(Box::default),
+        });
         ensure!(
-            entry.name == name && entry.is_file == is_file,
+            entry.name == name && entry.children.is_some() == directory,
             "文件清单包含大小写冲突或文件与目录重名：{path}"
         );
-        children = &mut entry.children;
+        let Some(nested) = &mut entry.children else {
+            break;
+        };
+        children = nested;
     }
     Ok(())
 }
@@ -215,8 +261,7 @@ pub(super) fn remove_interrupted_uploads(workspace: &Path) -> Result<()> {
 
 struct PathEntry<'a> {
     name: &'a str,
-    is_file: bool,
-    children: HashMap<String, PathEntry<'a>>,
+    children: Option<Box<PathTree<'a>>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -224,6 +269,17 @@ pub(crate) struct SyncPlan {
     pub(crate) revision: String,
     pub(crate) missing: Vec<String>,
 }
+
+#[derive(Debug)]
+pub(crate) struct WorkspaceRevoked;
+
+impl std::fmt::Display for WorkspaceRevoked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("工作区授权已撤销或节点正在退出")
+    }
+}
+
+impl std::error::Error for WorkspaceRevoked {}
 
 struct Pending {
     snapshot: Arc<Snapshot>,
@@ -329,8 +385,9 @@ impl Workspace {
     }
 
     fn current(&self) -> Result<Option<Snapshot>> {
+        // 已提交的版本曾允许分量超过跨平台字节上限，保留原校验以便启动后运行或替换。
         read_optional_json(&self.current_path(), MAX_MANIFEST_BYTES)?
-            .map(Snapshot::new)
+            .map(|manifest| Snapshot::with_component_limit(manifest, MAX_PATH_BYTES))
             .transpose()
     }
 
@@ -358,6 +415,7 @@ impl Workspace {
 
     pub(crate) fn prepare(&self, snapshot: Snapshot) -> Result<Option<SyncPlan>> {
         let mut sync = self.syncing.lock();
+        ensure!(self.is_authorized(), WorkspaceRevoked);
         let pending_count = sync.pending.len();
         sync.pending.retain(|_, plan| {
             plan.activity.elapsed() < SYNC_IDLE || Arc::strong_count(&plan.snapshot) > 1
@@ -389,6 +447,7 @@ impl Workspace {
 
     pub(crate) fn commit(&self, revision: &str) -> Result<Option<SyncPlan>> {
         let mut sync = self.syncing.lock();
+        ensure!(self.is_authorized(), WorkspaceRevoked);
         let Some(pending) = sync.pending.get(revision) else {
             return self
                 .current()?
@@ -418,6 +477,7 @@ impl Workspace {
             writer.flush()?;
         }
         file.as_file().sync_all()?;
+        ensure!(self.is_authorized(), WorkspaceRevoked);
         replace_synced(file.into_temp_path(), &self.current_path())?;
         #[cfg(unix)]
         File::open(&self.root)?.sync_all()?;
@@ -431,6 +491,7 @@ impl Workspace {
         digest: &str,
     ) -> Result<()> {
         let mut sync = self.syncing.lock();
+        ensure!(self.is_authorized(), WorkspaceRevoked);
         if let Some(temporary) = temporary {
             replace_synced(temporary, &self.blob_path(digest))?;
         }
@@ -443,28 +504,33 @@ impl Workspace {
     fn invalidate_blob(&self, digest: &str, expected: u64) -> Result<()> {
         let _sync = self.syncing.lock();
         let path = self.blob_path(digest);
-        let mut file = match File::open(&path) {
+        let file = match File::open(&path) {
             Ok(file) => file.take(expected + 1),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let mut hash = Sha256::new();
-        let size = io::copy(&mut file, &mut hash)?;
-        drop(file);
+        let (size, actual) = sha256_reader(file, &mut [0; 128 * 1024])?;
         // 复制失败后其他同步可能已写入正确内容，删除前重新核对。
-        if size != expected || format!("{:x}", hash.finalize()) != digest {
+        if size != expected || actual != digest {
             crate::fsutil::remove_file_if_exists(&path)?;
         }
         Ok(())
     }
 
     fn plan(&self, snapshot: &Snapshot) -> Result<SyncPlan> {
-        let mut missing = Vec::new();
-        for (digest, size) in &snapshot.blobs {
-            if !self.has_blob(digest, *size)? {
-                missing.push(digest.clone());
+        let missing = if snapshot.blobs.len() > 1
+            && fs::read_dir(self.blobs_path()).is_ok_and(|mut entries| entries.next().is_none())
+        {
+            snapshot.blobs.keys().cloned().collect()
+        } else {
+            let mut missing = Vec::new();
+            for (digest, size) in &snapshot.blobs {
+                if !self.has_blob(digest, *size)? {
+                    missing.push(digest.clone());
+                }
             }
-        }
+            missing
+        };
         Ok(SyncPlan {
             revision: snapshot.revision.clone(),
             missing,
@@ -555,6 +621,8 @@ fn replace_synced(mut temporary: tempfile::TempPath, destination: &Path) -> io::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::sha256;
+    use sha2::Digest;
 
     fn snapshot(name: &str, bytes: &[u8]) -> Snapshot {
         Snapshot::new(Manifest {
@@ -569,8 +637,101 @@ mod tests {
     }
 
     #[test]
+    fn manifest_limits_are_checked_with_the_unchanged_revision_encoding() {
+        let contents = sha256(b"shared");
+        let manifest = |count| Manifest {
+            files: (0..count)
+                .map(|index| FileEntry {
+                    path: format!("package/chunk-{index:05}.rs"),
+                    size: 6,
+                    digest: contents.clone(),
+                    executable: false,
+                })
+                .collect(),
+        };
+        let max_files = manifest(MAX_FILES);
+        let expected = format!(
+            "{:x}",
+            sha2::Sha256::digest(serde_json::to_vec(&max_files).unwrap())
+        );
+        assert_eq!(Snapshot::new(max_files).unwrap().revision, expected);
+        assert!(Snapshot::new(manifest(MAX_FILES + 1)).is_err());
+        assert!(valid_source_path(&"a".repeat(255)));
+        assert!(!valid_source_path(&"a".repeat(256)));
+        assert!(valid_source_path(&["x"; 128].join("/")));
+        assert!(!valid_source_path(&["x"; 129].join("/")));
+    }
+
+    #[test]
+    fn restart_preserves_previously_committed_names_until_the_next_sync() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(directory.path().to_owned(), CancellationToken::new());
+        let name = "源".repeat(100);
+        let contents = b"legacy revision";
+        let digest = sha256(contents);
+        let manifest = Manifest {
+            files: vec![FileEntry {
+                path: name.clone(),
+                size: contents.len() as u64,
+                digest: digest.clone(),
+                executable: false,
+            }],
+        };
+        let persisted = serde_json::to_vec(&manifest).unwrap();
+        let revision = sha256(&persisted);
+        assert!(Snapshot::new(manifest).is_err());
+        fs::write(workspace.grant_path(), []).unwrap();
+        fs::create_dir(workspace.blobs_path()).unwrap();
+        fs::write(workspace.blob_path(&digest), contents).unwrap();
+        fs::write(workspace.current_path(), persisted).unwrap();
+
+        let previous = workspace.pin_current(&revision).unwrap().unwrap();
+        assert_eq!(previous.manifest.files[0].path, name);
+        #[cfg(target_os = "macos")]
+        {
+            let output = directory.path().join("run");
+            previous
+                .materialize(&workspace, &output, &CancellationToken::new())
+                .unwrap();
+            assert_eq!(fs::read(output.join(&name)).unwrap(), contents);
+        }
+
+        let plan = workspace
+            .prepare(snapshot("renamed.txt", contents))
+            .unwrap()
+            .unwrap();
+        assert!(plan.missing.is_empty());
+        workspace.commit(&plan.revision).unwrap().unwrap();
+        assert!(workspace.pin_current(&revision).unwrap().is_none());
+        assert!(workspace.pin_current(&plan.revision).unwrap().is_some());
+    }
+
+    #[test]
+    fn revoked_grant_cannot_publish_a_pending_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path().to_owned(), CancellationToken::new());
+        let grant = workspace.grant_path();
+        fs::write(&grant, []).unwrap();
+        let snapshot = snapshot("input.txt", b"prepared");
+        let plan = workspace.prepare(snapshot).unwrap().unwrap();
+        let digest = &plan.missing[0];
+        let mut staged = workspace.stage_blob(digest, 8).unwrap().unwrap();
+        staged.write_all(b"prepared").unwrap();
+        fs::remove_file(grant).unwrap();
+        assert!(
+            matches!(workspace.finish_blob_upload(Some(staged.into_temp_path()), &plan.revision, digest), Err(error) if error.is::<WorkspaceRevoked>())
+        );
+        assert!(
+            matches!(workspace.commit(&plan.revision), Err(error) if error.is::<WorkspaceRevoked>())
+        );
+        assert!(!workspace.current_path().exists());
+        assert_eq!(fs::read_dir(workspace.blobs_path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn garbage_collection_reclaims_interrupted_uploads_and_keeps_referenced_content() {
         let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("grant.json"), []).unwrap();
         let workspace = || Workspace::new(dir.path().to_owned(), CancellationToken::new());
         let target = workspace();
         let current = target

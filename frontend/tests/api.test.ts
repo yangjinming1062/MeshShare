@@ -1,8 +1,43 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { NODE_PROTOCOL_VERSION, browseManagedPath, clipboardPreviewPath, getClipboard, isNewerClipboardSnapshot, getManagedRoots, getSettings, outgoingPathsApi, patchSettings, request, requestUpdateCheck, restartService, setApiTarget, withPeerAddress, type ManagedRequestTarget } from '../src/api.ts';
+import { MobileTransferCreationUnconfirmed, NODE_PROTOCOL_VERSION, browseManagedPath, clipboardPreviewPath, createMobileTransfer, getClipboard, getClipboardHistory, getClipboardHistoryDetail, isNewerClipboardSnapshot, getManagedRoots, getSettings, outgoingPathsApi, patchSettings, request, requestUpdateCheck, restartService, setApiTarget, withPeerAddress, type ManagedRequestTarget } from '../src/api.ts';
+import { buildOffer } from '../src/upload.ts';
 import { serveHttp } from './http.ts';
+
+test('a lost mobile transfer acknowledgement recovers the original task without another POST', async t => {
+  const paths: string[] = [];
+  const item = { item_id: 'item-1', name: 'notes.txt', relative_path: 'notes.txt', size: 2, sha256: '', media_type: 'text/plain', directory: false };
+  const offer = { transfer_id: 'task-1', source_node_id: 'desktop', source_name: 'Desktop', target_node_id: 'desktop', items: [item], total_bytes: 2, created_at_ms: 1 };
+  const existing = { session_id: 'phone', progress: { transfer_id: offer.transfer_id, status: 'waiting' } };
+  let received = false;
+  const base = await serveHttp(t, async (request, response) => {
+    paths.push(request.method + ' ' + request.url);
+    if (request.method === 'POST') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), { session_id: 'phone', offer });
+      received = true;
+      response.destroy();
+      return;
+    }
+    response.end(JSON.stringify(received ? [{ ...existing, progress: { transfer_id: 'other' } }, existing] : []));
+  });
+  assert.deepEqual(await createMobileTransfer('phone', offer, base), existing);
+  assert.deepEqual(paths, ['POST /api/v1/mobile/transfers', 'GET /api/v1/mobile/transfers?session_id=phone']);
+});
+
+test('a failed mobile create and confirmation read leave the same offer eligible for background reconciliation', async t => {
+  const calls: string[] = [];
+  const offer = buildOffer({ node_id: 'desktop', node_name: 'Desktop' }, 'desktop', [new File(['ok'], 'notes.txt')]);
+  const base = await serveHttp(t, async (request, response) => {
+    calls.push(request.method + ' ' + request.url);
+    for await (const _ of request) { /* consume the request */ }
+    response.destroy();
+  });
+  await assert.rejects(createMobileTransfer('phone', offer, base), MobileTransferCreationUnconfirmed);
+  assert.deepEqual(calls, ['POST /api/v1/mobile/transfers', 'GET /api/v1/mobile/transfers?session_id=phone']);
+});
 
 test('clipboard keeps reading while bytes arrive, including UTF-8 split across chunks', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -53,6 +88,52 @@ test('clipboard timeouts stop a stalled connection or body and preserve the abor
   }
 });
 
+test('a stalled history read cannot cancel a concurrent clipboard stream', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const parent = new AbortController();
+  const signals: AbortSignal[] = [];
+  let clipboardBody!: ReadableStreamDefaultController<Uint8Array>;
+  t.mock.method(globalThis, 'fetch', async (url: string, { signal }: { signal: AbortSignal }) => {
+    signals.push(signal);
+    if (url.endsWith('/history')) {
+      return new Promise<Response>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    }
+    return new Response(new ReadableStream({ start(controller) { clipboardBody = controller; } }));
+  });
+  const target = 'http://clipboard.local';
+  const snapshot = getClipboard(target, parent.signal);
+  const history = assert.rejects(getClipboardHistory(target, parent.signal, ''), { name: 'AbortError' });
+  await nextTurn();
+  t.mock.timers.tick(5000);
+  const encoder = new TextEncoder();
+  clipboardBody.enqueue(encoder.encode('{"text":'));
+  await nextTurn();
+  t.mock.timers.tick(1100);
+  await history;
+  assert.equal(parent.signal.aborted, false);
+  assert.equal(signals[0].aborted, false);
+  clipboardBody.enqueue(encoder.encode('"共享"}'));
+  clipboardBody.close();
+  assert.deepEqual(await snapshot, { text: '共享' });
+});
+
+test('superseding a clipboard selection cancels its stalled detail stream', async t => {
+  const oldSelection = new AbortController();
+  t.mock.method(globalThis, 'fetch', async (url: string, { signal }: { signal: AbortSignal }) => {
+    if (url.endsWith('/new')) return Response.json({ item: { event_id: 'new' } });
+    return new Response(new ReadableStream({
+      start(controller) { signal.addEventListener('abort', () => controller.error(signal.reason)); },
+    }));
+  });
+  const target = 'http://clipboard.local';
+  const discarded = assert.rejects(getClipboardHistoryDetail('old', oldSelection.signal, target), { name: 'AbortError' });
+  await nextTurn();
+  oldSelection.abort();
+  const selected = await getClipboardHistoryDetail('new', new AbortController().signal, target);
+  await discarded;
+  assert.equal(selected.item.event_id, 'new');
+});
+
 test('clipboard responses distinguish unchanged snapshots, new versions, and malformed JSON', async t => {
   const calls: string[] = [];
   const snapshot = {
@@ -66,8 +147,8 @@ test('clipboard responses distinguish unchanged snapshots, new versions, and mal
     if (known === snapshot.event_id) response.writeHead(204).end();
     else response.end(known ? JSON.stringify(snapshot) : '{"text":');
   });
-  assert.equal(await getClipboard(base, new AbortController(), snapshot), undefined);
-  assert.deepEqual(await getClipboard(base, new AbortController(), { ...snapshot, event_id: 'older' }), snapshot);
+  assert.equal(await getClipboard(base, undefined, snapshot), undefined);
+  assert.deepEqual(await getClipboard(base, undefined, { ...snapshot, event_id: 'older' }), snapshot);
   await assert.rejects(getClipboard(base), error =>
     error instanceof Error && error.message.includes('/api/v1/clipboard') && error.cause instanceof SyntaxError);
   assert.equal(calls[0], '/api/v1/clipboard?known_event_id=image%20%26%20text&known_clock=12%3A3%3Apeer%2Fa');
@@ -96,7 +177,7 @@ test('prepare status and cancellation stay on their creating node across target 
     assert.equal(new Headers(options.headers).get('X-MeshShare-Target'), 'a');
     return Response.json({});
   });
-  const paths = outgoingPathsApi('http://node-a.local', 'a');
+  const paths = outgoingPathsApi('http://node-a.local', 'a', true);
   setApiTarget('http://node-b.local');
   await paths.status('prepare');
   await paths.cancel('prepare');
@@ -105,6 +186,32 @@ test('prepare status and cancellation stay on their creating node across target 
     'http://node-a.local/api/v1/info',
     'http://node-a.local/api/v1/management/outgoing/prepare/cancel',
   ]);
+});
+
+test('a missing prepare is a handoff only when its original owner confirms the send record', async t => {
+  let transfer: { transfer_id: string; direction: string; offer: { source_node_id: string } } | null = null;
+  const bases = ['http://local-owner', 'http://managed-owner'];
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    calls.push(url);
+    assert.equal(new Headers(options.headers).get('X-MeshShare-Target'), 'owner');
+    if (url.endsWith('/status') && transfer) return Response.json(transfer);
+    return Response.json({ error: 'task missing' }, { status: 404 });
+  });
+  setApiTarget('http://other-node');
+  for (const [index, base] of bases.entries()) {
+    const paths = outgoingPathsApi(base, 'owner', index === 1);
+    transfer = null;
+    await assert.rejects(paths.status('task'), /节点未确认接管/);
+    transfer = { transfer_id: 'task', direction: 'receive', offer: { source_node_id: 'owner' } };
+    await assert.rejects(paths.status('task'), /节点未确认接管/);
+    transfer = { ...transfer, direction: 'send' };
+    assert.equal(await paths.status('task'), null);
+    const root = (index ? '/api/v1/management/outgoing' : '/api/v1/outgoing');
+    assert.deepEqual(calls.splice(0), Array.from({ length: 3 }).flatMap(() => [
+      base + root + '/task', base + '/api/v1/transfers/task/status',
+    ]));
+  }
 });
 
 test('peer routes skip invalid identities and stop on a business rejection', async t => {

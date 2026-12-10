@@ -1,6 +1,9 @@
 use super::*;
-use crate::fsutil::file_modified_ms;
+use crate::fsutil::{file_modified_ms, sha256_hex};
+use ring::digest;
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 fn outgoing_media_type(relative_path: &str) -> String {
     let extension = relative_path
@@ -28,24 +31,23 @@ fn push_outgoing_source(
     prefix: &str,
     relative: &Path,
     path: &Path,
+    metadata: std::fs::Metadata,
 ) -> Result<(), String> {
-    let segments = relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    if segments.is_empty() {
-        return Err("文件相对路径无效".to_string());
+    let mut relative_path = String::with_capacity(prefix.len() + 1 + relative.as_os_str().len());
+    relative_path.push_str(prefix);
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(format!("文件相对路径无效：{}", path.display()));
+        };
+        let name = name
+            .to_str()
+            .ok_or_else(|| format!("文件路径包含无法发送的字符：{}", path.display()))?;
+        if !relative_path.is_empty() {
+            relative_path.push('/');
+        }
+        relative_path.push_str(name);
     }
-    let relative_path = if prefix.is_empty() {
-        segments.join("/")
-    } else {
-        format!("{prefix}/{}", segments.join("/"))
-    };
-    if relative_path.len() > OUTGOING_MAX_RELATIVE_PATH
-        || segments
-            .iter()
-            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-    {
+    if relative_path.len() > OUTGOING_MAX_RELATIVE_PATH || relative_path.len() == prefix.len() {
         return Err(format!("文件相对路径无效：{relative_path}"));
     }
     if sources.len() >= OUTGOING_PREPARE_MAX_ITEMS {
@@ -54,10 +56,8 @@ fn push_outgoing_source(
     if !seen.insert(relative_path.clone()) {
         return Err(format!("存在重名文件：{relative_path}"));
     }
-    let metadata =
-        std::fs::metadata(path).map_err(|error| format!("无法读取 {relative_path}：{error}"))?;
     if !metadata.is_file() {
-        return Ok(());
+        return Err(format!("源文件在扫描期间变化：{relative_path}"));
     }
     let file_name = path
         .file_name()
@@ -127,7 +127,14 @@ fn expand_outgoing_paths(paths: &[String]) -> Result<(Vec<PreparedSource>, Vec<S
                         let relative = path
                             .strip_prefix(&canonical)
                             .map_err(|_| format!("{raw} 的相对路径无效"))?;
-                        push_outgoing_source(&mut sources, &mut seen, &prefix, relative, &path)?;
+                        push_outgoing_source(
+                            &mut sources,
+                            &mut seen,
+                            &prefix,
+                            relative,
+                            &path,
+                            entry.metadata().map_err(walk_error)?,
+                        )?;
                     }
                 }
             }
@@ -136,7 +143,7 @@ fn expand_outgoing_paths(paths: &[String]) -> Result<(Vec<PreparedSource>, Vec<S
                 .file_name()
                 .map(PathBuf::from)
                 .ok_or_else(|| format!("{raw} 的文件名无效"))?;
-            push_outgoing_source(&mut sources, &mut seen, "", &name, &canonical)?;
+            push_outgoing_source(&mut sources, &mut seen, "", &name, &canonical, metadata)?;
         } else {
             return Err(format!("{raw} 不是普通文件或文件夹"));
         }
@@ -154,7 +161,6 @@ enum OutgoingItemSource {
     Staged,
     Original {
         path: PathBuf,
-        size: u64,
         modified_ms: Option<i64>,
     },
 }
@@ -213,23 +219,36 @@ impl ManagedMobilePath {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum OutgoingPrepareState {
-    Preparing,
+    Preparing { _cancel_on_drop: DropGuard },
     Failed(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct OutgoingPrepare {
     total_items: usize,
     total_bytes: u64,
     hashed_bytes: u64,
     items_ready: usize,
     state: OutgoingPrepareState,
-    created_at_ms: i64,
+    expires_at_ms: i64,
 }
 
-/// 页面轮询的准备进度。`state` 为 `preparing` 时还在枚举与计算摘要。
+impl OutgoingPrepare {
+    fn is_preparing(&self) -> bool {
+        matches!(self.state, OutgoingPrepareState::Preparing { .. })
+    }
+
+    fn fail(&mut self, message: String, now: i64) {
+        if self.is_preparing() {
+            self.state = OutgoingPrepareState::Failed(message);
+            self.expires_at_ms = now.saturating_add(OUTGOING_PREPARE_RETENTION_MS + 1);
+        }
+    }
+}
+
+/// 页面轮询的准备进度。`preparing` 包含等待摘要槽位和计算摘要。
 #[derive(Debug, Clone, Serialize)]
 pub struct OutgoingPrepareView {
     pub transfer_id: String,
@@ -254,6 +273,9 @@ impl Drop for SourceScan<'_> {
 impl NodeRuntime {
     fn reserve_source_scan(&self) -> Result<SourceScan<'_>, String> {
         let _gate = self.transfer_update_gate.lock();
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err("节点正在退出".into());
+        }
         if self.update_installing.load(Ordering::SeqCst) {
             return Err(UPDATE_INSTALLING_MESSAGE.to_owned());
         }
@@ -305,7 +327,7 @@ impl NodeRuntime {
                 .outgoing_prepares
                 .lock()
                 .values()
-                .any(|p| p.state == OutgoingPrepareState::Preparing)
+                .any(OutgoingPrepare::is_preparing)
         {
             return true;
         }
@@ -354,6 +376,7 @@ impl NodeRuntime {
         record.source_paths = source_paths;
         transfers.insert(offer.transfer_id.clone(), record);
         drop(transfers);
+        self.outgoing_changed.notify_one();
         self.publish_event(WireMessage::TransferProgress {
             progress: progress.clone(),
         });
@@ -412,6 +435,7 @@ impl NodeRuntime {
                 created_at_ms: now_millis(),
             }),
         );
+        self.outgoing_changed.notify_one();
         Ok(())
     }
 
@@ -429,8 +453,12 @@ impl NodeRuntime {
             .ok_or("文件总大小溢出")?;
         let total_items = sources.len();
         let transfer_id = Uuid::new_v4().to_string();
+        let cancelled = CancellationToken::new();
         {
             let mut prepares = self.outgoing_prepares.lock();
+            if self.stopping.load(Ordering::SeqCst) {
+                return Err("节点正在退出".into());
+            }
             if prepares.len() >= MAX_TRANSFER_RECORDS {
                 return Err("同时准备的发送任务过多，请稍后重试".to_string());
             }
@@ -441,17 +469,50 @@ impl NodeRuntime {
                     total_bytes,
                     hashed_bytes: 0,
                     items_ready: 0,
-                    state: OutgoingPrepareState::Preparing,
-                    created_at_ms: now_millis(),
+                    state: OutgoingPrepareState::Preparing {
+                        _cancel_on_drop: cancelled.clone().drop_guard(),
+                    },
+                    expires_at_ms: now_millis().saturating_add(OUTGOING_PREPARE_RETENTION_MS + 1),
                 },
             );
         }
+        self.outgoing_changed.notify_one();
         let runtime = self.clone();
         let id = transfer_id.clone();
         tokio::spawn(async move {
-            runtime
-                .prepare_outgoing_paths(&id, target_node_id, sources, source_roots, total_bytes)
-                .await;
+            let slot = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => return,
+                slot = runtime.outgoing_hash_slots.clone().acquire_owned() => {
+                    slot.expect("发送摘要槽位不会关闭")
+                }
+            };
+            let worker = runtime.clone();
+            let worker_id = id.clone();
+            // 同一清单使用一个阻塞任务，避免每个小文件多次跨执行器调度。
+            let prepared = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                if !worker.outgoing_prepare_alive(&worker_id) {
+                    return None;
+                }
+                worker.prepare_outgoing_paths(
+                    &worker_id,
+                    target_node_id,
+                    sources,
+                    source_roots,
+                    total_bytes,
+                )
+            })
+            .await;
+            match prepared {
+                Ok(Some(offer)) => {
+                    let _ = runtime.deliver_outgoing_offer(offer).await;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    runtime.fail_outgoing_prepare(&id, format!("发送准备已中止：{error}"))
+                }
+            }
         });
         Ok(OutgoingPrepareView {
             transfer_id,
@@ -468,7 +529,7 @@ impl NodeRuntime {
         let prepares = self.outgoing_prepares.lock();
         let prepare = prepares.get(transfer_id)?;
         let (state, error) = match &prepare.state {
-            OutgoingPrepareState::Preparing => ("preparing", None),
+            OutgoingPrepareState::Preparing { .. } => ("preparing", None),
             OutgoingPrepareState::Failed(error) => ("failed", Some(error.clone())),
         };
         Some(OutgoingPrepareView {
@@ -483,65 +544,86 @@ impl NodeRuntime {
     }
 
     pub fn cancel_outgoing_prepare(&self, transfer_id: &str) {
-        self.outgoing_prepares.lock().remove(transfer_id);
-    }
-
-    fn prune_outgoing_prepares(&self) {
-        let now = now_millis();
-        self.outgoing_prepares.lock().retain(|_, prepare| {
-            now.saturating_sub(prepare.created_at_ms) <= OUTGOING_PREPARE_RETENTION_MS
-        });
-    }
-
-    fn outgoing_prepare_alive(&self, transfer_id: &str) -> bool {
-        self.outgoing_prepares
-            .lock()
-            .get(transfer_id)
-            .is_some_and(|prepare| prepare.state == OutgoingPrepareState::Preparing)
-    }
-
-    fn add_outgoing_prepare_bytes(&self, transfer_id: &str, bytes: u64) {
-        if let Some(prepare) = self.outgoing_prepares.lock().get_mut(transfer_id) {
-            prepare.hashed_bytes = prepare.hashed_bytes.saturating_add(bytes);
+        if self.outgoing_prepares.lock().remove(transfer_id).is_some() {
+            self.outgoing_changed.notify_one();
         }
     }
 
+    fn prune_outgoing_prepares(&self, now: i64) -> i64 {
+        let mut next = i64::MAX;
+        self.outgoing_prepares.lock().retain(|_, prepare| {
+            if prepare.expires_at_ms <= now {
+                if !prepare.is_preparing() {
+                    return false;
+                }
+                // 超时要保留失败原因，同时取消仍在等待摘要槽位的任务。
+                prepare.fail("发送准备超时，请重新发送".into(), now);
+            }
+            next = next.min(prepare.expires_at_ms);
+            true
+        });
+        next
+    }
+
+    fn outgoing_prepare_alive(&self, transfer_id: &str) -> bool {
+        !self.stopping.load(Ordering::SeqCst)
+            && self
+                .outgoing_prepares
+                .lock()
+                .get(transfer_id)
+                .is_some_and(OutgoingPrepare::is_preparing)
+    }
+
+    fn add_outgoing_prepare_bytes(&self, transfer_id: &str, bytes: u64) -> Option<()> {
+        let mut prepares = self.outgoing_prepares.lock();
+        if self.stopping.load(Ordering::SeqCst) {
+            return None;
+        }
+        let prepare = prepares
+            .get_mut(transfer_id)
+            .filter(|prepare| prepare.is_preparing())?;
+        prepare.hashed_bytes += bytes;
+        Some(())
+    }
+
     fn add_outgoing_prepare_item(&self, transfer_id: &str) {
-        if let Some(prepare) = self.outgoing_prepares.lock().get_mut(transfer_id) {
+        if let Some(prepare) = self
+            .outgoing_prepares
+            .lock()
+            .get_mut(transfer_id)
+            .filter(|prepare| prepare.is_preparing())
+        {
             prepare.items_ready = prepare.items_ready.saturating_add(1);
         }
     }
 
     fn fail_outgoing_prepare(&self, transfer_id: &str, message: String) {
         if let Some(prepare) = self.outgoing_prepares.lock().get_mut(transfer_id) {
-            prepare.state = OutgoingPrepareState::Failed(message);
+            prepare.fail(message, now_millis());
         }
     }
 
-    async fn prepare_outgoing_paths(
+    fn prepare_outgoing_paths(
         &self,
         transfer_id: &str,
         target_node_id: String,
         sources: Vec<PreparedSource>,
         source_roots: Vec<String>,
         total_bytes: u64,
-    ) {
+    ) -> Option<Arc<TransferOffer>> {
         let mut items = Vec::with_capacity(sources.len());
         let mut sources_by_item = HashMap::with_capacity(sources.len());
         let mut buffer = vec![0u8; OUTGOING_HASH_CHUNK_BYTES];
         for (index, source) in sources.into_iter().enumerate() {
             if !self.outgoing_prepare_alive(transfer_id) {
-                return;
+                return None;
             }
-            let digest = match self
-                .hash_outgoing_source(transfer_id, &source, &mut buffer)
-                .await
-            {
+            let digest = match self.hash_outgoing_source(transfer_id, &source, &mut buffer) {
                 Ok(Some(digest)) => digest,
-                Ok(None) => return,
+                Ok(None) => return None,
                 Err(error) => {
                     self.fail_outgoing_prepare(transfer_id, error);
-                    return;
+                    return None;
                 }
             };
             let item = source.item(index, digest);
@@ -549,7 +631,6 @@ impl NodeRuntime {
                 item.item_id.clone(),
                 OutgoingItemSource::Original {
                     path: source.path,
-                    size: source.size,
                     modified_ms: source.modified_ms,
                 },
             );
@@ -567,22 +648,26 @@ impl NodeRuntime {
         };
         if let Err(error) = crate::server::validate_outgoing_offer(&offer) {
             self.fail_outgoing_prepare(transfer_id, error);
-            return;
+            return None;
         }
         let offer = Arc::new(offer);
         {
             // 更新安装、取消准备与任务接管共用这个提交点。
             let _gate = self.transfer_update_gate.lock();
             let mut prepares = self.outgoing_prepares.lock();
-            let Some(prepare) = prepares.get_mut(transfer_id) else {
-                return;
-            };
+            if self.stopping.load(Ordering::SeqCst) {
+                return None;
+            }
+            let prepare = prepares
+                .get_mut(transfer_id)
+                .filter(|prepare| prepare.is_preparing())?;
             let progress = self.insert_outgoing_transfer(offer.clone(), source_roots);
             if progress.status == TransferStatus::Failed {
-                prepare.state = OutgoingPrepareState::Failed(
+                prepare.fail(
                     progress.error.unwrap_or_else(|| "无法创建传输".into()),
+                    now_millis(),
                 );
-                return;
+                return None;
             }
             self.staged_outgoing.lock().insert(
                 transfer_id.to_owned(),
@@ -596,8 +681,8 @@ impl NodeRuntime {
             );
             prepares.remove(transfer_id);
         }
-        // 投递失败会发布失败进度，源文件引用随任务保留，直至移除或到期。
-        let _ = self.deliver_outgoing_offer(offer).await;
+        self.outgoing_changed.notify_one();
+        Some(offer)
     }
 
     pub(crate) async fn deliver_outgoing_offer(
@@ -636,39 +721,67 @@ impl NodeRuntime {
     }
 
     /// 返回 `Ok(None)` 表示传输已被取消，调用方应静默退出。
-    async fn hash_outgoing_source(
+    fn hash_outgoing_source(
         &self,
         transfer_id: &str,
         source: &PreparedSource,
         buffer: &mut [u8],
     ) -> Result<Option<String>, String> {
-        let mut file = tokio::fs::File::open(&source.path)
-            .await
+        use std::io::Read as _;
+
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = options
+            .open(&source.path)
             .map_err(|error| format!("无法读取 {}：{error}", source.relative_path))?;
-        let mut hasher = Sha256::new();
+        let check_file = |file: &std::fs::File| {
+            file.metadata()
+                .map(|metadata| {
+                    metadata.is_file()
+                        && metadata.len() == source.size
+                        && file_modified_ms(&metadata) == source.modified_ms
+                })
+                .map_err(|error| format!("无法读取 {}：{error}", source.relative_path))
+        };
+        let changed = || {
+            format!(
+                "{} 在准备期间发生变化，请重新选择后再发送",
+                source.relative_path
+            )
+        };
+        if !check_file(&file)? {
+            return Err(changed());
+        }
+        let mut hasher = digest::Context::new(&digest::SHA256);
         let mut total = 0u64;
         loop {
-            if !self.outgoing_prepare_alive(transfer_id) {
-                return Ok(None);
-            }
             let read = file
                 .read(buffer)
-                .await
                 .map_err(|error| format!("读取 {} 失败：{error}", source.relative_path))?;
             if read == 0 {
                 break;
             }
-            total = total.saturating_add(read as u64);
+            total = total
+                .checked_add(read as u64)
+                .filter(|count| *count <= source.size)
+                .ok_or_else(changed)?;
+            if self
+                .add_outgoing_prepare_bytes(transfer_id, read as u64)
+                .is_none()
+            {
+                return Ok(None);
+            }
             hasher.update(&buffer[..read]);
-            self.add_outgoing_prepare_bytes(transfer_id, read as u64);
         }
-        if total != source.size {
-            return Err(format!(
-                "{} 在准备期间发生变化，请重新选择后再发送",
-                source.relative_path
-            ));
+        if total != source.size || !check_file(&file)? {
+            return Err(changed());
         }
-        Ok(Some(format!("{:x}", hasher.finalize())))
+        Ok(Some(sha256_hex(hasher.finish())))
     }
 
     #[cfg(test)]
@@ -755,70 +868,97 @@ impl NodeRuntime {
 
     /// 取消或完成后删除暂存目录，避免发送端长期占用双份空间。
     pub fn remove_outgoing_staging(&self, transfer_id: &str) {
-        self.outgoing_prepares.lock().remove(transfer_id);
-        let directory = self
-            .staged_outgoing
-            .lock()
-            .remove(transfer_id)
-            .and_then(|record| record.directory.clone());
-        let Some(directory) = directory else {
+        self.cancel_outgoing_prepare(transfer_id);
+        let Some(record) = self.staged_outgoing.lock().remove(transfer_id) else {
             return;
         };
-        if let Err(error) = crate::fsutil::remove_dir_if_exists(&directory) {
+        self.outgoing_changed.notify_one();
+        let Some(directory) = &record.directory else {
+            return;
+        };
+        if let Err(error) = crate::fsutil::remove_dir_if_exists(directory) {
             eprintln!("清理发送暂存目录失败：{error}");
         }
     }
 
-    /// 出站上传由节点定时驱动：接收端确认后立即开始，不依赖页面定时器或窗口可见性。
+    /// 出站监督器由收发状态唤醒，空闲时仅等待通知。
     pub fn spawn_outgoing_upload_supervisor(self: &Arc<Self>) {
         let runtime = self.clone();
-        tokio::spawn(async move {
-            loop {
-                if runtime.stopping.load(Ordering::SeqCst) {
-                    break;
-                }
-                runtime.drive_outgoing_uploads();
-                runtime.prune_outgoing_prepares();
-                tokio::time::sleep(Duration::from_millis(OUTGOING_UPLOAD_IDLE_POLL_MS)).await;
-            }
-        });
+        tokio::spawn(async move { runtime.run_outgoing_upload_supervisor().await });
     }
 
-    fn drive_outgoing_uploads(self: &Arc<Self>) {
+    pub(super) async fn run_outgoing_upload_supervisor(self: &Arc<Self>) {
+        loop {
+            if self.stopping.load(Ordering::SeqCst) {
+                self.outgoing_prepares.lock().clear();
+                break;
+            }
+            let now = now_millis();
+            let wake_at = self
+                .prune_outgoing_prepares(now)
+                .min(self.drive_outgoing_uploads(now));
+            let changed = self.outgoing_changed.notified();
+            if wake_at == i64::MAX {
+                changed.await;
+            } else {
+                let delay =
+                    Duration::from_millis(wake_at.saturating_sub(now_millis()).max(0) as u64);
+                tokio::select! {
+                    _ = changed => {}
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+    }
+
+    fn drive_outgoing_uploads(self: &Arc<Self>, now: i64) -> i64 {
         let entries: Vec<_> = self
             .staged_outgoing
             .lock()
             .iter()
             .map(|(id, entry)| (id.clone(), entry.created_at_ms))
             .collect();
-        let now = now_millis();
+        let mut next = i64::MAX;
         for (id, created_at) in entries {
             let record = self
                 .transfers
                 .read()
                 .get(&id)
                 .map(|record| (record.progress.status.clone(), record.updated_at_ms));
-            match record {
+            let expires = match record {
                 Some((TransferStatus::Accepted | TransferStatus::Uploading, _)) => {
-                    self.spawn_outgoing_upload(&id)
+                    self.spawn_outgoing_upload(&id);
+                    next = next.min(now.saturating_add(OUTGOING_UPLOAD_ACTIVE_POLL_MS));
+                    continue;
                 }
                 Some((
                     TransferStatus::Completed
                     | TransferStatus::Rejected
                     | TransferStatus::Cancelled,
                     _,
-                )) => self.remove_outgoing_staging(&id),
-                Some((TransferStatus::Failed, updated))
-                    if now.saturating_sub(updated) > FAILED_TRANSFER_RETENTION_MS =>
-                {
-                    self.remove_outgoing_staging(&id)
+                )) => {
+                    self.remove_outgoing_staging(&id);
+                    continue;
                 }
-                None if now.saturating_sub(created_at) > OUTGOING_STAGING_RETENTION_MS => {
-                    self.remove_outgoing_staging(&id)
+                Some((TransferStatus::Failed, updated)) => {
+                    updated.saturating_add(FAILED_TRANSFER_RETENTION_MS + 1)
                 }
-                _ => {}
+                None => created_at.saturating_add(OUTGOING_STAGING_RETENTION_MS + 1),
+                _ => continue,
+            };
+            if expires <= now {
+                self.remove_outgoing_staging(&id);
+            } else {
+                next = next.min(expires);
             }
         }
+        next
+    }
+
+    #[cfg(any(test, feature = "gui", all(feature = "headless", target_os = "linux")))]
+    pub(crate) fn mark_stopping(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.outgoing_changed.notify_one();
     }
 
     fn spawn_outgoing_upload(self: &Arc<Self>, transfer_id: &str) {
@@ -853,11 +993,28 @@ impl NodeRuntime {
         offer: &TransferOffer,
         item: &TransferItem,
         path: &Path,
+        source: &OutgoingItemSource,
         generation: u32,
     ) -> Result<Option<TransferProgress>, (String, bool)> {
-        let file = tokio::fs::File::open(path)
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = options
+            .open(path)
             .await
             .map_err(|error| (format!("读取源文件失败：{error}"), false))?;
+        let metadata = file
+            .metadata()
+            .await
+            .map_err(|error| (format!("读取源文件状态失败：{error}"), false))?;
+        if !metadata.is_file()
+            || metadata.len() != item.size
+            || matches!(source, OutgoingItemSource::Original { modified_ms, .. }
+                if file_modified_ms(&metadata) != *modified_ms)
+        {
+            return Err(("源文件已变化，请重新发送".into(), false));
+        }
         let url = format!(
             "{base}/api/v1/transfers/{}/items/{}",
             crate::server::encode_path_segment(&offer.transfer_id),
@@ -868,9 +1025,8 @@ impl NodeRuntime {
         let item_id = item.item_id.clone();
         let sent_bytes = Arc::new(AtomicU64::new(0));
         let byte_counter = sent_bytes.clone();
-        let stream = ReaderStream::with_capacity(file, OUTGOING_HASH_CHUNK_BYTES).scan(
-            (0u64, Instant::now()),
-            move |(sent, last_report), chunk| {
+        let stream = ReaderStream::with_capacity(file.take(item.size), OUTGOING_HASH_CHUNK_BYTES)
+            .scan((0u64, Instant::now()), move |(sent, last_report), chunk| {
                 if let Ok(bytes) = &chunk {
                     *sent = sent.saturating_add(bytes.len() as u64);
                     byte_counter.store(*sent, Ordering::Relaxed);
@@ -887,8 +1043,7 @@ impl NodeRuntime {
                     }
                 }
                 std::future::ready(Some(chunk))
-            },
-        );
+            });
         let mut request = std::pin::pin!(async {
             let response = self
                 .upload_http
@@ -914,7 +1069,7 @@ impl NodeRuntime {
                 }
                 Ok(response) => {
                     let status = response.status().as_u16();
-                    let retryable = status >= 500 || matches!(status, 408 | 425 | 429);
+                    let retryable = status >= 500 || matches!(status, 408 | 421 | 425 | 429);
                     let message = response
                         .json::<serde_json::Value>()
                         .await
@@ -1010,10 +1165,10 @@ impl NodeRuntime {
         };
         let generation = progress.retry_count;
         self.publish_event(WireMessage::TransferProgress { progress });
-        let Some(base) = self
+        let mut base = self
             .resolve_outgoing_target(&entry.offer.target_node_id)
-            .await
-        else {
+            .await;
+        if base.is_none() {
             return Err(self
                 .fail_outgoing_transfer(
                     transfer_id,
@@ -1034,55 +1189,53 @@ impl NodeRuntime {
             {
                 continue;
             }
-            let (path, staged) = match entry.sources.get(&item.item_id) {
-                Some(OutgoingItemSource::Staged) => (
-                    entry
-                        .directory
-                        .as_ref()
-                        .expect("暂存项目需要暂存目录")
-                        .join(format!("{index}.bin")),
-                    true,
-                ),
-                Some(OutgoingItemSource::Original {
-                    path,
-                    size,
-                    modified_ms,
-                }) => {
-                    let metadata = match tokio::fs::metadata(path).await {
-                        Ok(metadata) => metadata,
-                        Err(error) => {
-                            let message = format!("{}：无法读取源文件（{error}）", item.name);
-                            return Err(self
-                                .fail_outgoing_transfer(transfer_id, generation, message)
-                                .await);
-                        }
-                    };
-                    // 源文件在准备之后被修改或替换时明确失败，避免把不一致的字节发出去。
-                    if metadata.len() != *size || file_modified_ms(&metadata) != *modified_ms {
-                        let message = format!("{}：源文件已变化，请重新发送", item.name);
-                        return Err(self
-                            .fail_outgoing_transfer(transfer_id, generation, message)
-                            .await);
-                    }
-                    (path.clone(), false)
-                }
-                None => {
-                    let message = format!("{}：源文件尚未就绪", item.name);
-                    return Err(self
-                        .fail_outgoing_transfer(transfer_id, generation, message)
-                        .await);
-                }
+            let Some(source) = entry.sources.get(&item.item_id) else {
+                let message = format!("{}：源文件尚未就绪", item.name);
+                return Err(self
+                    .fail_outgoing_transfer(transfer_id, generation, message)
+                    .await);
+            };
+            let path = match source {
+                OutgoingItemSource::Staged => entry
+                    .directory
+                    .as_ref()
+                    .expect("暂存项目需要暂存目录")
+                    .join(format!("{index}.bin")),
+                OutgoingItemSource::Original { path, .. } => path.clone(),
             };
             let mut attempt = 0;
             let reported = loop {
-                if !self.transfer_upload_active(transfer_id, generation) {
+                if self.stopping.load(Ordering::SeqCst)
+                    || !self.transfer_upload_active(transfer_id, generation)
+                {
                     return Ok(());
                 }
                 attempt += 1;
-                match self
-                    .put_outgoing_item(&base, &entry.offer, item, &path, generation)
-                    .await
-                {
+                if base.is_none() {
+                    base = self
+                        .resolve_outgoing_target(&entry.offer.target_node_id)
+                        .await;
+                    if self.stopping.load(Ordering::SeqCst)
+                        || !self.transfer_upload_active(transfer_id, generation)
+                    {
+                        return Ok(());
+                    }
+                }
+                let result = match base.as_deref() {
+                    Some(verified_base) => {
+                        self.put_outgoing_item(
+                            verified_base,
+                            &entry.offer,
+                            item,
+                            &path,
+                            source,
+                            generation,
+                        )
+                        .await
+                    }
+                    None => Err(("无法重新验证接收端节点".to_string(), true)),
+                };
+                match result {
                     Ok(Some(progress)) => break progress,
                     Ok(None) => return Ok(()),
                     Err((message, retryable)) => {
@@ -1095,6 +1248,8 @@ impl NodeRuntime {
                                 )
                                 .await);
                         }
+                        // 地址可能已经换给其他节点，重试前重新验证，验证失败只继续探测。
+                        base = None;
                         let backoff = 400u64.saturating_mul(1u64 << (attempt as u32 - 1));
                         tokio::time::sleep(Duration::from_millis(backoff.min(4_000))).await;
                     }
@@ -1115,7 +1270,7 @@ impl NodeRuntime {
                     )
                     .await);
             }
-            if staged {
+            if matches!(source, OutgoingItemSource::Staged) {
                 if let Err(error) = tokio::fs::remove_file(&path).await {
                     if error.kind() != std::io::ErrorKind::NotFound {
                         eprintln!("清理暂存文件失败：{error}");
@@ -1132,5 +1287,154 @@ impl NodeRuntime {
             self.remove_outgoing_staging(transfer_id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timed_out_preparation_reports_failure_and_releases_its_wait_for_a_slot() {
+        let data = tempfile::tempdir().unwrap();
+        let runtime = NodeRuntime::new(data.path().join("node"), 0, "test".into()).unwrap();
+        let source = data.path().join("source.txt");
+        std::fs::write(&source, b"queued source").unwrap();
+        let slots = runtime
+            .outgoing_hash_slots
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_OUTGOING_HASHES.try_into().unwrap())
+            .await
+            .unwrap();
+        let owners = Arc::strong_count(&runtime);
+        let preparing = runtime
+            .begin_outgoing_paths("receiver".into(), vec![source.display().to_string()])
+            .unwrap();
+        let id = &preparing.transfer_id;
+        tokio::task::yield_now().await;
+        let expires = runtime.outgoing_prepares.lock()[id].expires_at_ms;
+        assert_eq!(runtime.prune_outgoing_prepares(expires - 1), expires);
+        let retain_until = runtime.prune_outgoing_prepares(expires);
+        let failed = runtime.outgoing_prepare_view(id).unwrap();
+        assert_eq!(failed.state, "failed");
+        assert!(failed.error.unwrap().contains("超时"));
+        assert_eq!(failed.items_ready, 0);
+        assert!(retain_until > expires);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while Arc::strong_count(&runtime) != owners {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("准备超时后不得继续等待摘要槽位");
+        assert_eq!(runtime.outgoing_hash_slots.available_permits(), 0);
+        drop(slots);
+        assert!(!runtime.transfers.read().contains_key(id));
+        assert_eq!(runtime.prune_outgoing_prepares(retain_until), i64::MAX);
+        assert!(runtime.outgoing_prepare_view(id).is_none());
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod transfer_refactor_benchmark {
+    use super::*;
+    use std::io::Read as _;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "真实源码树性能测量"]
+    async fn outgoing_real_source_tree() {
+        let data = tempfile::tempdir().unwrap();
+        let source = data.path().join("project");
+        let mut files = 0;
+        let mut bytes = 0;
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let revision =
+            std::env::var("MESHSHARE_OUTGOING_BENCH_REVISION").unwrap_or_else(|_| "HEAD".into());
+        let tracked = std::process::Command::new("git")
+            .current_dir(repository)
+            .args([
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "-z",
+                &revision,
+                "--",
+                "frontend/src",
+            ])
+            .output()
+            .unwrap();
+        assert!(tracked.status.success());
+        let paths = std::str::from_utf8(&tracked.stdout).unwrap();
+        for path in paths.split_terminator('\0') {
+            let original = std::process::Command::new("git")
+                .current_dir(repository)
+                .args(["show", &format!("{revision}:{path}")])
+                .output()
+                .unwrap();
+            assert!(original.status.success());
+            let content = original.stdout;
+            for copy in 0..12 {
+                let destination = source.join(copy.to_string()).join(path);
+                std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+                std::fs::write(destination, &content).unwrap();
+                files += 1;
+                bytes += content.len();
+            }
+        }
+        let runtime = NodeRuntime::new(data.path().join("node"), 0, "bench".into()).unwrap();
+        let roots = vec![source.into_os_string().into_string().unwrap()];
+        for _ in 0..5 {
+            let start = Instant::now();
+            let pending = runtime
+                .begin_outgoing_paths("unavailable-benchmark-peer".to_string(), roots.clone())
+                .unwrap();
+            let scanned = start.elapsed();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let registered = runtime.transfers.read().contains_key(&pending.transfer_id);
+                    if registered {
+                        break;
+                    }
+                    if let Some(error) = runtime
+                        .outgoing_prepare_view(&pending.transfer_id)
+                        .and_then(|progress| progress.error)
+                    {
+                        panic!("{error}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            eprintln!(
+                "outgoing files={files} bytes={bytes} scan_ms={:.3} total_ms={:.3}",
+                scanned.as_secs_f64() * 1000.0,
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let (sources, _) = expand_outgoing_paths(&roots).unwrap();
+        let mut buffer = vec![0; OUTGOING_HASH_CHUNK_BYTES];
+        for _ in 0..5 {
+            let start = Instant::now();
+            let mut read_bytes = 0;
+            for source in &sources {
+                let mut file = std::fs::File::open(&source.path).unwrap();
+                assert_eq!(file.metadata().unwrap().len(), source.size);
+                loop {
+                    let count = file.read(&mut buffer).unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    read_bytes += count;
+                }
+                assert_eq!(file.metadata().unwrap().len(), source.size);
+            }
+            assert_eq!(read_bytes, bytes);
+            eprintln!(
+                "outgoing files={files} bytes={bytes} open_read_stat_ms={:.3}",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
 }

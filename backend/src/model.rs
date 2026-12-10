@@ -6,7 +6,12 @@ pub(crate) const TARGET_HEADER: &str = "x-meshshare-target";
 pub const MAX_WIRE_ERROR_LENGTH: usize = 4_096;
 pub const CLIPBOARD_TEXT_LIMIT: usize = 16 * 1024 * 1024;
 pub const CLIPBOARD_IMAGE_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const CLIPBOARD_IMAGE_BASE64_LIMIT: usize = 4 * CLIPBOARD_IMAGE_LIMIT.div_ceil(3);
+// 文本在 JSON 中最长按每字节六字符转义；余量包含字段名和事件元数据。
+pub(crate) const CLIPBOARD_JSON_LIMIT: usize =
+    6 * CLIPBOARD_TEXT_LIMIT + CLIPBOARD_IMAGE_BASE64_LIMIT + 16 * 1024;
 pub const CLIPBOARD_VIEW_CAPABILITY: &str = "clipboard.view";
+pub(crate) const CLIPBOARD_STREAM_CAPABILITY: &str = "clipboard.stream.v1";
 pub const DEFAULT_CLIPBOARD_HISTORY_COUNT: usize = 50;
 pub const DEFAULT_CLIPBOARD_HISTORY_DAYS: u32 = 30;
 pub const MAX_CLIPBOARD_HISTORY_COUNT: usize = 500;
@@ -236,12 +241,6 @@ impl From<&str> for ClipboardValue {
     }
 }
 
-impl ClipboardValue {
-    pub fn into_string(self) -> String {
-        Arc::unwrap_or_clone(self.0)
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipboardEvent {
     pub event_id: String,
@@ -261,6 +260,13 @@ pub struct ClipboardSnapshot {
     pub text: Option<ClipboardValue>,
     pub image_png: Option<ClipboardValue>,
     pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardStreamStart {
+    pub(crate) snapshot: ClipboardSnapshot,
+    pub(crate) text_bytes: Option<usize>,
+    pub(crate) image_base64_bytes: Option<usize>,
 }
 
 impl ClipboardEvent {
@@ -553,6 +559,7 @@ pub enum WireMessage {
     ClipboardSnapshot {
         snapshot: ClipboardSnapshot,
     },
+    ClipboardStreamStart(ClipboardStreamStart),
     ClipboardChanged {
         event_id: String,
     },

@@ -115,6 +115,17 @@ pub(crate) fn file_modified_ms(metadata: &std::fs::Metadata) -> Option<i64> {
         .map(|value| value.as_millis() as i64)
 }
 
+pub(crate) fn sha256_hex(digest: ring::digest::Digest) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = digest.as_ref();
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        text.push(char::from(HEX[usize::from(byte >> 4)]));
+        text.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    text
+}
+
 /// 查询接收目录实际所在文件系统中当前账户可用的字节数。
 #[cfg(unix)]
 pub(crate) fn available_space(directory: &Path) -> Option<u64> {

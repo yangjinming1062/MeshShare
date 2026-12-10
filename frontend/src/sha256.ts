@@ -83,7 +83,16 @@ export class Sha256 {
       const smallSigma1 = rotateRight(prior, 17) ^ rotateRight(prior, 19) ^ (prior >>> 10);
       words[index] = (words[index - 16] + smallSigma0 + words[index - 7] + smallSigma1) >>> 0;
     }
-    let [a, b, c, d, e, f, g, h] = this.state;
+    // 下标读取避免为每个 64 字节块创建数组迭代器。
+    const state = this.state;
+    let a = state[0];
+    let b = state[1];
+    let c = state[2];
+    let d = state[3];
+    let e = state[4];
+    let f = state[5];
+    let g = state[6];
+    let h = state[7];
     for (let index = 0; index < 64; index += 1) {
       const bigSigma1 = rotateRight(e, 6) ^ rotateRight(e, 11) ^ rotateRight(e, 25);
       const choose = (e & f) ^ (~e & g);
@@ -100,14 +109,14 @@ export class Sha256 {
       b = a;
       a = (temporary1 + temporary2) >>> 0;
     }
-    this.state[0] = (this.state[0] + a) >>> 0;
-    this.state[1] = (this.state[1] + b) >>> 0;
-    this.state[2] = (this.state[2] + c) >>> 0;
-    this.state[3] = (this.state[3] + d) >>> 0;
-    this.state[4] = (this.state[4] + e) >>> 0;
-    this.state[5] = (this.state[5] + f) >>> 0;
-    this.state[6] = (this.state[6] + g) >>> 0;
-    this.state[7] = (this.state[7] + h) >>> 0;
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
   }
 }
 

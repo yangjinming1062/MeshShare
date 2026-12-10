@@ -25,6 +25,12 @@ impl MobileTransferRecord {
         let index = *self.item_indices.get(id)?;
         Some((index, self.offer().items.get(index)?))
     }
+
+    pub(crate) fn staged_path(&self, item: &TransferItem) -> PathBuf {
+        let mut path = self.staged_directory.clone();
+        path.extend(Path::new(&item.relative_path).components());
+        path
+    }
 }
 
 fn mobile_view(record: &MobileTransferRecord) -> MobileTransferView {
@@ -491,6 +497,6 @@ impl NodeRuntime {
             return None;
         }
         let (_, item) = record.item(item_id)?;
-        Some(record.staged_directory.join(&item.relative_path))
+        Some(record.staged_path(item))
     }
 }

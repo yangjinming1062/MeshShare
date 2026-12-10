@@ -64,18 +64,18 @@ pub async fn start(
     profile: runtime::NodeProfile,
     make_control: impl FnOnce(Arc<runtime::NodeRuntime>) -> Arc<ControlPlane>,
 ) -> anyhow::Result<(Arc<runtime::NodeRuntime>, JoinHandle<()>)> {
-    let addresses = runtime::bind_addresses();
+    let interfaces = runtime::ListenerInterfaces::read(profile);
     let (mut listeners, runtime) = Listeners::start(
         data_dir,
         static_root,
         version,
         crate::NODE_PORTS,
-        &addresses,
+        &interfaces.candidates,
         profile,
         make_control,
     )
     .await?;
-    listeners.reconcile(&runtime, &addresses).await;
+    listeners.reconcile(&runtime, &interfaces).await;
     runtime.spawn_outgoing_upload_supervisor();
     let owner = runtime.clone();
     let listener_task = tokio::spawn(async move {
@@ -85,7 +85,7 @@ pub async fn start(
                 break;
             }
             listeners
-                .reconcile(&owner, &runtime::bind_addresses())
+                .reconcile(&owner, &runtime::ListenerInterfaces::read(profile))
                 .await;
         }
         listeners.shutdown().await;
@@ -184,7 +184,12 @@ impl Listeners {
         Ok((listeners, runtime))
     }
 
-    async fn reconcile(&mut self, runtime: &runtime::NodeRuntime, candidates: &BTreeSet<Ipv4Addr>) {
+    async fn reconcile(
+        &mut self,
+        runtime: &runtime::NodeRuntime,
+        interfaces: &runtime::ListenerInterfaces,
+    ) {
+        let candidates = &interfaces.candidates;
         let generation = runtime.network_rebind_generation();
         if runtime.is_android_profile()
             && (&self.last_candidates != candidates
@@ -225,7 +230,12 @@ impl Listeners {
             Some(&self.tls),
         )
         .await;
-        runtime.set_listening_addresses(&active, self.https.keys().copied(), self.https_port);
+        runtime.set_listening_addresses(
+            &active,
+            self.https.keys().copied(),
+            self.https_port,
+            interfaces,
+        );
     }
 
     /// Android 的进程网络绑定只对绑定变化之后创建的 socket 生效。
@@ -403,19 +413,20 @@ mod tests {
     #[tokio::test]
     async fn agent_loopback_https_port_is_available_without_network_addresses() {
         let path = tempfile::tempdir().unwrap();
-        let addresses = BTreeSet::from([Ipv4Addr::LOCALHOST]);
+        let profile = NodeProfile::current();
+        let interfaces = runtime::ListenerInterfaces::from_interfaces(profile, []);
         let (mut listeners, runtime) = Listeners::start(
             path.path().into(),
             path.path().into(),
             "test".into(),
             0..=0,
-            &addresses,
-            NodeProfile::current(),
+            &interfaces.candidates,
+            profile,
             ControlPlane::runtime_only,
         )
         .await
         .unwrap();
-        listeners.reconcile(&runtime, &addresses).await;
+        listeners.reconcile(&runtime, &interfaces).await;
         assert!(runtime.node_info().mobile_addresses.is_empty());
 
         let url = format!(
@@ -456,14 +467,17 @@ mod tests {
         };
         let path =
             std::env::temp_dir().join(format!("meshshare-listeners-{}", uuid::Uuid::new_v4()));
-        let local_only = BTreeSet::from([local]);
-        let with_network = BTreeSet::from([local, ip]);
+        let local_only = runtime::ListenerInterfaces::from_interfaces(NodeProfile::Android, []);
+        let with_network = runtime::ListenerInterfaces::from_interfaces(
+            NodeProfile::Android,
+            [("wlan0".into(), ip.into())],
+        );
         let (mut listeners, runtime) = Listeners::start(
             path.clone(),
             path.clone(),
             "test".into(),
             0..=0,
-            &local_only,
+            &local_only.candidates,
             NodeProfile::Android,
             ControlPlane::runtime_only,
         )

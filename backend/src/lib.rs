@@ -215,9 +215,7 @@ fn stop_node(app: &AppHandle, wait: bool) {
 
 #[cfg(any(feature = "gui", all(feature = "headless", target_os = "linux")))]
 fn request_node_shutdown(runtime: &NodeRuntime) {
-    runtime
-        .stopping
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    runtime.mark_stopping();
     #[cfg(feature = "gui")]
     runtime.terminals.close_all();
     runtime.ssh.shutdown();

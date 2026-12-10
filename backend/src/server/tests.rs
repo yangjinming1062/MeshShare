@@ -1544,76 +1544,52 @@ async fn direct_upload_keeps_body_interrupt_retryable_and_reports_content_overru
 }
 
 #[tokio::test]
-async fn mobile_checksum_failure_removes_staged_directory() {
-    let data_dir = std::env::temp_dir().join(format!(
-        "meshshare-mobile-upload-failure-{}",
-        Uuid::new_v4()
-    ));
-    let runtime = NodeRuntime::new(data_dir.clone(), 0, env!("CARGO_PKG_VERSION").into())
-        .expect("create runtime");
-    let session = runtime
-        .create_mobile_session("test phone".to_string())
-        .expect("create mobile session");
-    let mut hasher = Sha256::new();
-    hasher.update(b"expected");
-    let offer = TransferOffer {
-        transfer_id: "mobile-checksum-failure".to_string(),
-        source_node_id: runtime.node_id(),
-        source_name: "desktop".to_string(),
-        target_node_id: runtime.node_id(),
-        items: vec![TransferItem {
-            item_id: "item".to_string(),
-            name: "payload.bin".to_string(),
-            relative_path: "payload.bin".to_string(),
-            size: 8,
-            sha256: format!("{:x}", hasher.finalize()),
-            media_type: "application/octet-stream".to_string(),
-            directory: false,
-        }],
-        total_bytes: 8,
-        created_at_ms: crate::clock::now_millis(),
-    };
-    runtime
-        .create_mobile_transfer(&session.session_id, offer)
-        .expect("create mobile transfer");
-    runtime
-        .set_mobile_transfer_status(
-            "mobile-checksum-failure",
-            &session.session_id,
-            TransferStatus::Accepted,
-        )
-        .expect("accept mobile transfer");
-    let record = runtime
-        .mobile_transfer("mobile-checksum-failure")
-        .expect("find mobile transfer");
-
+async fn permanent_mobile_upload_errors_are_reported_and_cleaned() {
+    let data_dir = std::env::temp_dir().join(format!("meshshare-mobile-fault-{}", Uuid::new_v4()));
+    let runtime = NodeRuntime::new(data_dir.clone(), 0, "test".into()).unwrap();
+    let session = runtime.create_mobile_session("test phone".into()).unwrap();
     let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
-    let response = runtime
-        .http
-        .put(format!(
-            "http://{address}/api/v1/mobile/transfers/mobile-checksum-failure/items/item"
-        ))
-        .body("wrong!!!")
-        .send()
-        .await
-        .expect("upload wrong mobile payload");
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-    assert!(!record.staged_directory.exists());
-    assert_eq!(
+    for (id, bytes, expected_status) in [
+        ("checksum", "wrong!!!", reqwest::StatusCode::BAD_REQUEST),
+        ("disk", "expected", reqwest::StatusCode::CONFLICT),
+    ] {
+        let mut offer = test_offer(&runtime, id);
+        offer.source_node_id = runtime.node_id();
+        offer.items[0].size = 8;
+        offer.items[0].sha256 = format!("{:x}", Sha256::digest(b"expected"));
+        offer.total_bytes = 8;
+        let item = offer.items[0].clone();
         runtime
-            .mobile_transfer("mobile-checksum-failure")
-            .expect("find failed mobile transfer")
-            .progress
-            .status,
-        TransferStatus::Failed
-    );
+            .create_mobile_transfer(&session.session_id, offer)
+            .unwrap();
+        runtime
+            .set_mobile_transfer_status(id, &session.session_id, TransferStatus::Accepted)
+            .unwrap();
+        let directory = runtime.mobile_transfer(id).unwrap().staged_directory;
+        if id == "disk" {
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join(item.relative_path), b"already present").unwrap();
+        }
 
-    runtime
-        .stopping
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+        let response = runtime
+            .http
+            .put(format!(
+                "http://{address}/api/v1/mobile/transfers/{id}/items/{}",
+                item.item_id
+            ))
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status);
+        let progress = runtime.mobile_transfer(id).unwrap().progress;
+        assert_eq!(progress.status, TransferStatus::Failed);
+        assert!(progress.error.is_some());
+        assert!(!directory.exists());
+    }
     server_task.abort();
     let _ = server_task.await;
-    let _ = std::fs::remove_dir_all(data_dir);
+    std::fs::remove_dir_all(data_dir).unwrap();
 }
 
 #[tokio::test]
@@ -1636,7 +1612,7 @@ async fn mobile_download_requires_explicit_completion_after_stream_finishes() {
         items: vec![TransferItem {
             item_id: "item".to_string(),
             name: "hello.txt".to_string(),
-            relative_path: "hello.txt".to_string(),
+            relative_path: "hello.txt/.".to_string(),
             size: bytes.len() as u64,
             sha256: format!("{:x}", hasher.finalize()),
             media_type: "text/plain".to_string(),
@@ -1658,19 +1634,17 @@ async fn mobile_download_requires_explicit_completion_after_stream_finishes() {
     let record = runtime
         .mobile_transfer("mobile-download")
         .expect("find mobile transfer");
-    std::fs::create_dir_all(&record.staged_directory).expect("create staged directory");
-    std::fs::write(record.staged_directory.join("hello.txt"), bytes).expect("write staged file");
-    runtime
-        .stage_mobile_item(
-            "mobile-download",
-            0,
-            "item",
-            bytes.len() as u64,
-            format!("{:x}", Sha256::digest(bytes)),
-        )
-        .expect("stage mobile item");
-
     let (address, server_task) = serve_runtime(&runtime, &data_dir).await;
+    let uploaded = runtime
+        .http
+        .put(format!(
+            "http://{address}/api/v1/mobile/transfers/mobile-download/items/item"
+        ))
+        .body(bytes.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uploaded.status(), reqwest::StatusCode::NO_CONTENT);
     // 上传方可能在最后一次 PUT 成功后才提交失败通知；已就绪的文件仍须可下载。
     let failed = runtime
         .http
@@ -1736,6 +1710,7 @@ async fn mobile_download_requires_explicit_completion_after_stream_finishes() {
             .status,
         TransferStatus::Completed
     );
+    assert!(!record.staged_directory.exists());
     runtime
         .stopping
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3326,6 +3301,15 @@ async fn pending_upload_cannot_commit_into_a_retried_transfer() {
     })
     .await
     .unwrap();
+    let concurrent = super::upload_item(
+        Path(ids.clone()),
+        axum::extract::Query(super::TransferAttempt { retry_count: 0 }),
+        State(state.clone()),
+        Body::from("ab"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(concurrent.status, axum::http::StatusCode::TOO_EARLY);
     runtime
         .fail_transfer("retry", "interrupted".into(), TransferStatus::Failed)
         .unwrap();

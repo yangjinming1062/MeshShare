@@ -23,8 +23,8 @@ impl PeerChannel {
 
 const MAX_QUEUED_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
 
-struct QueuedMessage {
-    message: WireMessage,
+pub(crate) struct QueuedMessage {
+    pub(crate) message: WireMessage,
     _clipboard_budget: Option<OwnedSemaphorePermit>,
 }
 
@@ -79,8 +79,13 @@ impl PeerMessageSender {
 }
 
 impl PeerMessageReceiver {
+    pub(crate) async fn recv_queued(&mut self) -> Option<QueuedMessage> {
+        self.0.recv().await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn recv(&mut self) -> Option<WireMessage> {
-        self.0.recv().await.map(|queued| queued.message)
+        self.recv_queued().await.map(|queued| queued.message)
     }
 
     #[cfg(test)]
@@ -90,6 +95,12 @@ impl PeerMessageReceiver {
 }
 
 impl NodeRuntime {
+    pub(crate) fn mark_clipboard_resync(&self, node_id: &str) {
+        if let Some(channel) = self.peer_channels.lock().get_mut(node_id) {
+            channel.clipboard_resync = true;
+        }
+    }
+
     pub fn publish_metrics(&self, metrics: HardwareMetrics) {
         *self.local_metrics.write() = Some(metrics.clone());
         let _ = self.events.send(WireMessage::MetricsUpdate {

@@ -84,8 +84,12 @@ impl NodeRuntime {
             progress.status = TransferStatus::Accepted;
         }
         let mut transfers = self.transfers.write();
+        let was_full = transfers.len() >= MAX_TRANSFER_RECORDS;
         if !evict_terminal_transfer_if_needed(&mut transfers) {
             return Err(OfferError::Full);
+        }
+        if was_full {
+            self.outgoing_changed.notify_one();
         }
         transfers.insert(
             offer.transfer_id.clone(),
@@ -139,6 +143,7 @@ impl NodeRuntime {
         }
         let was_terminal = is_terminal_transfer(&record.progress.status);
         let same_attempt = record.progress.retry_count == next.retry_count;
+        let changed = !same_attempt || record.progress.status != next.status;
         next.offer = record.progress.offer.take();
         next.direction = record.progress.direction.clone();
         next.awaiting_offer_reply = false;
@@ -149,6 +154,9 @@ impl NodeRuntime {
             (_, true) => self.record_terminal_transfer(record),
             (true, false) => self.remove_transfer_history_entry(&record.progress.transfer_id),
             _ => {}
+        }
+        if changed {
+            self.outgoing_changed.notify_one();
         }
         self.publish_event(WireMessage::TransferProgress {
             progress: record.progress.clone(),
@@ -309,6 +317,7 @@ impl NodeRuntime {
 
         record.updated_at_ms = now_millis();
         self.record_terminal_transfer(record);
+        self.notify_outgoing_sender(record);
         record.progress.clone()
     }
 
@@ -347,6 +356,7 @@ impl NodeRuntime {
 
         record.updated_at_ms = now_millis();
         self.remove_transfer_history_entry(transfer_id);
+        self.notify_outgoing_sender(record);
         Ok(record.progress.clone())
     }
 
@@ -357,7 +367,9 @@ impl NodeRuntime {
         if transfers.get(transfer_id)?.progress.status != TransferStatus::Failed {
             return None;
         }
-        transfers.remove(transfer_id).map(|record| record.progress)
+        let record = transfers.remove(transfer_id)?;
+        self.notify_outgoing_sender(&record);
+        Some(record.progress)
     }
 
     #[cfg(test)]
@@ -396,6 +408,7 @@ impl NodeRuntime {
     pub fn prune_transfers(&self) {
         let now = now_millis();
         let mut transfers = self.transfers.write();
+        let previous_count = transfers.len();
         let mut stale = Vec::new();
         for record in transfers.values_mut() {
             if is_terminal_transfer(&record.progress.status) {
@@ -421,6 +434,7 @@ impl NodeRuntime {
                 );
                 record.updated_at_ms = now;
                 self.record_terminal_transfer(record);
+                self.notify_outgoing_sender(record);
                 stale.push((
                     record.progress.clone(),
                     record.offer().source_node_id.clone(),
@@ -456,6 +470,9 @@ impl NodeRuntime {
         let failed_remove_count = failed_ids.len().saturating_sub(MAX_FAILED_TRANSFERS);
         for (transfer_id, _) in failed_ids.into_iter().take(failed_remove_count) {
             transfers.remove(&transfer_id);
+        }
+        if transfers.len() != previous_count {
+            self.outgoing_changed.notify_one();
         }
         drop(transfers);
         for (progress, source, target) in stale {
@@ -511,7 +528,14 @@ impl NodeRuntime {
         record.progress.status = TransferStatus::Accepted;
         record.progress.awaiting_offer_reply = false;
         record.updated_at_ms = now_millis();
+        self.notify_outgoing_sender(record);
         Some(record.progress.clone())
+    }
+
+    fn notify_outgoing_sender(&self, record: &TransferRecord) {
+        if record.progress.direction.as_deref() == Some("send") {
+            self.outgoing_changed.notify_one();
+        }
     }
 
     /// 新建任务前，在接管锁内核对尚未进入传输表的准备任务及仍在收尾的上传。

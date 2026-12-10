@@ -213,7 +213,7 @@ pub(super) fn setup_tray_menu(app: &AppHandle, node: Arc<NodeRuntime>) -> anyhow
             sync_tray_labels(app);
         }
         "exit" => {
-            node.stopping.store(true, Ordering::SeqCst);
+            node.mark_stopping();
             app.exit(0);
         }
         _ => {}

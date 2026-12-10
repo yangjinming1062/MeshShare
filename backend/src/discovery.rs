@@ -9,7 +9,11 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::{sync::watch, time};
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+    MaybeTlsStream, WebSocketStream,
+};
 use uuid::Uuid;
 
 #[cfg(not(target_os = "android"))]
@@ -206,7 +210,13 @@ async fn dial_peer(
             if !is_candidate() || !attempted.insert(endpoint.url.clone()) {
                 continue;
             }
-            match tokio::time::timeout(Duration::from_secs(5), connect_async(&endpoint.url)).await {
+            let config = WebSocketConfig {
+                max_message_size: Some(server::MAX_PEER_MESSAGE_BYTES),
+                max_frame_size: Some(server::MAX_PEER_MESSAGE_BYTES),
+                ..Default::default()
+            };
+            let connect = connect_async_with_config(&endpoint.url, Some(config), false);
+            match tokio::time::timeout(Duration::from_secs(5), connect).await {
                 Ok(Ok((socket, _))) => {
                     if run_peer_session(&runtime, &node_id, &endpoint, is_candidate, socket).await {
                         if endpoint.source == PeerEndpointSource::Mdns {
@@ -277,12 +287,22 @@ async fn run_peer_session(
     };
     let reader = reader.filter_map(|frame| {
         std::future::ready(match frame {
-            Ok(Message::Text(body)) => Some(serde_json::from_str(&body).map_err(|_| ())),
+            Ok(Message::Text(body)) => Some(Ok(server::PeerFrame::Text(body))),
+            Ok(Message::Binary(bytes)) => Some(Ok(server::PeerFrame::ClipboardChunk(bytes))),
             Ok(Message::Close(_)) | Err(_) => Some(Err(())),
             _ => None,
         })
     });
-    server::run_native_peer(runtime, peer, writer, reader, Message::Text, true).await
+    server::run_native_peer(
+        runtime,
+        peer,
+        writer,
+        reader,
+        Message::Text,
+        Message::Binary,
+        true,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -300,6 +320,251 @@ mod tests {
     use tokio::time::timeout;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
     use uuid::Uuid;
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn native_peer_keeps_reading_while_network_delays_outbound_frames() {
+        use std::sync::Arc;
+        use tokio::sync::{mpsc, Notify};
+
+        let data = tempfile::tempdir().unwrap();
+        let local = NodeRuntime::new_with_profile(
+            data.path().join("local"),
+            37880,
+            "test".into(),
+            NodeProfile::Headless,
+        )
+        .unwrap();
+        let remote = NodeRuntime::new_with_profile(
+            data.path().join("remote"),
+            37881,
+            "test".into(),
+            NodeProfile::Headless,
+        )
+        .unwrap();
+        let mut node = remote.node_info();
+        let peer = server::peer_from_hello(node.clone(), &local, None).unwrap();
+        let (inbound, receiver) = mpsc::channel(4);
+        let reader = Box::pin(futures_util::stream::unfold(
+            receiver,
+            |mut receiver| async {
+                receiver.recv().await.map(|message| {
+                    (
+                        Ok(server::PeerFrame::Text(
+                            serde_json::to_string(&message).unwrap(),
+                        )),
+                        receiver,
+                    )
+                })
+            },
+        ));
+        let writing = Arc::new(Notify::new());
+        let writer = Box::pin(futures_util::sink::unfold(
+            writing.clone(),
+            |started, _: String| async move {
+                started.notify_one();
+                std::future::pending::<Result<Arc<Notify>, ()>>().await
+            },
+        ));
+        let runtime = local.clone();
+        let connection = tokio::spawn(async move {
+            server::run_native_peer(
+                &runtime,
+                peer,
+                writer,
+                reader,
+                |body| body,
+                |_| unreachable!(),
+                false,
+            )
+            .await
+        });
+        timeout(Duration::from_secs(2), writing.notified())
+            .await
+            .unwrap();
+        for index in 0..8 {
+            let name = format!("Node update {index}");
+            node.node_name = name.clone();
+            inbound
+                .send(WireMessage::Hello { node: node.clone() })
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(1), async {
+                while local.peer_name(&node.node_id).as_deref() != Some(&name) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("inbound frames must not wait for the outbound buffers");
+        }
+        drop(inbound);
+        assert!(timeout(Duration::from_secs(2), connection)
+            .await
+            .unwrap()
+            .unwrap());
+        assert!(!local.has_peer_channel(&node.node_id));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "发送两次同时接近文本和图片上限的剪贴板内容并检查单帧节点的连接"]
+    async fn large_mixed_clipboard_reaches_both_websocket_endpoints() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let data = tempfile::tempdir().unwrap();
+        let server_root = data.path().join("server");
+        let client_root = data.path().join("client");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_node = NodeRuntime::new_with_profile(
+            server_root,
+            address.port(),
+            "test".into(),
+            NodeProfile::Headless,
+        )
+        .unwrap();
+        let client_node =
+            NodeRuntime::new_with_profile(client_root, 0, "test".into(), NodeProfile::Headless)
+                .unwrap();
+        let app = server::router(server_node.clone(), data.path().join("web"));
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let peer_id = server_node.node_id();
+        let endpoints = client_node
+            .offer_peer_endpoints(
+                &peer_id,
+                PeerEndpointSource::Mdns,
+                vec![format!("ws://{address}/api/v1/ws")],
+            )
+            .unwrap();
+        let dialer = tokio::spawn(dial_peer(client_node.clone(), peer_id.clone(), endpoints));
+        let (mut single_frame_peer, _) =
+            tokio_tungstenite::connect_async(format!("ws://{address}/api/v1/ws"))
+                .await
+                .unwrap();
+        let mut single_frame_node = client_node.node_info();
+        single_frame_node.node_id = Uuid::new_v4().to_string();
+        single_frame_node
+            .capabilities
+            .retain(|capability| capability != crate::model::CLIPBOARD_STREAM_CAPABILITY);
+        single_frame_peer
+            .send(Message::Text(
+                serde_json::to_string(&WireMessage::Hello {
+                    node: single_frame_node.clone(),
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while !server_node.has_peer_channel(&single_frame_node.node_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut image = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut image, 2048, 2048);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_compression(png::Compression::NoCompression);
+            let pixels: Vec<u8> = (0..2048 * 2048 * 3)
+                .map(|index| (index % 251) as u8)
+                .collect();
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        let line = "MeshShare workspace sync: file ready.\n";
+        let text = line.repeat(crate::model::CLIPBOARD_TEXT_LIMIT / line.len());
+        let wait_for_event = |receiver: std::sync::Arc<NodeRuntime>, event_id: String| async move {
+            timeout(Duration::from_secs(25), async {
+                loop {
+                    if receiver
+                        .clipboard_snapshot()
+                        .is_some_and(|snapshot| snapshot.event_id == event_id)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            receiver.clipboard_snapshot().unwrap()
+        };
+
+        // 先由接收拨号连接的节点发送，再沿同一连接反向发送。
+        let published = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(25))
+            .build()
+            .unwrap()
+            .post(format!("http://{address}/api/v1/clipboard"))
+            .json(&serde_json::json!({
+                "text": &text,
+                "image_png": STANDARD.encode(&image),
+                "source_name": "server",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<crate::model::ClipboardSnapshot>()
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_string(&WireMessage::ClipboardSnapshot {
+                snapshot: published.clone()
+            })
+            .unwrap()
+            .len()
+                > 32 * 1024 * 1024
+        );
+        let received = wait_for_event(client_node.clone(), published.event_id.clone()).await;
+        assert!(received.text.as_deref() == published.text.as_deref());
+        assert!(received.image_png.as_deref() == published.image_png.as_deref());
+        let returned = client_node
+            .create_local_clipboard_named(Some(text), Some(image), "client".into())
+            .unwrap();
+        let received = wait_for_event(server_node, returned.event_id.clone()).await;
+        assert!(received.text.as_deref() == returned.text.as_deref());
+        assert!(received.image_png.as_deref() == returned.image_png.as_deref());
+        single_frame_peer
+            .send(Message::Text(
+                serde_json::to_string(&WireMessage::Ping { at_ms: 123 }).unwrap(),
+            ))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let Message::Text(body) = single_frame_peer.next().await.unwrap().unwrap() else {
+                    panic!("单帧节点应继续收到控制消息");
+                };
+                match serde_json::from_str::<WireMessage>(&body).unwrap() {
+                    WireMessage::Pong { at_ms: 123 } => break,
+                    WireMessage::Hello { .. } | WireMessage::Ping { .. } => {}
+                    _ => panic!("单帧节点不应收到超限剪贴板"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        dialer.abort();
+        server_task.abort();
+        let _ = dialer.await;
+        let _ = server_task.await;
+    }
 
     #[test]
     fn mdns_service_advertises_each_address_on_the_selected_port() {

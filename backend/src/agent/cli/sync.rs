@@ -1,32 +1,33 @@
 use super::super::{
-    workspace::{valid_relative_path, FileEntry},
+    sha256_reader,
+    workspace::{valid_relative_path, valid_source_path, FileEntry},
     Manifest, Snapshot, SyncPlan,
 };
 use super::{checked, json, request_json, Remote, IO_IDLE};
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use reqwest::{Body, Method};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tokio::time::{self, Instant};
 use tokio_util::{bytes::Bytes, io::ReaderStream};
 
 struct SourceFile {
     path: PathBuf,
-    size: u64,
-    modified: std::time::SystemTime,
+    metadata: Metadata,
 }
 
 impl SourceFile {
     fn check(&self, metadata: &Metadata) -> io::Result<()> {
         if metadata.is_file()
             && !is_reparse_point(metadata)
-            && metadata.len() == self.size
-            && metadata.modified()? == self.modified
+            && metadata.len() == self.metadata.len()
+            && metadata.modified()? == self.metadata.modified()?
+            && same_file_state(metadata, &self.metadata)
         {
             return Ok(());
         }
@@ -35,6 +36,23 @@ impl SourceFile {
             self.path.display()
         )))
     }
+}
+
+#[cfg(unix)]
+fn same_file_state(current: &Metadata, before: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    current.dev() == before.dev()
+        && current.ino() == before.ino()
+        && current.mode() == before.mode()
+        && current.ctime() == before.ctime()
+        && current.ctime_nsec() == before.ctime_nsec()
+}
+
+#[cfg(windows)]
+fn same_file_state(current: &Metadata, before: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    current.creation_time() == before.creation_time()
+        && current.file_attributes() == before.file_attributes()
 }
 
 pub(super) async fn sync(
@@ -82,7 +100,8 @@ pub(super) async fn sync(
                 let file = tokio::fs::File::open(&source.path).await?;
                 source.check(&file.metadata().await?)?;
                 let header = stream::iter([Ok(Bytes::from(digest))]);
-                let contents = ReaderStream::with_capacity(file.take(source.size), 128 * 1024);
+                let contents =
+                    ReaderStream::with_capacity(file.take(source.metadata.len()), 128 * 1024);
                 let check = stream::once(async move {
                     source.check(&tokio::fs::symlink_metadata(&source.path).await?)?;
                     Ok(Bytes::new())
@@ -132,12 +151,18 @@ fn scan(
     source: &Path,
     invite: &Path,
     exclude: &[String],
-) -> Result<(Snapshot, BTreeMap<String, SourceFile>)> {
+) -> Result<(Snapshot, BTreeMap<String, Arc<SourceFile>>)> {
     let mut files = Vec::new();
     let mut uploads = BTreeMap::new();
     let mut scanned = Vec::new();
     let mut deleted = Vec::new();
+    let mut buffer = vec![0; 128 * 1024];
     for (relative, selection) in selected_files(source, exclude)? {
+        let portable = valid_source_path(&relative);
+        ensure!(
+            portable || valid_relative_path(&relative),
+            "无法跨平台同步文件路径：{relative}"
+        );
         let path = source.join(&relative);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -165,42 +190,36 @@ fn scan(
         if resolved == invite {
             continue;
         }
+        ensure!(
+            portable,
+            "无法跨平台同步文件路径：{relative}，可通过 --exclude 排除"
+        );
         let mut file = File::open(&resolved)?;
-        let input = SourceFile {
-            path: resolved,
-            size: metadata.len(),
-            modified: metadata.modified()?,
-        };
+        let executable = executable(&metadata, selection.executable);
+        let input = Arc::new(SourceFile { path, metadata });
         input.check(&file.metadata()?)?;
-        let mut hasher = Sha256::new();
-        let size = io::copy(
-            &mut (&mut file).take(metadata.len().saturating_add(1)),
-            &mut hasher,
+        let (size, digest) = sha256_reader(
+            (&mut file).take(input.metadata.len().saturating_add(1)),
+            &mut buffer,
         )?;
         ensure!(
-            size == metadata.len(),
+            size == input.metadata.len(),
             "同步期间源码文件大小变化：{relative}"
         );
         input.check(&file.metadata()?)?;
-        let digest = format!("{:x}", hasher.finalize());
-        scanned.push((path, input.modified, input.size));
+        scanned.push(input.clone());
         uploads.entry(digest.clone()).or_insert(input);
         files.push(FileEntry {
             path: relative,
             size,
             digest,
-            executable: executable(&metadata, selection.executable),
+            executable,
         });
     }
-    for (path, modified, size) in scanned {
-        let metadata = fs::symlink_metadata(&path)
-            .with_context(|| format!("同步期间无法再次读取 {}", path.display()))?;
-        SourceFile {
-            path,
-            size,
-            modified,
-        }
-        .check(&metadata)?;
+    for input in scanned {
+        let metadata = fs::symlink_metadata(&input.path)
+            .with_context(|| format!("同步期间无法再次读取 {}", input.path.display()))?;
+        input.check(&metadata)?;
     }
     for path in deleted {
         match fs::symlink_metadata(&path) {
@@ -277,10 +296,6 @@ fn selected_files(source: &Path, exclude: &[String]) -> Result<BTreeMap<String, 
             if metadata.is_dir() {
                 directories.push(path);
             } else {
-                ensure!(
-                    valid_relative_path(&relative),
-                    "无法跨平台同步文件路径：{relative}"
-                );
                 entries.insert(relative, Selection::default());
             }
         }
@@ -302,7 +317,6 @@ fn git_files(output: &str, exclude: &[String]) -> Result<BTreeMap<String, Select
             (path, executable)
         };
         if !excluded(path, exclude) {
-            ensure!(valid_relative_path(path), "无法跨平台同步文件路径：{path}");
             let file = files.entry(path.to_owned()).or_default();
             file.executable |= executable;
             file.deleted |= kind == "R";
@@ -347,7 +361,67 @@ fn executable(_metadata: &Metadata, index_executable: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::process::Command;
+
+    #[cfg(unix)]
+    #[test]
+    fn source_scan_detects_a_change_to_the_executable_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let input_path = root.join("script");
+        fs::write(&input_path, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&input_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, uploads) = scan(&root, &root.join("invite"), &[]).unwrap();
+        let source = uploads.into_values().next().unwrap();
+        fs::set_permissions(&input_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let current = fs::symlink_metadata(&input_path).unwrap();
+        assert_eq!(
+            source.metadata.modified().unwrap(),
+            current.modified().unwrap()
+        );
+        assert!(source.check(&current).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn source_scan_can_exclude_or_rename_an_old_long_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let previous_name = "源".repeat(100);
+        let previous_path = root.join(&previous_name);
+        let invite = root.join("invite-unused.json");
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        fs::write(&previous_path, b"previous").unwrap();
+        fs::write(root.join("keep.txt"), b"keep").unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "-f", "--", &previous_name, "keep.txt"]);
+
+        let error = scan(&root, &invite, &[]).err().unwrap();
+        assert!(error.to_string().contains(&previous_name));
+        assert!(valid_relative_path(&previous_name));
+        let (excluded, _) = scan(&root, &invite, &[previous_name]).unwrap();
+        assert_eq!(excluded.manifest.files.len(), 1);
+        assert_eq!(excluded.manifest.files[0].path, "keep.txt");
+
+        fs::rename(previous_path, root.join("renamed.txt")).unwrap();
+        let (renamed, _) = scan(&root, &invite, &[]).unwrap();
+        assert_eq!(renamed.manifest.files.len(), 2);
+        assert_eq!(renamed.manifest.files[1].path, "renamed.txt");
+    }
 
     #[test]
     fn sparse_worktree_requires_checkout_or_explicit_exclusion() {
