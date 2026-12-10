@@ -12,11 +12,10 @@
     formatTime,
     memoryPercent,
   } from '../format';
-  import type { DiskMetrics, GpuMemoryKind, GpuMetrics, PeerInfo } from '../types';
+  import type { GpuMemoryKind, PeerInfo } from '../types';
 
-  export let open = false;
-  export let peer: PeerInfo | null = null;
-  export let onClose: () => void = () => {};
+  export let peer: PeerInfo | null;
+  export let onClose: () => void;
 
   const gpuMemoryKindLabels: Record<GpuMemoryKind, string> = {
     dedicated: '独立显存',
@@ -54,21 +53,9 @@
     if (physical != null) return `${physical} 物理`;
     return '—';
   }
-
-  function memoryKindLabel(kind: GpuMemoryKind): string {
-    return gpuMemoryKindLabels[kind] ?? '类型未知';
-  }
-
-  function diskKey(disk: DiskMetrics, index: number): string {
-    return `${disk.mount_point}:${disk.name}:${index}`;
-  }
-
-  function gpuKey(gpu: GpuMetrics, index: number): string {
-    return `${gpu.name}:${index}`;
-  }
 </script>
 
-<Dialog {open} title={(peer?.node_name ?? '设备') + ' 的硬件状态'} width={560} {onClose}>
+<Dialog open={!!peer} title={(peer?.node_name ?? '设备') + ' 的硬件状态'} width={560} {onClose}>
   {#if stale}
     <div class="metrics-status metrics-status--warning">指标已过期，等待最新快照。</div>
   {:else if !displayMetrics}
@@ -107,7 +94,7 @@
       <h3>磁盘</h3>
       {#if disks.length}
         <div class="metrics-list">
-          {#each disks as disk, index (diskKey(disk, index))}
+          {#each disks as disk}
             <div class="metrics-disk">
               <div class="metrics-disk-head">
                 <strong class="metrics-value">{disk.name}</strong>
@@ -128,11 +115,11 @@
       <h3>GPU</h3>
       {#if gpus.length}
         <div class="metrics-list">
-          {#each gpus as gpu, index (gpuKey(gpu, index))}
+          {#each gpus as gpu}
             <div class="metrics-gpu">
               <div class="metrics-gpu-head">
                 <strong class="metrics-value">{gpu.name}</strong>
-                <span>{memoryKindLabel(gpu.memory_kind)}</span>
+                <span>{gpuMemoryKindLabels[gpu.memory_kind] ?? '类型未知'}</span>
               </div>
               <div class="kv-row"><span class="muted">利用率</span><span>{formatPercent(gpu.utilization_percent)}</span></div>
               <div class="kv-row"><span class="muted">显存已用 / 总量</span><span>{formatMemory(gpu.memory_used_bytes)} / {formatMemory(gpu.memory_total_bytes)}</span></div>

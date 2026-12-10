@@ -20,52 +20,50 @@
     transferItemKey,
     transferItemsLabel,
     transferStatusText,
-    isActiveTransferStatus, transferRatio,
+    isActiveTransferStatus,
+    transferRatio,
   } from '../format';
   import { newestFinishedTransfer } from '../transferProgress';
   import type { AndroidReceiveStorage, ClipboardSnapshot, HardwareMetrics, NodeInfo, PeerInfo, PhoneTransfer, TransferFailure, TransferHistoryEntry, TransferItem, TransferPrepare } from '../types';
 
-  export let mode: 'web' | 'android' = 'web';
-  export let node: NodeInfo | null = null;
-  export let status = '';
-  export let statusKind: 'ok' | 'warn' | 'error' = 'warn';
-  export let peers: PeerInfo[] = [];
-  export let transfers: PhoneTransfer[] = [];
-  export let prepares: TransferPrepare[] = [];
-  export let failures: TransferFailure[] = [];
-  export let transferHistory: TransferHistoryEntry[] = [];
-  export let transferHistoryReady = false;
-  export let transferHistoryBusy = false;
-  export let onClearTransferHistory: () => void = () => {};
-  export let onOpenLocation: (entry: TransferHistoryEntry) => void = () => {};
-  export let clipboard: ClipboardSnapshot | null = null;
+  export let mode: 'web' | 'android';
+  export let node: NodeInfo | null;
+  export let status: string;
+  export let statusKind: 'ok' | 'warn' | 'error';
+  export let peers: PeerInfo[];
+  export let transfers: PhoneTransfer[];
+  export let prepares: TransferPrepare[];
+  export let failures: TransferFailure[];
+  export let transferHistory: TransferHistoryEntry[];
+  export let transferHistoryReady: boolean;
+  export let transferHistoryBusy: boolean;
+  export let onClearTransferHistory: () => void;
+  export let onOpenLocation: (entry: TransferHistoryEntry) => void;
+  export let clipboard: ClipboardSnapshot | null;
   export let draft = '';
   export let onDraftBlur: () => void;
-  export let historyCount = 0;
-  export let metrics: HardwareMetrics | null = null;
-  export let canChooseDirectory = false;
-  export let receiveStorage: AndroidReceiveStorage | null = null;
-  export let onRequestReceiveStorage: () => void = () => {};
+  export let historyCount: number;
+  export let metrics: HardwareMetrics | null;
+  export let canChooseDirectory: boolean;
+  export let receiveStorage: AndroidReceiveStorage | null;
+  export let onRequestReceiveStorage: () => void;
   export let receiveDirectoryName: string | undefined = undefined;
-  export let actionBusyId = '';
-  export let downloadingIds: string[] = [];
-  export let startedDownloadKeys: string[] = [];
+  export let actionBusyId: string;
+  export let downloadingIds: string[];
+  export let startedDownloadKeys: string[];
 
-  export let onSendFile: (peer: PeerInfo) => void = () => {};
-  export let onSendFolder: (peer: PeerInfo) => void = () => {};
-  export let onAcceptTransfer: (transfer: PhoneTransfer) => void = () => {};
-  export let onRejectTransfer: (transfer: PhoneTransfer) => void = () => {};
-  export let onCancelTransfer: (transfer: PhoneTransfer) => void = () => {};
-  export let onCancelPrepare: (prepareId: string) => void = () => {};
-  export let onSaveToDirectory: (transfer: PhoneTransfer) => void = () => {};
-  export let onStartDownload: (transfer: PhoneTransfer, item: TransferItem) => void = () => {};
-  export let onRetryFailure: (failure: TransferFailure) => void = () => {};
-  export let onDismissFailure: (failure: TransferFailure) => void = () => {};
-  export let onPublish: () => void = () => {};
-  export let onReadLocal: () => void = () => {};
-  export let onWriteLocal: () => void = () => {};
-  export let onChooseDirectory: () => void = () => {};
-  export let onOpenHistory: () => void = () => {};
+  export let onSend: (peer: PeerInfo, folder?: boolean) => void;
+  export let onTransferAction: (transfer: PhoneTransfer, action: 'accept' | 'reject' | 'cancel') => void;
+  export let onCancelPrepare: (prepareId: string) => void;
+  export let onSaveToDirectory: (transfer: PhoneTransfer) => void;
+  export let onStartDownload: (transfer: PhoneTransfer, item: TransferItem) => void;
+  export let onRetryFailure: (failure: TransferFailure) => void;
+  export let onDismissFailure: (failure: TransferFailure) => void;
+  export let onPublish: () => void;
+  export let onReadLocal: () => void;
+  export let onWriteLocal: () => void;
+  export let onChooseDirectory: () => void;
+  export let onOpenHistory: () => void;
 
   const pageOrigin = typeof window === 'undefined' ? undefined : window.location.origin;
   let terminalWorkspace: TerminalWorkspace;
@@ -81,30 +79,22 @@
 
   $: accessNodeId = mode === 'web' ? node?.node_id : undefined;
   $: if (expandedPeerId !== null && !peers.some((peer) => peer.node_id === expandedPeerId)) expandedPeerId = null;
-  $: pending = transfers
+  $: active = transfers.filter((transfer) => isActiveTransferStatus(transfer.status));
+  $: pending = active
     .filter((transfer) => transfer.status === 'waiting' && transfer.direction !== 'send')
     .sort((left, right) => (left.offer?.created_at_ms ?? 0) - (right.offer?.created_at_ms ?? 0));
-  $: shownPending = pending.slice(0, 2);
-  $: hiddenPending = pending.length - shownPending.length;
   $: pendingBytes = pending.reduce((sum, transfer) => sum + (transfer.offer?.total_bytes ?? transfer.total_bytes), 0);
   $: pendingItems = pending.reduce((sum, transfer) => sum + (transfer.offer?.items.length ?? transfer.total_items), 0);
-  $: pendingIds = new Set(pending.map((transfer) => transfer.transfer_id));
   $: failedIds = new Set(failures.map((failure) => failure.progress.transfer_id));
-  $: activeTransfers = transfers.filter((transfer) => isActiveTransferStatus(transfer.status) && !pendingIds.has(transfer.transfer_id));
+  $: activeTransfers = active.filter((transfer) => transfer.status !== 'waiting' || transfer.direction === 'send');
   $: historyEntries = transferHistory.filter((entry) => !failedIds.has(entry.transfer_id));
   $: downloading = new Set(downloadingIds);
   $: startedDownloads = new Set(startedDownloadKeys);
-  $: activeIncoming = transfers
-    .filter((transfer) => transfer.direction !== 'send' && (transfer.status === 'accepted' || transfer.status === 'uploading' || transfer.status === 'ready'))
+  $: activeIncoming = activeTransfers
+    .filter((transfer) => transfer.direction !== 'send')
     .sort((left, right) => (right.offer?.created_at_ms ?? 0) - (left.offer?.created_at_ms ?? 0));
-  $: inbox = pending.length ? null : (activeIncoming[0] ?? null);
-  // 模板表达式只订阅静态引用，函数体内的 transfers 不会被追踪，活跃节点先算成集合供导轨使用。
-  $: linkPeers = new Set(
-    transfers
-      .filter((transfer) => isActiveTransferStatus(transfer.status) && !!transfer.offer)
-      .flatMap((transfer) => [transfer.offer?.source_node_id, transfer.offer?.target_node_id])
-      .filter((id): id is string => !!id),
-  );
+  $: inbox = pending.length ? pending.slice(0, 2) : activeIncoming.slice(0, 1);
+  $: linkPeers = new Set(active.flatMap(({ offer }) => offer ? [offer.source_node_id, offer.target_node_id] : []));
   $: recentDownloads = mode === 'web' ? transfers.filter((transfer) =>
     transfer.status === 'delivered' && transfer.web?.retryable_download_item_ids?.length,
   ) : [];
@@ -145,19 +135,14 @@
     highlightTimer = window.setTimeout(clearHistoryHighlight, 2400);
   }
 
-  function transferTitle(transfer: PhoneTransfer): string {
-    if (transfer.direction === 'send') return '发送到 ' + (transfer.peer_name ?? '设备');
-    return '来自 ' + (transfer.offer?.source_name ?? '设备');
-  }
-
-  function transferState(transfer: PhoneTransfer, saving: boolean, started: Set<string>, directoryName?: string): string {
-    if (saving) return '正在保存';
-    if (transfer.status === 'ready' && transfer.web && directoryName === undefined) {
-      const inFlight = (transfer.offer?.items ?? []).some((item) => started.has(transferItemKey(transfer.transfer_id, item.item_id)));
-      if (inFlight) return '正在下载';
+  $: transferState = (transfer: PhoneTransfer): string => {
+    if (downloading.has(transfer.transfer_id)) return '正在保存';
+    if (transfer.status === 'ready' && transfer.web && receiveDirectoryName === undefined &&
+        transfer.offer?.items.some((item) => startedDownloads.has(transferItemKey(transfer.transfer_id, item.item_id)))) {
+      return '正在下载';
     }
-    return transferStatusText(transfer, mode === 'android' ? 'android' : 'web');
-  }
+    return transferStatusText(transfer, mode);
+  };
 </script>
 
 {#snippet activeActions(transfer: PhoneTransfer, compact: boolean)}
@@ -180,10 +165,29 @@
     {/if}
   {/if}
   {#if saving || transfer.status === 'accepted' || transfer.status === 'uploading' || (mode === 'web' && transfer.status === 'ready')}
-    <button type="button" class="btn btn-ghost btn-sm" on:click={() => onCancelTransfer(transfer)}>
+    <button type="button" class="btn btn-ghost btn-sm" on:click={() => onTransferAction(transfer, 'cancel')}>
       {saving ? '停止保存' : mode === 'android' ? '取消接收' : '取消'}
     </button>
   {/if}
+{/snippet}
+
+{#snippet transferCard(transfer: PhoneTransfer, recent: boolean)}
+  <article class="transfer-card">
+    <span class="transfer-icon" aria-hidden="true"><Icon name={!recent && transfer.direction === 'send' ? 'arrow-up' : 'arrow-down'} size={14} /></span>
+    <div class="transfer-copy">
+      <strong>{transfer.direction === 'send' ? '发送到 ' + (transfer.peer_name ?? '设备') : '来自 ' + (transfer.offer?.source_name ?? '设备')}</strong>
+      {#if recent}
+        <span>{transferState(transfer)}</span>
+      {:else}
+        {@const label = transferItemsLabel(transfer)}
+        <span title={label}>{label}</span>
+      {/if}
+    </div>
+    {#if !recent}
+      <TransferProgressBar ratio={transferRatio(transfer)} label="传输进度" status={transferState(transfer)} />
+    {/if}
+    <div class="transfer-actions">{@render activeActions(transfer, true)}</div>
+  </article>
 {/snippet}
 
 <header class="phone-header" hidden={terminalVisible}>
@@ -210,49 +214,45 @@
   <TerminalWorkspace mobile {peers} bind:this={terminalWorkspace} bind:visible={terminalVisible} bind:count={terminalCount} />
 {/if}
 <main class="phone-main" hidden={terminalVisible}>
-  {#if pending.length || inbox}
+  {#if inbox.length}
+    {@const incoming = inbox[0]}
     <section class="phone-card phone-inbox" aria-label={pending.length ? '待接收文件' : '正在接收文件'}>
       <div class="inbox-head">
         <span class="inbox-icon" aria-hidden="true"><Icon name="arrow-down" size={16} /></span>
-        {#if pending.length}
-          <div class="inbox-title">
+        <div class="inbox-title">
+          {#if pending.length}
             <strong aria-live="polite">{pending.length} 个待接收文件</strong>
             <span class="muted">{pendingItems} 项 · {formatSize(pendingBytes)}</span>
-          </div>
-        {:else if inbox}
-          <div class="inbox-title">
-            <strong aria-live="polite">来自 {inbox.offer?.source_name ?? '电脑'}</strong>
-            <span class="muted">{transferItemsLabel(inbox)} · {transferState(inbox, downloading.has(inbox.transfer_id), startedDownloads, receiveDirectoryName)}</span>
-          </div>
-        {/if}
+          {:else}
+            {@const label = transferItemsLabel(incoming)}
+            <strong aria-live="polite">来自 {incoming.offer?.source_name ?? '电脑'}</strong>
+            <span class="muted" title={label}>{label} · {transferState(incoming)}</span>
+          {/if}
+        </div>
       </div>
-      {#each shownPending as transfer (transfer.transfer_id)}
+      {#each inbox as transfer (transfer.transfer_id)}
+        {@const waiting = transfer.status === 'waiting'}
         <article class="inbox-item">
-          <div class="inbox-copy">
-            <strong title={transfer.offer?.source_name}>{transfer.offer?.source_name ?? '电脑'} 想发送文件</strong>
-            <span title={transferItemsLabel(transfer)}>{transferItemsLabel(transfer)}</span>
-          </div>
+          {#if waiting}
+            {@const label = transferItemsLabel(transfer)}
+            <div class="inbox-copy">
+              <strong title={transfer.offer?.source_name}>{transfer.offer?.source_name ?? '电脑'} 想发送文件</strong>
+              <span title={label}>{label}</span>
+            </div>
+          {/if}
           <div class="inbox-actions">
-            <button type="button" class="btn btn-primary" disabled={actionBusyId === transfer.transfer_id} on:click={() => onAcceptTransfer(transfer)}>
-              {actionBusyId === transfer.transfer_id ? '处理中…' : acceptLabel}
-            </button>
-            <button type="button" class="btn" disabled={actionBusyId === transfer.transfer_id} on:click={() => onRejectTransfer(transfer)}>拒绝</button>
+            {#if waiting}
+              {@const busy = actionBusyId === transfer.transfer_id}
+              <button type="button" class="btn btn-primary" disabled={busy} on:click={() => onTransferAction(transfer, 'accept')}>{busy ? '处理中…' : acceptLabel}</button>
+              <button type="button" class="btn" disabled={busy} on:click={() => onTransferAction(transfer, 'reject')}>拒绝</button>
+            {:else}
+              {@render activeActions(transfer, false)}
+            {/if}
           </div>
         </article>
       {/each}
-      {#if hiddenPending > 0}
-        <p class="inbox-more muted">还有 {hiddenPending} 个待确认，处理完前面的会依次显示。</p>
-      {/if}
-      {#if !pending.length && inbox}
-        <article class="inbox-item">
-          <div class="inbox-copy">
-            <strong>{inbox.offer?.source_name ?? '电脑'} 发来的文件</strong>
-            <span title={transferItemsLabel(inbox)}>{transferItemsLabel(inbox)}</span>
-          </div>
-          <div class="inbox-actions">
-            {@render activeActions(inbox, false)}
-          </div>
-        </article>
+      {#if pending.length > inbox.length}
+        <p class="inbox-more muted">还有 {pending.length - inbox.length} 个待确认，处理完前面的会依次显示。</p>
       {/if}
     </section>
   {/if}
@@ -286,19 +286,7 @@
           <TransferPrepareRow {prepare} mobile onCancel={onCancelPrepare} />
         {/each}
         {#each activeTransfers as transfer (transfer.transfer_id)}
-          <article class="transfer-card">
-            <span class="transfer-icon" aria-hidden="true">
-              <Icon name={transfer.direction === 'send' ? 'arrow-up' : 'arrow-down'} size={14} />
-            </span>
-            <div class="transfer-copy">
-              <strong>{transferTitle(transfer)}</strong>
-              <span title={transferItemsLabel(transfer)}>{transferItemsLabel(transfer)}</span>
-            </div>
-            <TransferProgressBar ratio={transferRatio(transfer)} label="传输进度" status={transferState(transfer, downloading.has(transfer.transfer_id), startedDownloads, receiveDirectoryName)} />
-            <div class="transfer-actions">
-              {@render activeActions(transfer, true)}
-            </div>
-          </article>
+          {@render transferCard(transfer, false)}
         {/each}
         {#if !prepares.length && !activeTransfers.length}
           <div class="empty">还没有传输任务。</div>
@@ -308,16 +296,7 @@
         <div class="phone-card-head phone-subhead"><h3>最近下载</h3></div>
         <div class="phone-list">
           {#each recentDownloads as transfer (transfer.transfer_id)}
-            <article class="transfer-card">
-              <span class="transfer-icon" aria-hidden="true"><Icon name="arrow-down" size={14} /></span>
-              <div class="transfer-copy">
-                <strong>{transferTitle(transfer)}</strong>
-                <span>{transferState(transfer, downloading.has(transfer.transfer_id), startedDownloads)}</span>
-              </div>
-              <div class="transfer-actions">
-                {@render activeActions(transfer, true)}
-              </div>
-            </article>
+            {@render transferCard(transfer, true)}
           {/each}
         </div>
       {/if}
@@ -358,8 +337,8 @@
             transferring={linkPeers.has(peer.node_id)}
             expanded={expandedPeerId === peer.node_id}
             onToggle={() => (expandedPeerId = expandedPeerId === peer.node_id ? null : peer.node_id)}
-            onSend={() => onSendFile(peer)}
-            onSendFolder={mode === 'web' ? () => onSendFolder(peer) : null}
+            onSend={() => onSend(peer)}
+            onSendFolder={mode === 'web' ? () => onSend(peer, true) : null}
             onTerminal={mode === 'android' && canOpenTerminal(peer)
               ? () => terminalWorkspace.openSession({ peerId: peer.node_id, name: peer.node_name }) : null}
           />
@@ -394,7 +373,6 @@
     <p class="hint">不会自动监听或回写系统剪贴板</p>
   </section>
 
-
   <section class="phone-card phone-meta">
     <div class="phone-card-head">
       <h2>{mode === 'android' ? '本机网络' : '连接信息'}</h2>
@@ -410,19 +388,6 @@
           <strong>↓ {formatRate(metrics?.network_down_bytes_per_sec)}</strong>
         </div>
       </div>
-    {:else}
-      <p class="phone-copy">
-        {canChooseDirectory
-          ? '默认下载到浏览器的下载目录。可提前选择接收目录，文件将直接写入该目录。'
-          : '浏览器会逐项下载到默认位置，可在最近下载中重试。使用 HTTP 时请连接受信任网络。'}
-      </p>
-      {#if canChooseDirectory}
-        <div class="phone-actions">
-          <button type="button" class="btn" on:click={onChooseDirectory}>{receiveDirectoryName === undefined ? '选择接收目录' : '更换接收目录' + (receiveDirectoryName ? '：' + receiveDirectoryName : '')}</button>
-        </div>
-      {/if}
-    {/if}
-    {#if mode === 'android'}
       <div class="meta-rows">
         <span class="muted">保存位置</span>
         <strong class="mono" title={receiveStorage?.directory ?? ''}>
@@ -434,6 +399,17 @@
           <button type="button" class="btn" on:click={onRequestReceiveStorage}>保存到手机下载目录</button>
         </div>
         <p class="hint">未授权「所有文件访问」时文件写在应用私有目录，文件管理器里不容易找到。</p>
+      {/if}
+    {:else}
+      <p class="phone-copy">
+        {canChooseDirectory
+          ? '默认下载到浏览器的下载目录。可提前选择接收目录，文件将直接写入该目录。'
+          : '浏览器会逐项下载到默认位置，可在最近下载中重试。使用 HTTP 时请连接受信任网络。'}
+      </p>
+      {#if canChooseDirectory}
+        <div class="phone-actions">
+          <button type="button" class="btn" on:click={onChooseDirectory}>{receiveDirectoryName === undefined ? '选择接收目录' : '更换接收目录' + (receiveDirectoryName ? '：' + receiveDirectoryName : '')}</button>
+        </div>
       {/if}
     {/if}
     <div class="meta-rows">

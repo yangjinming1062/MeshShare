@@ -5,7 +5,6 @@ export function canOpenTerminal(peer: PeerInfo): boolean {
 }
 
 export function terminalSessionId(): string {
-  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
   // 部分 WebView 的应用协议不提供 secure-context randomUUID。
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -33,11 +32,10 @@ export class TerminalSession {
   private transport: TerminalTransport;
   private render: (data: Uint8Array, rendered: () => void) => void;
   private changed: (state: TerminalState, detail: string) => void;
-  private state: TerminalState = 'connecting';
-  private closed = false;
+  private state: TerminalState | 'disposed' = 'connecting';
   private queued = 0;
   private writes: Promise<void> = Promise.resolve();
-  private size: { cols: number; rows: number } | null = null;
+  private size: [cols: number, rows: number] | null = null;
   private resizing = false;
 
   constructor(
@@ -53,20 +51,21 @@ export class TerminalSession {
   async start(cols: number, rows: number) {
     try {
       await this.transport.open(cols, rows, (event) => {
-        if (this.closed || this.state === 'ended') return;
+        if (this.finished) return;
         if (event.type === 'exit') {
           this.end(event.reason);
         } else {
           // 首帧可能先于 open 的 IPC 回复到达，TUI 此时已能发送终端查询。
           this.ready();
           this.render(Uint8Array.from(event.data), () => {
-            if (!this.closed && this.state !== 'ended') {
+            if (!this.finished) {
               void this.transport.ack(event.sequence).catch((error) => this.fail(error));
             }
           });
         }
       });
-      if (this.closed) {
+      // 关闭 IPC 可能先于打开请求到达。收到打开回执后再确认一次关闭。
+      if (this.state === 'disposed') {
         await this.transport.close();
       } else {
         this.ready();
@@ -84,7 +83,7 @@ export class TerminalSession {
   }
 
   write(data: Uint8Array) {
-    if (this.closed || this.state !== 'connected') return;
+    if (this.state !== 'connected') return;
     if (this.queued + data.length > 1024 * 1024) {
       this.changed('connected', '这次输入过大，请分段粘贴。');
       return;
@@ -92,25 +91,25 @@ export class TerminalSession {
     this.queued += data.length;
     this.writes = this.writes.then(async () => {
       for (let offset = 0; offset < data.length; offset += 8192) {
-        if (this.closed || this.state !== 'connected') return;
+        if (this.state !== 'connected') return;
         await this.transport.write(data.subarray(offset, offset + 8192));
       }
     }).catch((error) => this.fail(error)).finally(() => { this.queued -= data.length; });
   }
 
   resize(cols: number, rows: number) {
-    this.size = { cols, rows };
+    this.size = [cols, rows];
     void this.applySize();
   }
 
   private async applySize() {
-    if (this.resizing || this.closed || this.state !== 'connected') return;
+    if (this.resizing || this.state !== 'connected') return;
     this.resizing = true;
     try {
-      while (this.size && !this.closed && this.state === 'connected') {
+      while (this.size && this.state === 'connected') {
         const size = this.size;
         this.size = null;
-        await this.transport.resize(size.cols, size.rows);
+        await this.transport.resize(...size);
       }
     } catch (error) {
       this.fail(error);
@@ -119,20 +118,23 @@ export class TerminalSession {
     }
   }
 
+  private get finished(): boolean {
+    return this.state === 'ended' || this.state === 'disposed';
+  }
+
   private end(detail: string) {
-    if (this.closed || this.state === 'ended') return;
     this.state = 'ended';
     this.changed('ended', detail);
   }
 
   private fail(error: unknown) {
-    if (this.closed || this.state === 'ended') return;
+    if (this.finished) return;
     this.end(error instanceof Error ? error.message : String(error));
     void this.transport.close().catch(() => {});
   }
 
   dispose() {
-    this.closed = true;
+    this.state = 'disposed';
     void this.transport.close().catch(() => {});
   }
 }

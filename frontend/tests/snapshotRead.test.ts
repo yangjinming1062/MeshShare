@@ -5,21 +5,17 @@ import { snapshotRead } from '../src/snapshotRead.ts';
 test('concurrent timers share one read and later events request one fresh snapshot', async () => {
   const finishes: Array<() => void> = [];
   const reader = snapshotRead(() => new Promise(resolve => finishes.push(resolve)));
-  const first = reader.refresh();
-  assert.equal(reader.refresh(), first);
+  const polling = [reader.refresh(), reader.refresh()];
   await Promise.resolve();
   assert.equal(finishes.length, 1);
-  const second = reader.refresh(true);
-  assert.notEqual(second, first);
-  assert.equal(reader.refresh(true), second);
-  assert.equal(reader.refresh(), first);
+  const invalidated = [reader.refresh(true), reader.refresh(true)];
+  polling.push(reader.refresh());
   finishes[0]();
-  await first;
+  await Promise.all(polling);
   assert.equal(finishes.length, 2);
-  assert.equal(reader.refresh(), second);
   const third = reader.refresh(true);
   finishes[1]();
-  await second;
+  await Promise.all(invalidated);
   assert.equal(finishes.length, 3);
   finishes[2]();
   await third;
@@ -30,16 +26,17 @@ test('switching owner drops the old queued read and keeps the new read in flight
   const reader = snapshotRead(() => new Promise(resolve => finishes.push(resolve)));
   const old = reader.refresh();
   await Promise.resolve();
-  reader.refresh(true);
+  const cancelled = reader.refresh(true);
   reader.reset();
   const current = reader.refresh();
   await Promise.resolve();
   finishes[0]();
-  await old;
-  assert.equal(reader.refresh(), current);
+  await Promise.all([old, cancelled]);
+  const polling = reader.refresh();
+  await Promise.resolve();
   assert.equal(finishes.length, 2);
   finishes[1]();
-  await current;
+  await Promise.all([current, polling]);
 });
 
 test('a queued invalidation still reads after a failed request', async () => {

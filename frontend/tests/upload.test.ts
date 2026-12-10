@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyBrowserUploadProgress, buildOffer, FAILED_UPLOAD_POLL_MS, uploadFileWithRetry, uploadItems } from '../src/upload.ts';
 import type { NodeInfo } from '../src/types.ts';
+import { serveHttp } from './http.ts';
 
 test('resume skips confirmed items and abort prevents another upload', async () => {
   const files = [new File(['a'], 'a'), new File(['b'], 'b')];
@@ -20,14 +21,18 @@ test('resume skips confirmed items and abort prevents another upload', async () 
 });
 
 test('binary uploads carry the intended HTTP hop and propagate a rejection', async t => {
-  let requests = 0;
-  t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
-    ++requests;
-    assert.equal(new Headers(options.headers).get('X-MeshShare-Target'), 'peer');
-    return Response.json({ error: 'wrong node' }, { status: 421 });
+  const requests: { target: string | string[] | undefined; bytes: Buffer }[] = [];
+  const base = await serveHttp(t, async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push({ target: request.headers['x-meshshare-target'], bytes: Buffer.concat(chunks) });
+    response.writeHead(403).end('{"error":"upload refused"}');
   });
-  await assert.rejects(uploadFileWithRetry('http://node.local/item', new File(['x'], 'x'), 'application/octet-stream', 'peer', new AbortController().signal), { status: 421 });
-  assert.equal(requests, 1);
+  const bytes = Buffer.from([0, 255]);
+  const file = new File([bytes], 'item.bin');
+  const upload = uploadFileWithRetry(`${base}/item`, file, 'application/octet-stream', 'peer', new AbortController().signal);
+  await assert.rejects(upload, { status: 403, message: 'upload refused' });
+  assert.deepEqual(requests, [{ target: 'peer', bytes }]);
 });
 
 test('a higher receiver retry generation renews the page sender budget and keeps confirmed files', () => {

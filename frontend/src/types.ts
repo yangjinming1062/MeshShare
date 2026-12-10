@@ -49,6 +49,8 @@ export type MobileSession = {
   created_at_ms: number;
 };
 
+export type SendRecipient = { peer: PeerInfo } | { mobile: MobileSession };
+
 export type MonitorTarget = { kind: 'home' } | { kind: 'peer' | 'web'; id: string };
 
 export type HardwarePercentages = readonly [

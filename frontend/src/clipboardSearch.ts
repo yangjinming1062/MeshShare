@@ -33,11 +33,6 @@ function scoreTokens(tokens: string[], text: string): number | null {
   return total;
 }
 
-export function fuzzyScore(query: string, text: string): number | null {
-  const normalized = normalize(query);
-  return normalized ? scoreTokens(normalized.split(' '), text) : 0;
-}
-
 /** 搜索覆盖列表已有的文字预览、来源设备与内容类型，不读取完整正文。 */
 function haystack(item: ClipboardHistoryItem): string {
   return [

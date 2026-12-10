@@ -10,7 +10,7 @@
   import { ApiError, NODE_PROTOCOL_VERSION, isTransportFailure, withPeerAddress, apiUrl, cancelOutgoingStaging, clearClipboardHistory, clearTransferHistory, completeMobileItem, createMobileSession, createMobileTransfer, sendManagedPathsToMobile, createOutgoingStaging, dismissMobileTransfer, dismissTransfer, getClipboard, isNewerClipboardSnapshot, getClipboardHistory, getClipboardHistoryDetail, getInfo, getMetrics, getMobileSessions, getMobileTransfers, getPeers, getSettings, getTransferHistory, getTransfers, initApi, mobileDownloadUrl, patchSettings, request, requestUpdateCheck, restartService, requestWithTimeout, outgoingPathsApi, restoreClipboardHistory, setApiTarget, startOutgoingStaging, websocketUrl, type ManagedRequestTarget, type RequestTarget } from './api';
   import { fetchAndSaveMobileFile, isSavedMobileFileCurrent, type MobileDirectoryHandle, type SavedMobileFile } from './mobileSave';
   import { clearResolvedFailure, mergeTransferProgress, reconcileTransfers } from './transferProgress';
-  import type { AndroidReceiveStorage, AddressInfo, ClipboardHistoryDetail, ClipboardHistoryItem, ClipboardHistoryMode, ClipboardHistorySettings, ClipboardSnapshot, ClipboardStatus, HardwareMetrics, MobileSession, MobileTransferView, MonitorCapabilities, MonitorTarget, NodeInfo, NodeSettings, PeerInfo, PhoneTransfer, ReceiveMode, ReceiveSettings, TransferFailure, TransferHistoryEntry, TransferItem, TransferOffer, TransferPrepare, TransferProgress, UpdateFrequency, UpdateStatus, WireMessage } from './types';
+  import type { AndroidReceiveStorage, AddressInfo, ClipboardHistoryDetail, ClipboardHistoryItem, ClipboardHistoryMode, ClipboardHistorySettings, ClipboardSnapshot, ClipboardStatus, HardwareMetrics, MobileSession, MobileTransferView, MonitorTarget, NodeInfo, NodeSettings, NodeSettingsPatch, PeerInfo, PhoneTransfer, ReceiveMode, ReceiveSettings, SendRecipient, TransferFailure, TransferHistoryEntry, TransferItem, TransferOffer, TransferPrepare, TransferProgress, UpdateFrequency, UpdateStatus, WireMessage } from './types';
   import { clipboardHistoryRetentionLabel, isActiveTransferStatus, transferHistoryForSessionView, transferHistoryLocation, transferItemKey, updateFrequencyLabel, webSessionLabel } from './format';
   import type TerminalWorkspace from './components/TerminalWorkspace.svelte';
   import { canOpenTerminal } from './terminal';
@@ -25,8 +25,6 @@
   const isPhone = isWeb || isAndroidApp;
   const desktopUi = isDesktopWindow ? import('./desktopUi') : null;
   const mobileUi = isPhone ? import('./components/MobileApp.svelte') : null;
-  // 原生界面可以把源文件交给本机节点，上传因此不再依赖页面存活。
-  const isNativeSender = isDesktopWindow || isAndroidApp;
   document.documentElement.dataset.shell = isPhone ? (isWeb ? 'web' : 'android') : 'desktop';
   let node: NodeInfo | null = null;
   let activeBaseUrl = '';
@@ -39,6 +37,7 @@
   let clipboardReadError = '';
   let clipboardRequest: AbortController | undefined;
   let historyRevision = '';
+  let clipboardHistoryGeneration = 0;
   let clipboardHistory: ClipboardHistoryItem[] = [];
   const defaultHistory: ClipboardHistorySettings = { mode: 'count', count: 50, days: 30 };
   let webHistorySettings = defaultHistory;
@@ -64,37 +63,26 @@
   let statusKind: 'ok' | 'warn' | 'error' = 'warn';
   let mobileAddresses: AddressInfo[] = [];
   let selectedAddress = '';
-  let mobileQr: { url: string; image: string } | null = null;
-  const UNKNOWN_MONITOR_CAPABILITIES: MonitorCapabilities = { backend: 'unknown', can_persist_position: false, can_click_through: false, can_keep_above: false };
   let settingsSnapshot: NodeSettings | null = null;
   const defaultReceive: ReceiveSettings = { mode: 'confirm' };
-  $: settingsReady = settingsSnapshot !== null;
-  $: syncEnabled = settingsSnapshot?.clipboard_sync_enabled ?? true;
-  $: autostartEnabled = settingsSnapshot?.autostart_enabled ?? true;
   $: receiveSettings = settingsSnapshot?.receive_settings ?? defaultReceive;
   $: clipboardHistorySettings = settingsSnapshot?.clipboard_history_settings ?? webHistorySettings;
   $: clipboardStatus = settingsSnapshot?.clipboard_status ?? loadingClipboard;
-  $: serviceControlError = settingsSnapshot?.service_control_error ?? '';
-  $: monitorLocked = settingsSnapshot?.monitor.locked ?? false;
-  $: monitorVisible = settingsSnapshot?.monitor.visible ?? true;
-  $: monitorCapabilities = settingsSnapshot?.monitor.capabilities ?? UNKNOWN_MONITOR_CAPABILITIES;
   let settingsRead: Promise<NodeSettings> | null = null;
   let settingsWrites = new Map<string, Promise<NodeSettings | void>>();
   let remoteFileAccess = false;
   let remoteFileAccessBusy = false;
-  let browseOpen = false;
-  let browseMode: 'send' | 'directory' | 'view' = 'send';
-  let browseStartPath = '';
-  type BrowseRecipient = { peer: PeerInfo } | { mobile: MobileSession };
-  let browseRecipient: BrowseRecipient | null = null;
-  let browseTransfer: TransferProgress | null = null;
-  let browseReceiveSettings: { scope: SettingsScope; mode?: ReceiveMode } | null = null;
+  type RemoteBrowse =
+    | { kind: 'send'; recipient: SendRecipient }
+    | { kind: 'view'; path: string }
+    | { kind: 'directory'; path: string; transfer: TransferProgress }
+    | { kind: 'settings'; path: string; scope: SettingsScope; mode?: ReceiveMode };
+  let browse: RemoteBrowse | null = null;
+  $: browseSettings = browse?.kind === 'settings' ? browse.scope : null;
   let ws: WebSocket | null = null;
   let fileInput: HTMLInputElement;
   let folderInput: HTMLInputElement;
-  let selectedPeer: PeerInfo | null = null;
-  let selectedMobileSession: MobileSession | null = null;
-  let dragPeer = '';
+  let inputRecipient: SendRecipient | null = null;
   let notice = '';
   let noticeDeadline = 0;
   let noticeTimer = 0;
@@ -148,7 +136,6 @@
   let clipboardHistoryOpen = false;
   let historyDetailLoading = false;
   let historyDetailToken = 0;
-  let metricsPeerOpen = false;
   let clearHistoryOpen = false;
   // window.prompt 在部分桌面 WebView（macOS）上不可用，统一走内联输入对话框。
   let pathPrompt: { title: string; initial: string; settings: boolean; resolve: (value: string | null) => void } | null = null;
@@ -165,18 +152,19 @@
   }
   type TransferRoute = { target: string; peer: PeerInfo };
   type UploadFiles = { files: File[]; offer: TransferOffer; completedItemIds: Set<string>; attempts: number; controller?: AbortController };
-  type PendingUpload = TransferRoute & UploadFiles & BrowserUploadRetry;
+  type PendingUpload = TransferRoute & UploadFiles & BrowserUploadRetry & { polling?: boolean };
   type MobileUpload = UploadFiles & { sessionId: string; readonly base: string; failure?: TransferFailure };
   const pendingUploads = new Map<string, PendingUpload>();
   let remoteMode = false;
-  const watching = new Set<string>();
   const pendingMobileUploads = new Map<string, MobileUpload>();
   let localMobileRead: Promise<MobileTransferView[]> | undefined;
   // 用户取消时通知任务所属节点；离开界面只停止页面的准备工作。
   const prepareTasks = new Map<string, { controller: AbortController; cancel: (id: string) => Promise<unknown> }>();
-  let mobileDownloads = new Map<string, AbortController>();
-  const mobileDownloadPaused = new Set<string>();
-  const pendingMobileCompletions = new Map<string, Map<string, SavedMobileFile>>();
+  type MobileSave = { files: Map<string, SavedMobileFile>; paused?: boolean; controller?: AbortController };
+  let mobileSaves = new Map<string, MobileSave>();
+  type MobilePickerWindow = Window & { showDirectoryPicker?: (options: { mode: 'readwrite' }) => Promise<MobileDirectoryHandle> };
+  const mobileDirectoryPicker = isWeb && window.isSecureContext && navigator.locks
+    ? (window as MobilePickerWindow).showDirectoryPicker?.bind(window) : undefined;
   let mobileBrowserDownloadStarted = new Set<string>();
   const MAX_UPLOAD_ATTEMPTS = 6;
   const MOBILE_SESSION_KEY = 'meshshare-mobile-session';
@@ -184,6 +172,7 @@
   const WS_RECONNECT_BASE_MS = 1500;
   const WS_RECONNECT_MAX_MS = 30000;
   const NATIVE_TRANSFER_RESYNC_MS = 15_000;
+  const NATIVE_ACCEPT_TIMEOUT_MS = 30_000;
   let mobileReceiveDirectory: MobileDirectoryHandle | null = null;
   let pageStopped = false;
   let wsReconnectTimer: number | undefined;
@@ -213,33 +202,22 @@
   $: mobileAddress = mobileAddresses.find((address) => address.url === selectedAddress);
   $: mobileUrl = mobileAddress ? mobileAddress.url : '';
   $: secureMobileUrl = node?.mobile_addresses.find((address) => address.address === mobileAddress?.address)?.url;
-  $: phoneTransfers = isWeb
-    ? [
-        ...transfers.map(asPhoneTransfer),
-        ...mobileTransfers.map((transfer): PhoneTransfer => ({
-          ...transfer.progress,
-          direction: 'receive',
-          web: transfer,
-        })),
-      ]
-    : transfers.map(asPhoneTransfer);
-  // 网页/手机页面是接收方：节点记录里的「发送到本会话」要按本会话视角显示。
-  function asPhoneTransfer(transfer: TransferProgress): PhoneTransfer {
-    const target = transfer.offer?.target_node_id;
-    return {
+  $: phoneTransfers = [
+    ...transfers.map((transfer): PhoneTransfer => ({
       ...transfer,
       peer_name: transfer.direction === 'send'
-        ? (target === node?.node_id ? node?.node_name : peers.find((peer) => peer.node_id === target)?.node_name)
-        : undefined,
-    };
-  }
+        ? mobileTargets.find((peer) => peer.node_id === transfer.offer?.target_node_id)?.node_name : undefined,
+    })),
+    // 网页从接收方的视角展示节点发送到本会话的任务。
+    ...(isWeb ? mobileTransfers.map((web): PhoneTransfer => ({ ...web.progress, direction: 'receive', web })) : []),
+  ];
 
   $: phoneTransferHistory = isWeb
     ? transferHistory.map((entry) => transferHistoryForSessionView(entry, node?.node_id ?? entry.peer_node_id, node?.node_name ?? '接入节点'))
     : transferHistory;
   $: remoteMode = !!remoteTarget;
   $: headless = remoteMode && !!(node ?? remoteTarget)?.capabilities.includes(HEADLESS_CAPABILITY);
-  $: settingsDisabled = !settingsReady || !node || settingsWrites.has(node.node_id);
+  $: settingsDisabled = !settingsSnapshot || !node || settingsWrites.has(node.node_id);
   $: dialogNode = remoteSettings ? remoteSettings.node : node;
   $: dialogSnapshot = remoteSettings ? remoteSettings.snapshot : settingsSnapshot;
   $: dialogSettingsDisabled = !dialogSnapshot || !dialogNode || settingsWrites.has(dialogNode.node_id);
@@ -251,7 +229,6 @@
   };
   // 远程管理页的发送由目标机器选文件，需要目标节点声明对应的管理能力。
   $: managedFilesSupported = remoteMode && !!node?.capabilities.includes(REMOTE_FILES_CAPABILITY);
-  $: if (isDesktopWindow && mobileAccessOpen && mobileQr?.url !== mobileUrl) void refreshQr(mobileUrl);
   $: mobileTargets = node ? [{
     node_id: node.node_id,
     node_name: node.node_name,
@@ -355,15 +332,18 @@
     clearTransferHistoryOpen = true;
   }
 
-  /** 打开历史条目的所在目录并定位条目；Android 由系统文件管理器尽力打开。 */
   async function openHistoryLocation(entry: TransferHistoryEntry): Promise<void> {
-    if (remoteTarget || !transferHistory.includes(entry)) return;
-    const generation = targetGeneration;
+    if (!transferHistory.includes(entry)) return;
     const location = transferHistoryLocation(entry);
     if (!location) {
-      showTransientNotice('该记录没有可用的本地路径', 3600);
+      showTransientNotice('该记录没有可用的路径', 3600);
       return;
     }
+    if (remoteTarget) {
+      browse = { kind: 'view', path: location.directory };
+      return;
+    }
+    const generation = targetGeneration;
     try {
       if (isAndroidApp) {
         await invoke('android_reveal_path', { path: location.directory });
@@ -376,21 +356,6 @@
         showTransientNotice(typeof message === 'string' && message ? message : '无法打开所在目录', 6000);
       }
     }
-  }
-
-  /** 远程管理页的路径在目标机器上，打开目标的文件浏览视图查看位置。 */
-  function viewHistoryLocation(entry: TransferHistoryEntry): void {
-    if (!remoteTarget || !transferHistory.includes(entry)) return;
-    const location = transferHistoryLocation(entry);
-    if (!location) {
-      showTransientNotice('该记录没有可用的路径', 3600);
-      return;
-    }
-    browseRecipient = null;
-    browseTransfer = null;
-    browseMode = 'view';
-    browseStartPath = location.directory;
-    browseOpen = true;
   }
 
   async function dismissFailure(failure: TransferFailure) {
@@ -532,12 +497,7 @@
       for (const { controller } of prepareTasks.values()) controller.abort();
       for (const pending of [...pendingUploads.values(), ...pendingMobileUploads.values()]) pending.controller?.abort();
       resetMobileDownloads();
-      if (wsReconnectTimer) window.clearTimeout(wsReconnectTimer);
-      wsReconnectTimer = undefined;
-      if (wsPingTimer) window.clearInterval(wsPingTimer);
-      wsPingTimer = undefined;
-      ws?.close();
-      ws = null;
+      disconnectTargetSocket();
       for (const unlisten of eventUnlisteners) unlisten();
     };
   });
@@ -605,7 +565,6 @@
     metrics = nextMetrics;
     if (selectedMetricsPeer) {
       selectedMetricsPeer = peers.find((peer) => peer.node_id === selectedMetricsPeer?.node_id) ?? null;
-      if (!selectedMetricsPeer) metricsPeerOpen = false;
     }
     mobileAddresses = nextNode.addresses.filter((address) => !address.address.startsWith('127.'));
     if (!mobileAddresses.some((address) => address.url === selectedAddress)) {
@@ -678,15 +637,13 @@
     if (isWeb) {
       const receiving = new Set(views.filter(({ progress }) => progress.status === 'ready' || progress.status === 'delivered')
         .map(({ progress }) => progress.transfer_id));
-      for (const id of mobileDownloadPaused) if (!receiving.has(id)) mobileDownloadPaused.delete(id);
-      for (const id of pendingMobileCompletions.keys()) if (!receiving.has(id)) pendingMobileCompletions.delete(id);
+      for (const [id, save] of mobileSaves) if (!save.controller && !receiving.has(id)) mobileSaves.delete(id);
       for (const view of views) {
         observeFailure({ ...view.progress, direction: 'receive' });
         if (mobileReceiveDirectory) {
-          if (view.progress.status === 'ready' && !mobileDownloadPaused.has(view.progress.transfer_id)) void downloadMobileTransfer(view);
+          if (view.progress.status === 'ready' && !mobileSaves.get(view.progress.transfer_id)?.paused) void downloadMobileTransfer(view);
         } else {
           autoStartMobileDownloads(view);
-          pruneMobileDownloadKeys(view);
         }
       }
     } else if (!remoteTarget) {
@@ -733,12 +690,8 @@
     if (peer) void connectRemoteSettings(peer);
   }
 
-  function openPeerSettings(peer: PeerInfo, trigger: HTMLButtonElement) {
-    if (!remoteMode && canOpenRemoteSettings(peer, localNodeId)) openSettings(trigger, peer);
-  }
-
   function closeSettingsChildren() {
-    if (browseReceiveSettings) closeBrowse();
+    if (browse?.kind === 'settings') closeBrowse();
     if (pathPrompt?.settings) resolvePathPrompt(null);
   }
 
@@ -842,7 +795,7 @@
   /** 同一节点串行写入，旧上下文的结果不更新当前界面。 */
   async function saveSettings(
     scope: SettingsScope | null,
-    change: (target: RequestTarget) => Promise<NodeSettings | void>,
+    change: NodeSettingsPatch | ((target: RequestTarget) => Promise<NodeSettings | void>),
     success: string | ((settings: NodeSettings) => string),
     failure: string,
   ): Promise<boolean> {
@@ -854,7 +807,7 @@
     if (ownsOverview()) settingsRead = null;
     if (explicit) remoteSettingsRead = null;
     if (scope.dialog) settingsFeedback = null;
-    const write = Promise.resolve().then(() => change(target));
+    const write = Promise.resolve().then(() => typeof change === 'function' ? change(target) : patchSettings(change, target));
     settingsWrites = new Map(settingsWrites).set(nodeId, write);
     let failed = false;
     try {
@@ -903,18 +856,10 @@
 
   function connectWebSocket() {
     if (pageStopped || !activeBaseUrl) return;
-    if (wsReconnectTimer) {
-      window.clearTimeout(wsReconnectTimer);
-      wsReconnectTimer = undefined;
-    }
-    if (wsPingTimer) {
-      window.clearInterval(wsPingTimer);
-      wsPingTimer = undefined;
-    }
+    disconnectTargetSocket();
     const expectedId = remoteTarget?.node_id;
     let identified = false;
     const socket = new WebSocket(websocketUrl());
-    ws?.close();
     ws = socket;
     const sendPing = () => {
       if (socket === ws && socket.readyState === WebSocket.OPEN) {
@@ -924,18 +869,10 @@
     socket.onclose = () => {
       if (socket !== ws || pageStopped) return;
       ws = null;
-      if (wsPingTimer) window.clearInterval(wsPingTimer);
-      wsPingTimer = undefined;
+      disconnectTargetSocket();
       status = '连接暂时中断，正在恢复…';
       statusKind = 'warn';
       scheduleWebSocketReconnect();
-    };
-    socket.onerror = () => {
-      if (socket !== ws || pageStopped) return;
-      // onerror is followed by onclose in browsers. Keep one user-facing
-      // recovery state instead of starting another connection here.
-      status = '同步连接暂时不可用，正在恢复…';
-      statusKind = 'warn';
     };
     socket.onmessage = (event) => {
       if (socket !== ws) return;
@@ -1024,7 +961,7 @@
     }
   }
 
-  async function readTransferDetails(id: string) {
+  async function readTransferDetails(id: string): Promise<TransferProgress | undefined> {
     if (transferDetails.has(id)) return;
     const generation = targetGeneration;
     transferDetails.set(id, generation);
@@ -1032,7 +969,7 @@
       const progress = await requestWithTimeout<TransferProgress>(
         `/api/v1/transfers/${encodeURIComponent(id)}/status`, {}, activeBaseUrl,
       );
-      if (!pageStopped && generation === targetGeneration) recordProgress(progress);
+      if (!pageStopped && generation === targetGeneration) return recordProgress(progress);
     } catch (error) {
       // 快照刷新会补齐短暂丢失的清单；已移除的任务无需再读。
       if (!(error instanceof ApiError && error.status === 404) && generation === targetGeneration) {
@@ -1047,18 +984,6 @@
   function openMobileAccess() {
     mobileAccessKnownSessions = new Set(mobileSessions.map((session) => session.session_id));
     mobileAccessOpen = true;
-  }
-
-  async function refreshQr(url: string): Promise<void> {
-    if (!url) return;
-    try {
-      const { default: QRCode } = await import('qrcode');
-      const image = await QRCode.toDataURL(url, { width: 192, margin: 1, color: { dark: '#111827', light: '#ffffff' } });
-      if (url === mobileUrl) mobileQr = { url, image };
-    } catch (error) {
-      console.error('生成浏览器访问二维码失败', error);
-      if (url === mobileUrl) mobileQr = { url, image: '' };
-    }
   }
 
   async function getMobileTransfersWithRecovery(): Promise<MobileTransferView[]> {
@@ -1077,25 +1002,25 @@
     }
   }
 
-  async function toggleSync(dialog = false) {
+  function toggleSync(dialog = false) {
     const scope = settingsScope(dialog);
     if (!scope) return;
     const remoteNode = dialog && remoteSettings ? remoteSettings.node : remoteMode ? node : null;
     const feature = remoteNode?.capabilities.includes(HEADLESS_CAPABILITY) ? '剪贴板发布' : '剪贴板自动同步';
-    await saveSettings(
+    return saveSettings(
       scope,
-      (target) => patchSettings({ clipboard_sync_enabled: !scope.snapshot.clipboard_sync_enabled }, target),
+      { clipboard_sync_enabled: !scope.snapshot.clipboard_sync_enabled },
       (settings) => settings.clipboard_sync_enabled ? `${feature}已恢复` : `${feature}已暂停`,
       '无法更新剪贴板同步设置',
     );
   }
 
-  async function toggleAutostart(dialog = false) {
+  function toggleAutostart(dialog = false) {
     const scope = settingsScope(dialog);
     if (!scope || scope.snapshot.service_control_error) return;
-    await saveSettings(
+    return saveSettings(
       scope,
-      (target) => patchSettings({ autostart_enabled: !scope.snapshot.autostart_enabled }, target),
+      { autostart_enabled: !scope.snapshot.autostart_enabled },
       (settings) => settings.autostart_enabled ? '开机自启动已开启' : '开机自启动已关闭',
       '无法更新开机自启动设置',
     );
@@ -1109,12 +1034,12 @@
     }
   }
 
-  async function setUpdateFrequency(next: UpdateFrequency) {
+  function setUpdateFrequency(next: UpdateFrequency) {
     const scope = settingsScope(true);
     if (!scope || next === scope.snapshot.update_frequency) return;
-    await saveSettings(
+    return saveSettings(
       scope,
-      (target) => patchSettings({ update_frequency: next }, target),
+      { update_frequency: next },
       next === 'disabled' ? '自动更新已关闭' : `自动更新已设为${updateFrequencyLabel(next)}`,
       '无法更新自动更新设置',
     );
@@ -1135,10 +1060,7 @@
     if (!scope || !scope.isCurrent() || settingsWrites.has(scope.nodeId)) return;
     if (typeof scope.target !== 'string') {
       if (remoteSettings?.node?.capabilities.includes(REMOTE_FILES_CAPABILITY)) {
-        browseMode = 'directory';
-        browseStartPath = scope.snapshot.receive_settings.default_path ?? '';
-        browseReceiveSettings = { scope, mode };
-        browseOpen = true;
+        browse = { kind: 'settings', path: scope.snapshot.receive_settings.default_path ?? '', scope, mode };
       } else {
         await enterSettingsDirectory(scope, mode);
       }
@@ -1160,10 +1082,10 @@
     if (path) await saveReceiveSettings(scope, mode, path);
   }
 
-  async function saveReceiveSettings(scope: SettingsScope, mode: ReceiveMode | undefined, defaultPath?: string | null) {
-    await saveSettings(
+  function saveReceiveSettings(scope: SettingsScope, mode?: ReceiveMode, defaultPath?: string) {
+    return saveSettings(
       scope,
-      (target) => patchSettings({ receive_settings: { mode, default_path: defaultPath } }, target),
+      { receive_settings: { mode, default_path: defaultPath } },
       ({ receive_settings: saved }) => mode === undefined || (saved.default_path && saved.default_path !== scope.snapshot.receive_settings.default_path)
         ? '默认接收目录已保存'
         : saved.mode === 'auto' ? '已启用自动接收' : '已设为每次确认',
@@ -1171,23 +1093,16 @@
     );
   }
 
-  async function setClipboardHistoryMode(mode: ClipboardHistoryMode) {
+  async function setClipboardHistoryRetention(next: ClipboardHistoryMode | number) {
     const scope = settingsScope(true);
-    if (!scope || mode === scope.snapshot.clipboard_history_settings.mode) return;
+    if (!scope) return;
     const retention = scope.snapshot.clipboard_history_settings;
-    await saveClipboardHistorySettings(scope, mode, mode === 'count' ? retention.count : retention.days);
-  }
-
-  async function setClipboardHistoryValue(value: number) {
-    const scope = settingsScope(true);
-    if (!scope || !Number.isFinite(value)) return;
-    await saveClipboardHistorySettings(scope, scope.snapshot.clipboard_history_settings.mode, value);
-  }
-
-  async function saveClipboardHistorySettings(scope: SettingsScope, mode: ClipboardHistoryMode, value: number) {
+    const mode = typeof next === 'number' ? retention.mode : next;
+    const value = typeof next === 'number' ? next : retention[mode];
+    if (!Number.isFinite(value) || (mode === retention.mode && value === retention[mode])) return;
     const saved = await saveSettings(
       scope,
-      (base) => patchSettings({ clipboard_history_settings: { mode, value } }, base),
+      { clipboard_history_settings: { mode, value } },
       ({ clipboard_history_settings: settings }) => settings.mode === 'count'
         ? `已保留最近 ${settings.count} 条剪贴板内容`
         : `已保留最近 ${settings.days} 天剪贴板内容`,
@@ -1210,6 +1125,7 @@
 
   async function readSharedClipboard() {
     const generation = targetGeneration;
+    const historyGeneration = clipboardHistoryGeneration;
     const target = activeBaseUrl;
     const knownSnapshot = clipboard;
     const controller = new AbortController();
@@ -1228,7 +1144,7 @@
       clipboard = snapshot;
     }
     if (document.activeElement?.id !== 'clipboard-editor') syncClipboardDraft();
-    if (!response) return;
+    if (!response || historyGeneration !== clipboardHistoryGeneration) return;
     historyRevision = response.revision;
     if (isWeb) webHistorySettings = response.settings;
     clipboardHistory = response.items;
@@ -1239,32 +1155,9 @@
     }
   }
 
-  async function checkForUpdates() {
-    await saveSettings(settingsScope(true), requestUpdateCheck, '已发起更新检查', '无法检查更新');
-  }
-
-  function selectMetricsPeer(peer: PeerInfo) {
-    selectedMetricsPeer = peer;
-    metricsPeerOpen = true;
-  }
-
   function closeClipboardHistoryBrowser() {
     clipboardHistoryOpen = false;
-    historyDetailToken += 1;
-    historyDetailLoading = false;
-    selectedClipboardHistory = null;
-  }
-
-  function requestClearHistory() {
-    clearHistoryOpen = true;
-  }
-
-  function cancelClearHistory() {
-    clearHistoryOpen = false;
-  }
-
-  function confirmClearHistory() {
-    void clearClipboardHistoryItems();
+    void selectClipboardHistory(null);
   }
 
   async function confirmClearTransferHistory(): Promise<void> {
@@ -1304,42 +1197,47 @@
     );
   }
 
-  async function toggleMonitorVisibility(dialog = false) {
+  function toggleMonitorVisibility(dialog = false) {
     const scope = settingsScope(dialog);
     if (!scope) return;
-    await saveSettings(
+    return saveSettings(
       scope,
-      (target) => patchSettings({ monitor: { visible: !scope.snapshot.monitor.visible } }, target),
+      { monitor: { visible: !scope.snapshot.monitor.visible } },
       (settings) => settings.monitor.visible ? '悬浮监控条已显示' : '悬浮监控条已隐藏',
       '无法更新悬浮监控条可见性',
     );
   }
 
-  async function publishClipboard() {
+  async function writeSharedClipboard(eventId?: string) {
     const draft = clipboardDraft;
-    if (!node || !draft.trim()) return;
+    if (eventId ? clipboardHistoryBusy : !node || !draft.trim()) return;
+    if (eventId) clipboardHistoryBusy = true;
     const generation = targetGeneration;
+    const current = () => generation === targetGeneration && !pageStopped;
     const draftRevision = clipboardDraftRevision;
     const knownSnapshot = clipboard;
     try {
-      const published = await request<ClipboardSnapshot>('/api/v1/clipboard', {
-        method: 'POST',
-        body: JSON.stringify({ text: draft, source_name: node.node_name }),
-      });
-      if (generation !== targetGeneration || pageStopped) return;
-      if (clipboard === knownSnapshot || isNewerClipboardSnapshot(published, clipboard)) {
-        clipboard = published;
-      } else {
-        // 发布期间缓存已经更新，向节点补读一次以确定最新事件。
-        void clipboardRead.refresh(true).catch(() => {});
-      }
+      const snapshot = eventId ? await restoreClipboardHistory(eventId) : await request<ClipboardSnapshot>(
+        '/api/v1/clipboard', { method: 'POST', body: JSON.stringify({ text: draft, source_name: node?.node_name }) },
+      );
+      if (!current()) return;
+      const newer = clipboard === knownSnapshot || isNewerClipboardSnapshot(snapshot, clipboard);
+      if (newer) clipboard = snapshot;
       if (clipboardDraftRevision === draftRevision) {
         clipboardDraftEdited = false;
-        if (document.activeElement?.id !== 'clipboard-editor') syncClipboardDraft();
+        if (eventId || document.activeElement?.id !== 'clipboard-editor') syncClipboardDraft();
       }
-      showTransientNotice('已同步到在线设备');
+      if (eventId) {
+        await clipboardRead.refresh(true).catch((error) => console.error('刷新剪贴板历史失败', error));
+        if (!current()) return;
+      } else if (!newer) {
+        void clipboardRead.refresh(true).catch((error) => console.error('刷新剪贴板失败', error));
+      }
+      showTransientNotice(eventId ? '已恢复并同步剪贴板内容' : '已同步到在线设备');
     } catch (error) {
-      if (generation === targetGeneration) showTransientNotice(error instanceof Error ? error.message : '剪贴板同步失败', 6000);
+      if (current()) showTransientNotice(error instanceof Error ? error.message : eventId ? '无法恢复剪贴板历史' : '剪贴板同步失败', 6000);
+    } finally {
+      if (eventId && current()) clipboardHistoryBusy = false;
     }
   }
 
@@ -1369,46 +1267,22 @@
     }
   }
 
-  async function restoreClipboardHistoryItem() {
-    const eventId = selectedClipboardHistory?.item.event_id;
-    if (!eventId || clipboardHistoryBusy) return;
-    clipboardHistoryBusy = true;
-    const generation = targetGeneration;
-    const draftRevision = clipboardDraftRevision;
-    const knownSnapshot = clipboard;
-    try {
-      const restored = await restoreClipboardHistory(eventId);
-      if (generation !== targetGeneration) return;
-      if (clipboard === knownSnapshot || isNewerClipboardSnapshot(restored, clipboard)) clipboard = restored;
-      if (clipboardDraftRevision === draftRevision) {
-        clipboardDraftEdited = false;
-        syncClipboardDraft();
-      }
-      await clipboardRead.refresh(true);
-      if (generation === targetGeneration && !pageStopped) showTransientNotice('已恢复并同步剪贴板内容');
-    } catch (error) {
-      if (generation === targetGeneration && !pageStopped) showTransientNotice(error instanceof Error ? error.message : '无法恢复剪贴板历史', 6000);
-    } finally {
-      if (generation === targetGeneration) clipboardHistoryBusy = false;
-    }
-  }
-
   async function clearClipboardHistoryItems() {
     if (clipboardHistoryBusy || !clipboardHistory.length) return;
     clipboardHistoryBusy = true;
     const generation = targetGeneration;
     try {
       await clearClipboardHistory();
-      if (generation !== targetGeneration) return;
+      if (pageStopped || generation !== targetGeneration) return;
+      clipboardHistoryGeneration += 1;
       historyRevision = '';
       clipboardHistory = [];
-      historyDetailToken += 1;
-      historyDetailLoading = false;
-      selectedClipboardHistory = null;
+      void selectClipboardHistory(null);
       clearHistoryOpen = false;
       showTransientNotice('已清空本机剪贴板历史');
+      void clipboardRead.refresh(true).catch((error) => console.error('刷新剪贴板历史失败', error));
     } catch (error) {
-      showTransientNotice(error instanceof Error ? error.message : '无法清空剪贴板历史', 6000);
+      if (generation === targetGeneration && !pageStopped) showTransientNotice(error instanceof Error ? error.message : '无法清空剪贴板历史', 6000);
     } finally {
       if (generation === targetGeneration) clipboardHistoryBusy = false;
     }
@@ -1468,45 +1342,37 @@
     }
   }
 
-  function browseForSend(recipient: BrowseRecipient) {
-    if (!managedFilesSupported) {
-      showTransientNotice('目标节点不支持远程文件选择', 6000);
-      return;
-    }
-    browseRecipient = recipient;
-    browseTransfer = null;
-    browseMode = 'send';
-    browseStartPath = '';
-    browseOpen = true;
-  }
-
-  function startChoose(peer: PeerInfo, folder = false) {
+  function chooseFiles(recipient: SendRecipient, folder = false) {
     if (remoteMode) {
-      browseForSend({ peer });
-      return;
+      if ('mobile' in recipient && !node?.capabilities.includes('management.mobile-paths.v1')) {
+        showTransientNotice('目标节点不支持从其磁盘发送文件到网页会话', 6000);
+      } else if (!managedFilesSupported) {
+        showTransientNotice('目标节点不支持远程文件选择', 6000);
+      } else {
+        browse = { kind: 'send', recipient };
+      }
+    } else if (isDesktopWindow && 'peer' in recipient) {
+      // 桌面原生直传由节点读取绝对路径。
+      void pickAndSendPaths(recipient.peer, folder);
+    } else {
+      inputRecipient = recipient;
+      (folder ? folderInput : fileInput)?.click();
     }
-    selectedPeer = peer;
-    selectedMobileSession = null;
-    // 桌面端由系统对话框给出绝对路径，节点直接读原文件，不再复制一份。
-    if (isDesktopWindow) void pickAndSendPaths(peer, folder);
-    else if (folder) folderInput?.click();
-    else fileInput?.click();
   }
 
   async function pickAndSendPaths(peer: PeerInfo, folder: boolean) {
     const generation = targetGeneration;
-    let picked: string | string[] | null = null;
     try {
-      picked = folder
+      const picked = folder
         ? await open({ directory: true, multiple: false, title: '选择要发送的文件夹（跳过空子目录）' })
         : await open({ multiple: true, title: '选择要发送的文件' });
+      const paths = typeof picked === 'string' ? [picked] : picked ?? [];
+      if (paths.length && generation === targetGeneration && !pageStopped) await sendPaths(peer, paths, false);
     } catch (error) {
-      showTransientNotice(error instanceof Error ? error.message : '无法打开文件选择器', 6000);
-      return;
+      if (generation === targetGeneration && !pageStopped) {
+        showTransientNotice(error instanceof Error ? error.message : '无法打开文件选择器', 6000);
+      }
     }
-    const paths = typeof picked === 'string' ? [picked] : picked ?? [];
-    if (!paths.length || generation !== targetGeneration) return;
-    await sendPaths(peer, paths, false);
   }
 
   /**
@@ -1563,18 +1429,12 @@
   }
 
   async function confirmBrowse(paths: string[]) {
-    const recipient = browseRecipient;
-    const transfer = browseTransfer;
-    const directory = browseMode === 'directory';
-    const setting = browseReceiveSettings;
+    const selection = browse;
     closeBrowse();
-    if (!paths.length) return;
-    if (directory) {
-      if (setting) await saveReceiveSettings(setting.scope, setting.mode, paths[0]);
-      else if (transfer) await acceptTransferAt(transfer, paths[0]);
-      return;
-    }
-    if (!recipient) return;
+    if (!paths.length || !selection || selection.kind === 'view') return;
+    if (selection.kind === 'settings') return saveReceiveSettings(selection.scope, selection.mode, paths[0]);
+    if (selection.kind === 'directory') return changeNativeTransfer(selection.transfer, { destination: paths[0] });
+    const { recipient } = selection;
     if ('peer' in recipient) {
       await sendPaths(recipient.peer, paths, true);
       return;
@@ -1591,31 +1451,15 @@
   }
 
   function closeBrowse() {
-    browseOpen = false;
-    browseStartPath = '';
-    browseRecipient = null;
-    browseTransfer = null;
-    browseReceiveSettings = null;
+    browse = null;
   }
 
   /** 目标机器未开启远程文件访问时，接收目录仍可手输。 */
   async function requestManualAcceptPath() {
-    const transfer = browseTransfer;
-    const setting = browseReceiveSettings;
-    const generation = targetGeneration;
+    const selection = browse;
     closeBrowse();
-    if (setting) {
-      await enterSettingsDirectory(setting.scope, setting.mode);
-      return;
-    }
-    if (!transfer) return;
-    const path = await askPath('输入接收目录', settingsReady ? receiveSettings.default_path ?? '' : '');
-    if (!path) {
-      showTransientNotice('需要输入目标节点上的接收目录', 6000);
-      return;
-    }
-    if (generation !== targetGeneration) return;
-    await acceptTransferAt(transfer, path);
+    if (selection?.kind === 'settings') return enterSettingsDirectory(selection.scope, selection.mode);
+    if (selection?.kind === 'directory') return enterTransferDirectory(selection.transfer, selection.path);
   }
 
   async function setRemoteFileAccess(enabled: boolean) {
@@ -1631,31 +1475,17 @@
     }
   }
 
-  function startChooseMobile(session: MobileSession, folder = false) {
-    if (remoteMode) {
-      if (!node?.capabilities.includes('management.mobile-paths.v1')) {
-        showTransientNotice('目标节点不支持从其磁盘发送文件到网页会话，请升级目标节点后重试', 6000);
-        return;
-      }
-      browseForSend({ mobile: session });
-      return;
-    }
-    selectedMobileSession = session;
-    selectedPeer = null;
-    if (folder) folderInput?.click();
-    else fileInput?.click();
-  }
-
-  async function onFileInput(event: Event) {
-    const input = event.currentTarget as HTMLInputElement;
-    if (input.files && selectedMobileSession) await sendFilesToMobile(selectedMobileSession, Array.from(input.files));
-    else if (input.files && selectedPeer) await sendFiles(selectedPeer, Array.from(input.files));
+  function onFileInput(event: Event) {
+    if (!(event.currentTarget instanceof HTMLInputElement)) return;
+    const input = event.currentTarget;
+    const files = Array.from(input.files ?? []);
+    const recipient = inputRecipient;
+    inputRecipient = null;
     input.value = '';
+    if (recipient && !remoteMode && !pageStopped) void sendFiles(recipient, files);
   }
 
-  async function dropFiles(recipient: BrowseRecipient, event: DragEvent) {
-    event.preventDefault();
-    dragPeer = '';
+  async function dropFiles(recipient: SendRecipient, event: DragEvent) {
     if (remoteMode) {
       showTransientNotice('远程管理页面的发送从目标机器选择文件', 6000);
       return;
@@ -1670,9 +1500,7 @@
       }
       return;
     }
-    if (!files.length || generation !== targetGeneration || pageStopped) return;
-    if ('peer' in recipient) await sendFiles(recipient.peer, files);
-    else await sendFilesToMobile(recipient.mobile, files);
+    if (generation === targetGeneration && !pageStopped) await sendFiles(recipient, files);
   }
 
   const webContext = (): PeerWebContext | null => (isWeb
@@ -1728,7 +1556,7 @@
     resetTransferHistory();
     settingsSnapshot = null;
     settingsRead = null;
-    if (!keepSettings || !browseReceiveSettings) closeBrowse();
+    if (!keepSettings || browse?.kind !== 'settings') closeBrowse();
     if (!keepSettings || !pathPrompt?.settings) resolvePathPrompt(null);
     if (!keepSettings) closeSettings(false);
     node = null;
@@ -1741,17 +1569,13 @@
     metrics = null;
     mobileAccessOpen = false;
     clearHistoryOpen = false;
-    clipboardHistoryOpen = false;
-    historyDetailToken += 1;
-    historyDetailLoading = false;
-    selectedClipboardHistory = null;
-    metricsPeerOpen = false;
+    closeClipboardHistoryBrowser();
     selectedMetricsPeer = null;
-    selectedPeer = null;
-    selectedMobileSession = null;
+    inputRecipient = null;
     historyRevision = '';
     clipboardHistory = [];
     transfers = [];
+    transferActionBusy = '';
     for (const { controller } of prepareTasks.values()) controller.abort();
     prepares = [];
     failures = [];
@@ -1761,15 +1585,14 @@
     resetMobileDownloads();
     mobileAddresses = [];
     selectedAddress = '';
-    mobileQr = null;
   }
 
   function disconnectTargetSocket() {
     ws?.close();
     ws = null;
-    if (wsReconnectTimer) window.clearTimeout(wsReconnectTimer);
+    window.clearTimeout(wsReconnectTimer);
     wsReconnectTimer = undefined;
-    if (wsPingTimer) window.clearInterval(wsPingTimer);
+    window.clearInterval(wsPingTimer);
     wsPingTimer = undefined;
   }
 
@@ -1862,7 +1685,7 @@
     const isLatest = () => !pageStopped && revision === monitorSelectionRevision;
     cancelMonitorSessionFocus();
     terminalVisible = false;
-    metricsPeerOpen = false;
+    selectedMetricsPeer = null;
     if (target.kind === 'home') {
       await returnToLocal();
       return;
@@ -1893,7 +1716,7 @@
     if (!isLatest() || generation !== targetGeneration) return;
     await returnToLocal();
     if (!isLatest() || remoteTarget) return;
-    selectMetricsPeer(peer);
+    selectedMetricsPeer = peer;
   }
 
   async function openRemotePeer(peer: PeerInfo) {
@@ -1962,14 +1785,11 @@
     finishPrepare(prepareId);
   }
 
-  async function sendFiles(peer: PeerInfo, files: File[]) {
-    // 远程管理页面的发送由目标机器读取文件，本机不再提供文件来源。
-    if (remoteMode) {
-      showTransientNotice('远程管理页面的发送从目标机器选择文件', 6000);
-      return;
-    }
-    if (isNativeSender) await sendFilesThroughNode(peer, files);
-    else await sendFilesFromPage(peer, files);
+  async function sendFiles(recipient: SendRecipient, files: File[]) {
+    if (!files.length) return;
+    if ('mobile' in recipient) await sendFilesToMobile(recipient.mobile, files);
+    else if (inTauri) await sendFilesThroughNode(recipient.peer, files);
+    else await sendFilesFromPage(recipient.peer, files);
   }
 
   /**
@@ -1983,7 +1803,6 @@
       showTransientNotice('尚未连接本机节点，无法发送文件', 6000);
       return;
     }
-    selectedPeer = null;
     const owner = activeBaseUrl;
     const controller = new AbortController();
     const offer = buildOffer(source, peer.node_id, files);
@@ -2047,7 +1866,6 @@
       showTransientNotice('目标设备没有可访问地址', 6000);
       return;
     }
-    selectedPeer = null;
     const offer = buildOffer(source, peer.node_id, files);
     try {
       const pending: PendingUpload = {
@@ -2055,6 +1873,7 @@
         attempts: 0, retryCount: 0, nextPollAt: 0,
       };
       const created = await createTransferOnCandidates(offer, pending);
+      if (pageStopped) return;
       if (created.status === 'failed') {
         throw new Error(created.error ?? '无法创建传输');
       }
@@ -2062,8 +1881,7 @@
       updateBrowserUpload(pending, { ...created, offer: created.offer ?? offer });
       showTransientNotice('已发送传输请求', 3600);
     } catch (error) {
-      const message = describeTransferFailure(error, peer.node_name, candidates.join('、'));
-      recordSendFailure(offer, message);
+      if (!pageStopped) recordSendFailure(offer, describeTransferFailure(error, peer.node_name, candidates.join('、')));
     }
   }
 
@@ -2072,7 +1890,6 @@
     const offer = buildOffer(node, node.node_id, files);
     const base = localBaseUrl;
     const generation = targetGeneration;
-    selectedMobileSession = null;
     const upload: MobileUpload = { files, completedItemIds: new Set(), attempts: 0, sessionId: session.session_id, offer, base };
     try {
       const view = await createMobileTransfer(session.session_id, offer, base);
@@ -2129,44 +1946,40 @@
   }
 
   function autoStartMobileDownloads(view: MobileTransferView) {
-    if (view.progress.status !== 'ready' || mobileReceiveDirectory) return;
-    const provided = new Set([...view.downloaded_item_ids, ...(view.retryable_download_item_ids ?? [])]);
-    const startedCount = mobileBrowserDownloadStarted.size;
-    for (const item of view.progress.offer?.items ?? []) {
-      if (provided.has(item.item_id)) continue;
-      startMobileBrowserDownload(view, item, true);
-    }
-    if (mobileBrowserDownloadStarted.size !== startedCount) mobileBrowserDownloadStarted = mobileBrowserDownloadStarted;
-  }
-
-  function pruneMobileDownloadKeys(view: MobileTransferView) {
     const id = view.progress.transfer_id;
-    let changed = false;
-    for (const item of [...view.downloaded_item_ids, ...(view.retryable_download_item_ids ?? [])]) {
-      if (mobileBrowserDownloadStarted.delete(transferItemKey(id, item))) changed = true;
+    const provided = new Set([...view.downloaded_item_ids, ...(view.retryable_download_item_ids ?? [])]);
+    const before = mobileBrowserDownloadStarted.size;
+    for (const itemId of provided) mobileBrowserDownloadStarted.delete(transferItemKey(id, itemId));
+    const afterPrune = mobileBrowserDownloadStarted.size;
+    if (view.progress.status === 'ready') {
+      for (const item of view.progress.offer?.items ?? []) {
+        if (!provided.has(item.item_id)) startMobileBrowserDownload(view, item, true);
+      }
     }
-    if (changed) mobileBrowserDownloadStarted = mobileBrowserDownloadStarted;
+    if (afterPrune !== before || afterPrune !== mobileBrowserDownloadStarted.size) mobileBrowserDownloadStarted = mobileBrowserDownloadStarted;
   }
 
   async function changeMobileTransfer(view: MobileTransferView, action: 'accept' | 'reject' | 'cancel') {
     const id = view.progress.transfer_id;
-    const running = action === 'cancel' && mobileDownloads.get(id);
+    const running = action === 'cancel' && mobileSaves.get(id)?.controller;
     if (running) {
       running.abort(new Error('已停止保存，可继续接收剩余文件'));
       return;
     }
-    if (!mobileSessionId || transferActionBusy) return;
+    const session = mobileSessionId;
+    if (!session || transferActionBusy) return;
+    const current = () => !pageStopped && session === mobileSessionId;
     transferActionBusy = id;
     try {
       await requestWithTimeout(`/api/v1/mobile/transfers/${encodeURIComponent(id)}/${action}`, {
-        method: 'POST', body: JSON.stringify({ session_id: mobileSessionId }),
+        method: 'POST', body: JSON.stringify({ session_id: session }),
       }, activeBaseUrl);
-      if (action === 'accept') showTransientNotice('已接受，正在等待发送方上传', 3000);
+      if (current() && action === 'accept') showTransientNotice('已接受，正在等待发送方上传', 3000);
     } catch (error) {
-      showTransientNotice(error instanceof Error ? error.message : '无法更新网页传输', 6000);
+      if (current()) showTransientNotice(error instanceof Error ? error.message : '无法更新网页传输', 6000);
     } finally {
       transferActionBusy = '';
-      void refresh().catch(() => {});
+      if (current()) void refresh().catch(() => {});
     }
   }
 
@@ -2181,8 +1994,8 @@
   /** 页面持有源文件期间继续查询接收端，失败任务降低轮询频率。 */
   async function pollTransfer(pending: PendingUpload) {
     const id = pending.offer.transfer_id;
-    if (pending.controller || watching.has(id) || pending.nextPollAt > performance.now()) return;
-    watching.add(id);
+    if (pending.controller || pending.polling || pending.nextPollAt > performance.now()) return;
+    pending.polling = true;
     try {
       const progress = await onTransferRoute(pending, (base, nodeId) => requestWithTimeout<TransferProgress>(
         `/api/v1/transfers/${encodeURIComponent(id)}/status`, { headers: { 'X-MeshShare-Target': nodeId } }, base,
@@ -2191,7 +2004,7 @@
     } catch {
       if (pending.nextPollAt) pending.nextPollAt = performance.now() + FAILED_UPLOAD_POLL_MS;
     } finally {
-      watching.delete(id);
+      pending.polling = false;
     }
   }
 
@@ -2230,40 +2043,29 @@
           await refresh();
         }
       }
-      failures = failures.filter((item) => item.progress.transfer_id !== id);
+      if (generation === targetGeneration) failures = failures.filter((item) => item.progress.transfer_id !== id);
     } catch (error) {
-      showTransientNotice(error instanceof Error ? error.message : '无法重试传输', 6000);
+      if (generation === targetGeneration) showTransientNotice(error instanceof Error ? error.message : '无法重试传输', 6000);
     } finally {
-      transferActionBusy = '';
+      if (generation === targetGeneration) transferActionBusy = '';
     }
   }
 
   function resetMobileDownloads() {
-    for (const controller of mobileDownloads.values()) controller.abort();
-    mobileDownloads = new Map();
-    mobileDownloadPaused.clear();
-    pendingMobileCompletions.clear();
+    for (const save of mobileSaves.values()) save.controller?.abort();
+    mobileSaves = new Map();
     mobileBrowserDownloadStarted = new Set();
-  }
-  type MobilePickerWindow = Window & {
-    showDirectoryPicker?: (options?: { mode?: 'readwrite' }) => Promise<MobileDirectoryHandle>;
-  };
-
-  function mobileDirectoryPickerAvailable() {
-    return isWeb && window.isSecureContext && !!navigator.locks && typeof (window as MobilePickerWindow).showDirectoryPicker === 'function';
   }
 
   async function chooseMobileReceiveDirectory() {
-    if (!mobileDirectoryPickerAvailable()) {
+    if (!mobileDirectoryPicker) {
       showTransientNotice(window.isSecureContext ? '当前浏览器不支持选择存储目录，可使用浏览器默认下载' : '当前页面将使用浏览器默认下载，选择目录请打开 HTTPS 地址', 6000);
       return;
     }
     try {
-      const picker = (window as MobilePickerWindow).showDirectoryPicker;
-      if (!picker) return;
-      const directory = await picker.call(window, { mode: 'readwrite' });
+      const directory = await mobileDirectoryPicker({ mode: 'readwrite' });
       mobileReceiveDirectory = directory;
-      mobileDownloadPaused.clear();
+      for (const save of mobileSaves.values()) save.paused = false;
       showTransientNotice(directory.name ? `已选择存储目录：${directory.name}` : '已选择存储目录');
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
@@ -2276,13 +2078,15 @@
     const directory = mobileReceiveDirectory;
     const session = mobileSessionId;
     const offer = view.progress.offer;
-    if (!directory || !session || !offer || mobileDownloads.has(id)) return;
+    const save: MobileSave = mobileSaves.get(id) ?? { files: new Map() };
+    if (!directory || !session || !offer || save.controller) return;
     if (view.progress.status !== 'ready' && view.progress.status !== 'delivered') return;
     const controller = new AbortController();
     const { signal } = controller;
-    mobileDownloads = new Map(mobileDownloads).set(id, controller);
-    const savedFiles = pendingMobileCompletions.get(id) ?? new Map<string, SavedMobileFile>();
-    pendingMobileCompletions.set(id, savedFiles);
+    save.controller = controller;
+    mobileSaves.set(id, save);
+    mobileSaves = mobileSaves;
+    const { files: savedFiles } = save;
     let confirming = false;
     try {
       const downloaded = new Set(view.downloaded_item_ids);
@@ -2303,20 +2107,20 @@
         confirming = false;
         savedFiles.delete(item.item_id);
       }
-      mobileDownloadPaused.delete(id);
-      showTransientNotice('文件已保存到接收目录');
+      save.paused = false;
+      if (mobileSaves.get(id) === save) showTransientNotice('文件已保存到接收目录');
     } catch (error) {
-      if (mobileDownloads.get(id) === controller) {
-        mobileDownloadPaused.add(id);
+      if (mobileSaves.get(id) === save) {
+        save.paused = true;
         const cause = signal.aborted ? signal.reason : error;
         const message = cause instanceof Error ? cause.message : '网页端文件保存失败';
         showTransientNotice(confirming && !signal.aborted ? message + '，可稍后重试完成通知' : message, 6000);
       }
     } finally {
-      if (mobileDownloads.get(id) === controller) {
-        mobileDownloads.delete(id);
-        mobileDownloads = mobileDownloads;
-        if (!savedFiles.size) pendingMobileCompletions.delete(id);
+      if (mobileSaves.get(id) === save) {
+        save.controller = undefined;
+        if (!save.paused && !savedFiles.size) mobileSaves.delete(id);
+        mobileSaves = mobileSaves;
         void refresh().catch(() => {});
       }
     }
@@ -2346,109 +2150,86 @@
     if (!transfer.offer || transferActionBusy) return;
     const generation = targetGeneration;
     if (remoteMode) {
-      const defaultPath = settingsReady ? receiveSettings.default_path ?? '' : '';
-      if (!managedFilesSupported) {
-        const path = await askPath('输入接收目录', defaultPath);
-        if (generation !== targetGeneration) return;
-        if (!path) {
-          showTransientNotice('需要输入目标节点上的接收目录', 6000);
-          return;
-        }
-        await acceptTransferAt(transfer, path);
-        return;
-      }
-      browseTransfer = transfer;
-      browseRecipient = null;
-      browseMode = 'directory';
-      browseStartPath = defaultPath;
-      browseOpen = true;
+      const defaultPath = receiveSettings.default_path ?? '';
+      if (!managedFilesSupported) return enterTransferDirectory(transfer, defaultPath);
+      browse = { kind: 'directory', path: defaultPath, transfer };
       return;
     }
-    let destination: string | string[] | null = null;
-    let path: string | undefined;
-    if (isAndroidApp) {
-      try {
-        path = (await invoke<AndroidReceiveStorage>('android_receive_storage')).directory;
-      } catch (error) {
-        showTransientNotice(error instanceof Error ? error.message : '无法准备 Android 接收目录', 6000);
-        return;
-      }
-    } else {
-      try {
-        destination = await open({ directory: true, multiple: false, title: '选择接收目录' });
-      } catch {
-        destination = null;
-      }
-      path = Array.isArray(destination) ? destination[0] : destination ?? undefined;
-    }
-    if (!path) {
-      showTransientNotice('当前环境无法选择接收目录', 6000);
-      return;
-    }
-    if (generation === targetGeneration) await acceptTransferAt(transfer, path);
-  }
-
-  /** 接收目录确定后提交接受；远程目标的目录存在性与权限由目标节点校验。 */
-  async function acceptTransferAt(transfer: TransferProgress, path: string) {
-    if (transferActionBusy) return;
-    transferActionBusy = transfer.transfer_id;
+    const current = () => !pageStopped && generation === targetGeneration;
     try {
-      await request<TransferProgress>(`/api/v1/transfers/${encodeURIComponent(transfer.transfer_id)}/accept`, {
-        method: 'POST',
-        body: JSON.stringify({ destination: path }),
-      });
-      showTransientNotice(
-        isAndroidApp && !remoteMode
-          ? '已接受，文件将保存到 MeshShare 应用目录'
-          : remoteMode
-            ? '已接受，等待目标机器发送文件'
-            : '已接受，等待文件直传',
-        3600,
-      );
+      const path = isAndroidApp ? (await invoke<AndroidReceiveStorage>('android_receive_storage')).directory
+        : await open({ directory: true, multiple: false, title: '选择接收目录' });
+      if (!current()) return;
+      if (path) await changeNativeTransfer(transfer, { destination: path });
+      else showTransientNotice('当前环境无法选择接收目录', 6000);
     } catch (error) {
-      showTransientNotice(error instanceof Error ? error.message : '无法接受传输', 6000);
-    } finally {
-      transferActionBusy = '';
+      const message = isAndroidApp ? (error instanceof Error ? error.message : '无法准备 Android 接收目录')
+        : '当前环境无法选择接收目录';
+      if (current()) showTransientNotice(message, 6000);
     }
   }
 
-  async function cancelTransfer(transfer: TransferProgress) {
-    if (transferActionBusy) return;
-    transferActionBusy = transfer.transfer_id;
-    // 页面直发的任务在目标节点上，沿用建单时验证过的路由；本机任务直接取消。
-    const pending = pendingUploads.get(transfer.transfer_id);
-    const cancel = (base: string, nodeId?: string) => request(
-      `/api/v1/transfers/${encodeURIComponent(transfer.transfer_id)}/cancel`,
-      { method: 'POST', headers: nodeId ? { 'X-MeshShare-Target': nodeId } : undefined },
-      base,
-    );
-    try {
-      if (pending) {
-        pending.controller?.abort();
-        await onTransferRoute(pending, cancel);
-      } else await cancel(activeBaseUrl);
-      await refresh();
-    } catch (error) {
-      showTransientNotice(error instanceof Error ? error.message : '无法取消传输', 6000);
-    } finally {
-      transferActionBusy = '';
-    }
+  async function enterTransferDirectory(transfer: TransferProgress, initial: string) {
+    const generation = targetGeneration;
+    const path = await askPath('输入接收目录', initial);
+    if (generation !== targetGeneration || pageStopped) return;
+    if (path) await changeNativeTransfer(transfer, { destination: path });
+    else showTransientNotice('需要输入目标节点上的接收目录', 6000);
   }
 
-  async function rejectTransfer(transfer: TransferProgress) {
+  async function changeNativeTransfer(transfer: TransferProgress, action: 'cancel' | 'reject' | { destination: string }) {
     if (transferActionBusy) return;
     const generation = targetGeneration;
-    transferActionBusy = transfer.transfer_id;
+    const current = () => !pageStopped && generation === targetGeneration;
+    const target = activeBaseUrl;
+    const id = transfer.transfer_id;
+    const kind = typeof action === 'string' ? action : 'accept';
+    const path = `/api/v1/transfers/${encodeURIComponent(id)}/${kind}`;
+    const post = (base: string, nodeId?: string) => requestWithTimeout<TransferProgress>(path, {
+      method: 'POST',
+      headers: nodeId ? { 'X-MeshShare-Target': nodeId } : undefined,
+      body: typeof action === 'object' ? JSON.stringify(action) : undefined,
+    }, base, kind === 'accept' ? NATIVE_ACCEPT_TIMEOUT_MS : undefined);
+    // 页面直发的任务必须沿用接收节点的身份与路由。
+    const pending = kind === 'cancel' ? pendingUploads.get(id) : undefined;
+    const acceptNotice = isAndroidApp ? '已接受，文件将保存到 MeshShare 应用目录'
+      : remoteMode ? '已接受，等待目标机器发送文件' : '已接受，等待文件直传';
+    transferActionBusy = id;
+    let refreshStatus = kind !== 'accept';
     try {
-      const progress = await requestWithTimeout<TransferProgress>(
-        `/api/v1/transfers/${encodeURIComponent(transfer.transfer_id)}/reject`, { method: 'POST' }, activeBaseUrl,
-      );
-      if (generation === targetGeneration) recordProgress(progress);
+      pending?.controller?.abort();
+      const progress = pending ? await onTransferRoute(pending, post) : await post(target);
+      if (!current()) return;
+      if (kind !== 'cancel') recordProgress(progress);
+      if (kind === 'accept') showTransientNotice(acceptNotice, 3600);
     } catch (error) {
-      if (generation === targetGeneration) showTransientNotice(error instanceof Error ? error.message : '无法拒绝传输', 6000);
+      if (!current()) return;
+      const responseLost = error instanceof TypeError || (error instanceof DOMException && error.name === 'AbortError')
+        || (error instanceof ApiError && (error.status === 408 || error.status >= 500));
+      if (kind === 'accept' && responseLost) {
+        refreshStatus = true;
+        showTransientNotice('未收到接收确认，正在核对传输状态…', 6000);
+        const progress = await readTransferDetails(id);
+        if (!current()) return;
+        if (progress?.status === 'accepted') {
+          showTransientNotice(acceptNotice, 3600);
+        } else if (!progress || progress.status === 'waiting') {
+          showTransientNotice('接收结果待确认，请查看传输状态', 6000);
+        } else {
+          showTransientNotice('已核对接收结果，请查看传输状态');
+        }
+      } else {
+        const failure = { accept: '无法接受传输', cancel: '无法取消传输', reject: '无法拒绝传输' }[kind];
+        showTransientNotice(error instanceof Error ? error.message : failure, 6000);
+      }
     } finally {
-      transferActionBusy = '';
-      if (generation === targetGeneration) void refresh().catch(() => {});
+      if (current()) {
+        transferActionBusy = '';
+        if (refreshStatus) {
+          nativeTransferReadAt = -Infinity;
+          void refresh().catch(() => {});
+        }
+      }
     }
   }
 
@@ -2479,24 +2260,24 @@
         onDraftBlur={syncClipboardDraft}
         historyCount={clipboardHistory.length}
         {metrics}
-        canChooseDirectory={mobileDirectoryPickerAvailable()}
+        canChooseDirectory={!!mobileDirectoryPicker}
         receiveDirectoryName={mobileReceiveDirectory?.name}
         actionBusyId={transferActionBusy}
-        downloadingIds={[...mobileDownloads.keys()]}
+        downloadingIds={[...mobileSaves].filter(([, save]) => !!save.controller).map(([id]) => id)}
         startedDownloadKeys={[...mobileBrowserDownloadStarted]}
-        onSendFile={(peer) => startChoose(peer)}
-        onSendFolder={(peer) => startChoose(peer, true)}
+        onSend={(peer, folder) => chooseFiles({ peer }, folder)}
         receiveStorage={androidReceiveStorage}
         onRequestReceiveStorage={requestAndroidReceiveStorage}
-        onAcceptTransfer={(transfer) => transfer.web ? changeMobileTransfer(transfer.web, 'accept') : acceptTransfer(transfer)}
-        onRejectTransfer={(transfer) => transfer.web ? changeMobileTransfer(transfer.web, 'reject') : rejectTransfer(transfer)}
-        onCancelTransfer={(transfer) => transfer.web ? changeMobileTransfer(transfer.web, 'cancel') : cancelTransfer(transfer)}
+        onTransferAction={(transfer, action) => {
+          if (transfer.web) return changeMobileTransfer(transfer.web, action);
+          return action === 'accept' ? acceptTransfer(transfer) : changeNativeTransfer(transfer, action);
+        }}
         onCancelPrepare={cancelPrepare}
         onSaveToDirectory={(transfer) => transfer.web && downloadMobileTransfer(transfer.web)}
         onStartDownload={(transfer, item) => transfer.web && startMobileBrowserDownload(transfer.web, item)}
         onRetryFailure={retryFailure}
         onDismissFailure={dismissFailure}
-        onPublish={publishClipboard}
+        onPublish={() => writeSharedClipboard()}
         onReadLocal={readMobileClipboard}
         onWriteLocal={writeMobileClipboard}
         onChooseDirectory={chooseMobileReceiveDirectory}
@@ -2512,12 +2293,9 @@
         {remoteAddress}
         remoteAddressLive={!!activeBaseUrl && statusKind !== 'error'}
         {headless}
-        {serviceControlError}
         {status}
         {statusKind}
-        {syncEnabled}
-        {autostartEnabled}
-        {settingsReady}
+        settings={settingsSnapshot}
         {settingsDisabled}
         onSync={() => toggleSync()}
         onAutostart={() => toggleAutostart()}
@@ -2543,30 +2321,23 @@
           homeNodeId={localNodeId}
           activePeerIds={activeLinkPeers}
           {mobileSessions}
-          draggingKey={dragPeer}
           onOpenPeer={openRemotePeer}
-          onSettings={remoteMode ? null : openPeerSettings}
+          onSettings={remoteMode ? null : (peer, trigger) => {
+            if (canOpenRemoteSettings(peer, localNodeId)) openSettings(trigger, peer);
+          }}
           onTerminal={remoteMode ? null : openPeerTerminal}
           onMobileAccess={openMobileAccess}
-          onSendPeer={(peer) => startChoose(peer)}
-          onSendPeerFolder={(peer) => startChoose(peer, true)}
-          onDetails={selectMetricsPeer}
-          onSendMobile={(session) => startChooseMobile(session)}
-          onSendMobileFolder={(session) => startChooseMobile(session, true)}
-          onDragEnter={(key) => (dragPeer = key)}
-          onDragLeave={(key) => { if (dragPeer === key) dragPeer = ''; }}
-          onDropPeer={(peer, event) => dropFiles({ peer }, event)}
-          onDropMobile={(mobile, event) => dropFiles({ mobile }, event)}
+          onSend={chooseFiles}
+          onDetails={(peer) => (selectedMetricsPeer = peer)}
+          onDrop={dropFiles}
           allowFolderSend={!remoteMode}
         />
         <desktop.HardwarePanel
           remote={remoteMode}
           showMonitorControls={!headless}
           metrics={metrics}
-          {monitorLocked}
-          {monitorVisible}
+          monitor={settingsSnapshot?.monitor}
           {settingsDisabled}
-          canClickThrough={monitorCapabilities.can_click_through}
           onToggleLock={() => toggleMonitorLock()}
           onToggleVisible={() => toggleMonitorVisibility()}
         />
@@ -2576,10 +2347,10 @@
           bind:draft={() => clipboardDraft, editClipboardDraft}
           onDraftBlur={syncClipboardDraft}
           historyCount={clipboardHistory.length}
-          onPublish={publishClipboard}
+          onPublish={() => writeSharedClipboard()}
           onOpenHistory={openClipboardHistoryBrowser}
         />
-        <desktop.TransferPanel {transfers} {prepares} {failures} {transferHistory} {transferHistoryBusy} {remoteMode} onAccept={acceptTransfer} onReject={rejectTransfer} onRetry={retryFailure} onDismissFailure={dismissFailure} onCancelPrepare={cancelPrepare} onClearTransferHistory={requestClearTransferHistory} onOpenLocation={openHistoryLocation} onViewLocation={viewHistoryLocation} />
+        <desktop.TransferPanel {transfers} {prepares} {failures} {transferHistory} {transferHistoryBusy} {remoteMode} actionsBusy={!!transferActionBusy} onAccept={acceptTransfer} onReject={(transfer) => changeNativeTransfer(transfer, 'reject')} onRetry={retryFailure} onDismissFailure={dismissFailure} onCancelPrepare={cancelPrepare} onClearTransferHistory={requestClearTransferHistory} onLocation={openHistoryLocation} />
       </main>
       <desktop.SettingsDialog
         open={settingsOpen}
@@ -2599,11 +2370,10 @@
         {remoteFileAccess}
         {remoteFileAccessBusy}
         onFrequency={setUpdateFrequency}
-        onCheckUpdates={checkForUpdates}
+        onCheckUpdates={() => saveSettings(settingsScope(true), requestUpdateCheck, '已发起更新检查', '无法检查更新')}
         onReceiveMode={setReceiveMode}
         onChooseDirectory={() => chooseReceiveDirectory()}
-        onHistoryMode={setClipboardHistoryMode}
-        onHistoryValue={setClipboardHistoryValue}
+        onHistoryRetention={setClipboardHistoryRetention}
         onRemoteFileAccess={setRemoteFileAccess}
         onClose={() => closeSettings()}
       />
@@ -2614,26 +2384,24 @@
         addresses={mobileAddresses}
         {selectedAddress}
         {mobileUrl}
-        qrImage={mobileQr && mobileQr.url === mobileUrl ? mobileQr.image : ''}
         secureUrl={secureMobileUrl ?? ''}
         caUrl={mobileAddress ? apiUrl('/api/v1/mobile/ca', mobileAddress.url) : ''}
         onSelect={(url) => (selectedAddress = url)}
         onClose={() => (mobileAccessOpen = false)}
       />
       <desktop.MetricsDetailDialog
-        open={metricsPeerOpen && !!selectedMetricsPeer}
         peer={selectedMetricsPeer}
-        onClose={() => (metricsPeerOpen = false)}
+        onClose={() => (selectedMetricsPeer = null)}
       />
       <desktop.RemoteFileBrowser
-        open={browseOpen}
-        mode={browseMode}
-        target={browseReceiveSettings?.scope.target ?? activeBaseUrl}
-        targetLabel={browseReceiveSettings ? dialogRemote?.name ?? '' : node?.node_name ?? remoteTarget?.node_name ?? ''}
-        targetAddress={browseReceiveSettings ? dialogRemote?.address ?? '' : remoteAddress}
-        startPath={browseStartPath}
+        open={!!browse}
+        mode={browse?.kind === 'settings' ? 'directory' : browse?.kind ?? 'send'}
+        target={browseSettings?.target ?? activeBaseUrl}
+        targetLabel={browseSettings ? dialogRemote?.name ?? '' : node?.node_name ?? remoteTarget?.node_name ?? ''}
+        targetAddress={browseSettings ? dialogRemote?.address ?? '' : remoteAddress}
+        startPath={browse && 'path' in browse ? browse.path : ''}
         onConfirm={confirmBrowse}
-        onFallback={browseMode === 'directory' ? requestManualAcceptPath : null}
+        onFallback={browse?.kind === 'directory' || browse?.kind === 'settings' ? requestManualAcceptPath : null}
         onClose={closeBrowse}
       />
       <desktop.PromptDialog
@@ -2656,8 +2424,8 @@
     busy={clipboardHistoryBusy}
     retentionLabel={clipboardHistoryRetentionLabel(clipboardHistorySettings)}
     onSelect={selectClipboardHistory}
-    onRestore={restoreClipboardHistoryItem}
-    onClear={requestClearHistory}
+    onRestore={() => selectedClipboardHistory && writeSharedClipboard(selectedClipboardHistory.item.event_id)}
+    onClear={() => (clearHistoryOpen = true)}
     onClose={closeClipboardHistoryBrowser}
   />
   <ConfirmDialog
@@ -2665,8 +2433,8 @@
     title="清空剪贴板历史"
     message="本机保存的全部剪贴板历史会被删除，已同步到其他设备的内容不受影响。"
     confirmLabel="清空"
-    onConfirm={confirmClearHistory}
-    onCancel={cancelClearHistory}
+    onConfirm={clearClipboardHistoryItems}
+    onCancel={() => (clearHistoryOpen = false)}
   />
   <ConfirmDialog
     open={clearTransferHistoryOpen}

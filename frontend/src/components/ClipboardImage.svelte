@@ -7,6 +7,7 @@
   const PREVIEW_PIXELS = 4 * 1024 * 1024;
   const PREVIEW_EDGE = 720;
   type Dimensions = { width: number; height: number };
+  type Preview = { encoded: string; size: Dimensions };
 
   export let imagePng: string;
   export let sizeBytes = 0;
@@ -17,15 +18,12 @@
   let previewSrc = '';
   let previewFromNode = false;
   let rendering = false;
-  let pendingPreview: { encoded: string; size: Dimensions; version: number } | null = null;
-  let previewVersion = 0;
+  let current: Preview | null = null;
+  let pending: Preview | null = null;
 
   $: dimensions = pngDimensions(imagePng);
   $: updatePreview(imagePng, dimensions, previewPath);
-  onDestroy(() => {
-    previewVersion += 1;
-    pendingPreview = null;
-  });
+  onDestroy(() => { current = pending = null; });
 
   function pngDimensions(encoded: string): Dimensions | null {
     try {
@@ -50,13 +48,13 @@
   }
 
   function updatePreview(encoded: string, size: Dimensions | null, path?: string) {
-    const version = ++previewVersion;
+    current = pending = null;
     previewFromNode = false;
-    pendingPreview = null;
     if (!size || size.width * size.height <= PREVIEW_PIXELS) {
       previewSrc = imageUrl(encoded);
       return;
     }
+    current = { encoded, size };
     if (path) {
       try {
         previewSrc = apiUrl(path);
@@ -66,31 +64,24 @@
         // 切换节点期间仍可使用当前快照渲染。
       }
     }
-    renderLocalPreview(encoded, size, version);
+    queueLocalPreview();
   }
 
-  function renderLocalPreview(encoded: string, size: Dimensions, version: number) {
-    if (typeof createImageBitmap !== 'function') {
-      previewSrc = imageUrl(encoded);
-      return;
-    }
-    previewSrc = '';
-    pendingPreview = { encoded, size, version };
-    if (!rendering) void renderPreviews();
-  }
-
-  function retryPreview() {
-    if (!previewFromNode || !dimensions) return;
+  function queueLocalPreview() {
+    if (!current) return;
     previewFromNode = false;
-    renderLocalPreview(imagePng, dimensions, previewVersion);
+    previewSrc = '';
+    pending = current;
+    if (!rendering) void renderPreviews();
   }
 
   async function renderPreviews() {
     rendering = true;
     // 连续复制期间只保留一张正在解码的图片和一个最新待处理项。
-    while (pendingPreview) {
-      const { encoded, size, version } = pendingPreview;
-      pendingPreview = null;
+    while (pending) {
+      const preview = pending;
+      const { encoded, size } = preview;
+      pending = null;
       let bitmap: ImageBitmap | undefined;
       try {
         const scale = PREVIEW_EDGE / Math.max(size.width, size.height);
@@ -98,7 +89,7 @@
           resizeWidth: Math.max(1, Math.round(size.width * scale)),
           resizeHeight: Math.max(1, Math.round(size.height * scale)),
         });
-        if (version !== previewVersion) continue;
+        if (preview !== current) continue;
         const canvas = document.createElement('canvas');
         canvas.width = bitmap.width;
         canvas.height = bitmap.height;
@@ -106,10 +97,9 @@
         if (!context) throw new Error('无法绘制剪贴板预览');
         context.drawImage(bitmap, 0, 0);
         previewSrc = canvas.toDataURL();
-        canvas.width = 0;
-        canvas.height = 0;
+        canvas.width = canvas.height = 0;
       } catch {
-        if (version === previewVersion) previewSrc = imageUrl(encoded);
+        if (preview === current) previewSrc = imageUrl(encoded);
       } finally {
         bitmap?.close();
       }
@@ -131,7 +121,9 @@
 
 <figure class="clip-preview">
   <button type="button" class="clip-preview-stage" aria-label="放大查看图片" aria-busy={!previewSrc} on:click={openViewer}>
-    {#if previewSrc}{#key previewSrc}<img src={previewSrc} alt="剪贴板图片" decoding="async" on:error={retryPreview} />{/key}{/if}
+    {#if previewSrc}
+      {#key previewSrc}<img src={previewSrc} alt="剪贴板图片" decoding="async" on:error={() => { if (previewFromNode) queueLocalPreview(); }} />{/key}
+    {/if}
   </button>
   <dialog bind:this={viewerEl} class="clip-viewer" aria-label="图片放大预览" on:click={closeViewer} on:close={() => { viewerOpen = false; }}>
     {#if viewerOpen}<img src={imageUrl(imagePng)} alt="剪贴板图片原图" />{/if}

@@ -152,9 +152,6 @@ export function prepareStatusText(prepare: TransferPrepare): string {
 }
 
 export function transferStatusText(transfer: TransferProgress, surface: 'desktop' | 'web' | 'android'): string {
-  const ratio = transfer.total_bytes
-    ? Math.max(0, Math.min(1, transfer.completed_bytes / transfer.total_bytes))
-    : 0;
   if (transfer.status === 'waiting') {
     return transfer.direction === 'send' && transfer.awaiting_offer_reply ? '正在建立传输' : '等待确认';
   }
@@ -165,13 +162,10 @@ export function transferStatusText(transfer: TransferProgress, surface: 'desktop
     if (surface === 'desktop') return '等待网页端保存';
     return surface === 'android' ? '正在写入应用目录' : '等待保存';
   }
-  if (transfer.status === 'delivered') return '已提供下载 · ' + formatSize(transfer.total_bytes);
-  if (transfer.status === 'completed') return '已完成 · ' + formatSize(transfer.total_bytes);
-  if (transfer.status === 'rejected') return '已拒绝';
-  if (transfer.status === 'cancelled') return '已取消';
-  if (transfer.status === 'failed') return transfer.error ?? '失败';
+  const finished = finishedTransferText(transfer);
+  if (finished !== undefined) return finished;
   return formatSize(transfer.completed_bytes) + ' / ' + formatSize(transfer.total_bytes)
-    + ' · ' + Math.round(ratio * 100) + '%';
+    + ' · ' + Math.round(transferRatio(transfer) * 100) + '%';
 }
 
 export function transferHistoryPeerText(entry: TransferHistoryEntry): string {
@@ -227,11 +221,15 @@ export function transferHistoryForSessionView(entry: TransferHistoryEntry, nodeI
 }
 
 export function transferHistoryStatusText(entry: TransferHistoryEntry): string {
-  if (entry.status === 'delivered') return '已提供下载 · ' + formatSize(entry.total_bytes);
-  if (entry.status === 'completed') return '已完成 · ' + formatSize(entry.total_bytes);
-  if (entry.status === 'rejected') return '已拒绝';
-  if (entry.status === 'cancelled') return '已取消';
-  return entry.error ?? '失败';
+  return finishedTransferText(entry) ?? entry.error ?? '失败';
+}
+
+function finishedTransferText({ status, total_bytes, error }: Pick<TransferProgress, 'status' | 'total_bytes' | 'error'>): string | undefined {
+  if (status === 'delivered') return '已提供下载 · ' + formatSize(total_bytes);
+  if (status === 'completed') return '已完成 · ' + formatSize(total_bytes);
+  if (status === 'rejected') return '已拒绝';
+  if (status === 'cancelled') return '已取消';
+  if (status === 'failed') return error ?? '失败';
 }
 
 export function clipboardHistoryKind(item: ClipboardHistoryItem): string {

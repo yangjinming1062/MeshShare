@@ -21,7 +21,11 @@ test('ready browser transfers offer per-file retries until a receive directory i
       ...progress, direction: 'receive',
       web: { progress, session_id: 'phone', downloaded_item_ids: ['saved'], retryable_download_item_ids: [] },
     };
-    const props = { mode: 'web', transfers: [transfer], startedDownloadKeys: [transferItemKey('two-files', 'blocked')], onDraftBlur() {} };
+    const props = {
+      mode: 'web', node: null, statusKind: 'ok', peers: [], prepares: [], failures: [], transferHistory: [],
+      clipboard: null, historyCount: 0, metrics: null, actionBusyId: '', downloadingIds: [],
+      transfers: [transfer], startedDownloadKeys: [transferItemKey('two-files', 'blocked')],
+    };
     for (const canChooseDirectory of [false, true]) {
       const { body } = render(mobile, { props: { ...props, canChooseDirectory } });
       assert.match(body, /重新下载 blocked/);

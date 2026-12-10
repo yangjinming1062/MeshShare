@@ -14,7 +14,6 @@ test('the terminal button requires an online peer offering a ready v3 host', () 
   assert.equal(canOpenTerminal({ ...peer, online: false }), false);
   assert.equal(canOpenTerminal({ ...peer, capabilities: [] }), false);
   assert.equal(canOpenTerminal({ ...peer, terminal: { client_fingerprint: 'client' } }), false);
-  assert.equal(canOpenTerminal({ ...peer, capabilities: [] }), false);
 });
 
 function deferred() {

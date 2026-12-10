@@ -1,19 +1,19 @@
 <script lang="ts">
   import { formatMemory, formatPercent, formatRate, isMetricsStale } from '../format';
   import { summarizeHardware } from '../hardwareMetrics';
-  import type { HardwareMetrics } from '../types';
+  import type { HardwareMetrics, NodeMonitorSettings } from '../types';
   import HardwareBars from './HardwareBars.svelte';
 
-  export let remote = false;
-  export let showMonitorControls = true;
-  export let metrics: HardwareMetrics | null = null;
-  export let monitorLocked = false;
-  export let monitorVisible = true;
-  export let canClickThrough = false;
-  export let settingsDisabled = false;
-  export let onToggleLock: () => void = () => {};
-  export let onToggleVisible: () => void = () => {};
+  export let remote: boolean;
+  export let showMonitorControls: boolean;
+  export let metrics: HardwareMetrics | null;
+  export let monitor: NodeMonitorSettings | undefined;
+  export let settingsDisabled: boolean;
+  export let onToggleLock: () => void;
+  export let onToggleVisible: () => void;
 
+  $: monitorVisible = monitor?.visible ?? true;
+  $: canClickThrough = !!monitor?.capabilities.can_click_through;
   $: stale = isMetricsStale(metrics);
   $: gpus = metrics?.gpus ?? [];
   $: ({ percentages, vramGpu } = summarizeHardware(metrics));
@@ -48,11 +48,11 @@
       <button
         type="button"
         class="btn btn-ghost btn-sm monitor-lock-toggle"
-        aria-pressed={monitorLocked}
+        aria-pressed={monitor?.locked ?? false}
         disabled={!canClickThrough || settingsDisabled}
         title={canClickThrough ? '锁定或解锁悬浮监控条' : '当前桌面环境不支持点击穿透，可从托盘隐藏悬浮条'}
         on:click={onToggleLock}
-      >{monitorLocked ? '取消点击穿透' : '开启点击穿透'}</button>
+      >{monitor?.locked ? '取消点击穿透' : '开启点击穿透'}</button>
     </div>
     {/if}
   </div>

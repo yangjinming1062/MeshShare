@@ -7,9 +7,9 @@
   export let id: string;
   export let target: TerminalTarget;
   export let visible: boolean;
-  export let mobile = false;
-  export let canReconnect = true;
-  export let onState: (state: TerminalState) => void;
+  export let mobile: boolean;
+  export let canReconnect: boolean;
+  export let onEnded: () => void;
   export let onReconnect: () => void;
 
   let container: HTMLDivElement;
@@ -44,27 +44,30 @@
       state = next;
       detail = reason;
       if (term) term.options.disableStdin = next !== 'connected';
-      onState(next);
+      if (next === 'ended') onEnded();
     }
     async function start() {
       const { createRenderer } = await import('../terminalRenderer');
       if (disposed) return;
       const renderer = createRenderer(container);
       term = renderer.term;
-      session = new TerminalSession(terminalTransport(id, target.peerId), (data, ack) => renderer.term.write(data, ack), changed);
+      const mountedSession = new TerminalSession(
+        terminalTransport(id, target.peerId), (data, ack) => renderer.term.write(data, ack), changed,
+      );
+      session = mountedSession;
       updateSize = () => {
         if (!visible || !container.clientHeight || !container.clientWidth) return;
         const size = renderer.fit.proposeDimensions();
         if (size) renderer.term.resize(Math.min(1000, size.cols), Math.min(1000, size.rows));
       };
       updateSize();
-      renderer.term.onResize(({ cols, rows }) => session?.resize(cols, rows));
+      renderer.term.onResize(({ cols, rows }) => mountedSession.resize(cols, rows));
       const encoder = new TextEncoder();
-      renderer.term.onData((data) => session?.write(encoder.encode(data)));
-      renderer.term.onBinary((data) => session?.write(Uint8Array.from(data, (char) => char.charCodeAt(0))));
+      renderer.term.onData((data) => mountedSession.write(encoder.encode(data)));
+      renderer.term.onBinary((data) => mountedSession.write(Uint8Array.from(data, (char) => char.charCodeAt(0))));
       observer = new ResizeObserver(updateSize);
       observer.observe(container);
-      await session.start(renderer.term.cols, renderer.term.rows);
+      await mountedSession.start(renderer.term.cols, renderer.term.rows);
     }
     void start().catch((error) => changed('ended', String(error)));
     return () => {

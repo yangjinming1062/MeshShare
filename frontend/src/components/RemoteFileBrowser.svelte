@@ -4,7 +4,7 @@
   import Icon from './Icon.svelte';
   import { browseManagedPath, getManagedRoots, type RequestTarget } from '../api';
   import { formatSize } from '../format';
-  import type { BrowseEntry, BrowseRoots } from '../types';
+  import type { BrowseListing, BrowseRoots } from '../types';
 
   export let open = false;
   /** send：多选文件与文件夹；directory：把当前目录作为选择结果；view：只读浏览位置。 */
@@ -18,54 +18,38 @@
   export let onClose: () => void = () => {};
 
   let roots: BrowseRoots | null = null;
-  let currentPath = '';
+  let listing: BrowseListing | null = null;
   let requestedPath = '';
-  let parent: string | null = null;
-  let entries: BrowseEntry[] = [];
-  let truncated = false;
-  let loading = false;
   let loadError = '';
   let selected: string[] = [];
   let activeRead: AbortController | null = null;
-  let wasOpen = false;
 
   $: label = targetLabel || '目标机器';
-  $: displayPath = requestedPath || currentPath;
-  $: canConfirm = mode !== 'view' && !loading && (mode === 'directory' ? !!currentPath && !loadError : selected.length > 0);
-  $: if (open !== wasOpen) {
-    wasOpen = open;
-    reset();
-    if (open) void load(startPath);
-  }
+  $: displayPath = requestedPath || listing?.path;
+  $: loading = !!activeRead;
+  $: canConfirm = mode !== 'view' && !loading && (mode === 'directory' ? !!listing && !loadError : selected.length > 0);
+  $: reset(open);
 
-  onDestroy(cancelRead);
+  onDestroy(() => activeRead?.abort());
 
-  function cancelRead() {
+  function reset(isOpen: boolean) {
     activeRead?.abort();
     activeRead = null;
-  }
-
-  function reset() {
-    cancelRead();
     roots = null;
-    currentPath = '';
+    listing = null;
     requestedPath = '';
-    parent = null;
-    entries = [];
-    truncated = false;
-    loading = false;
     loadError = '';
     selected = [];
+    if (isOpen) void load(startPath);
   }
 
   async function load(path: string) {
-    cancelRead();
+    activeRead?.abort();
     const read = new AbortController();
     activeRead = read;
     const { signal } = read;
     const source = target;
     requestedPath = path;
-    loading = true;
     loadError = '';
     try {
       if (!roots) {
@@ -76,22 +60,14 @@
         roots = next;
       }
       requestedPath = path;
-      const listing = await browseManagedPath(path, source, signal);
+      const next = await browseManagedPath(path, source, signal);
       if (signal.aborted) return;
-      currentPath = listing.path;
-      requestedPath = listing.path;
-      parent = listing.parent;
-      entries = listing.entries;
-      truncated = listing.truncated;
+      listing = next;
+      requestedPath = next.path;
     } catch (cause) {
-      if (signal.aborted) return;
-      entries = [];
-      loadError = describeError(cause);
+      if (!signal.aborted) loadError = describeError(cause);
     } finally {
-      if (activeRead === read) {
-        activeRead = null;
-        loading = false;
-      }
+      if (activeRead === read) activeRead = null;
     }
   }
 
@@ -100,21 +76,14 @@
     return cause instanceof Error && cause.message ? cause.message : '无法读取目标机器目录';
   }
 
-  function isSelected(entry: BrowseEntry): boolean {
-    return selected.includes(entry.path);
-  }
-
-  function toggle(entry: BrowseEntry) {
-    if (mode !== 'send') return;
-    selected = isSelected(entry)
-      ? selected.filter((value) => value !== entry.path)
-      : [...selected, entry.path];
+  function toggle(path: string) {
+    selected = selected.includes(path) ? selected.filter((value) => value !== path) : [...selected, path];
   }
 
   function confirm() {
     if (!canConfirm) return;
-    if (mode === 'directory') onConfirm([currentPath]);
-    else if (selected.length) onConfirm(selected);
+    if (mode === 'directory' && listing) onConfirm([listing.path]);
+    else if (mode === 'send') onConfirm(selected);
   }
 </script>
 
@@ -133,8 +102,8 @@
         class="btn-icon"
         title="上一级"
         aria-label="上一级"
-        disabled={!parent || loading}
-        on:click={() => parent && void load(parent)}
+        disabled={!listing?.parent || loading}
+        on:click={() => listing?.parent && void load(listing.parent)}
       >
         <Icon name="arrow-left" size={16} />
       </button>
@@ -159,21 +128,22 @@
       {/if}
     {:else if loading}
       <p class="browse-empty" role="status">正在读取目录…</p>
-    {:else if !entries.length}
+    {:else if !listing?.entries.length}
       <p class="browse-empty">这个目录是空的。</p>
     {:else}
       <ul class="browse-list" role="list">
-        {#each entries as entry (entry.path)}
-          <li class="browse-row" class:selected={isSelected(entry)}>
+        {#each listing.entries as entry (entry.path)}
+          {@const picked = selected.includes(entry.path)}
+          <li class="browse-row" class:selected={picked}>
             {#if mode === 'send'}
               <button
                 type="button"
                 class="browse-pick"
-                aria-pressed={isSelected(entry)}
-                aria-label={isSelected(entry) ? '取消选择 ' + entry.name : '选择 ' + entry.name}
-                on:click={() => toggle(entry)}
+                aria-pressed={picked}
+                aria-label={(picked ? '取消选择 ' : '选择 ') + entry.name}
+                on:click={() => toggle(entry.path)}
               >
-                <span class="browse-check" aria-hidden="true">{isSelected(entry) ? '✓' : ''}</span>
+                <span class="browse-check" aria-hidden="true">{picked ? '✓' : ''}</span>
                 <Icon name={entry.directory ? 'folder' : 'file'} size={16} />
                 <span class="browse-name" title={entry.name}>{entry.name}</span>
                 <span class="muted">{entry.directory ? '文件夹' : formatSize(entry.size)}</span>
@@ -195,8 +165,8 @@
           </li>
         {/each}
       </ul>
-      {#if truncated}
-        <p class="hint">目录项目较多，只显示前 {entries.length} 项；进入更具体的目录可以继续查看。</p>
+      {#if listing.truncated}
+        <p class="hint">目录项目较多，只显示前 {listing.entries.length} 项；进入更具体的目录可以继续查看。</p>
       {/if}
     {/if}
   </div>

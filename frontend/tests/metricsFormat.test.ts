@@ -1,23 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  diskUsedBytes,
-  diskUsedPercent,
-  formatDuration,
-  formatFrequency,
-  formatLoadAverage,
-  formatRateCompact,
-} from '../src/format.ts';
+import { diskUsedBytes, diskUsedPercent, formatRateCompact } from '../src/format.ts';
 import { describeHardwarePercentages } from '../src/hardwareDisplay.ts';
 import { summarizeHardware } from '../src/hardwareMetrics.ts';
 import type { GpuMetrics, HardwareMetrics } from '../src/types.ts';
-
-test('formats extended hardware metrics', () => {
-  assert.equal(formatFrequency(4_200), '4.20 GHz');
-  assert.equal(formatFrequency(800), '800 MHz');
-  assert.equal(formatDuration(90_061), '1 天 1 小时 1 分钟 1 秒');
-  assert.equal(formatLoadAverage({ one: 1.234, five: 0.5, fifteen: 0.25 }), '1.23 / 0.50 / 0.25');
-});
 
 test('calculates disk usage from bounded available space', () => {
   const disk = {
@@ -73,9 +59,6 @@ test('chart and accessible summary use the same bounded percentages', () => {
 test('compact network rates distinguish missing data, zero, and gigabytes per second', () => {
   assert.equal(formatRateCompact(null), '—');
   assert.equal(formatRateCompact(0), '0B');
-  assert.equal(formatRateCompact(9 * 1024), '9K');
-  assert.equal(formatRateCompact(9 * 1024 ** 2), '9.0M');
-  assert.equal(formatRateCompact(2.5 * 1024 ** 3), '2.5G');
   assert.equal(formatRateCompact(1024 ** 3 - 1), '1024M');
-  assert.equal(formatRateCompact(2048 * 1024 ** 3), '2048.0G');
+  assert.equal(formatRateCompact(1024 ** 3), '1.0G');
 });

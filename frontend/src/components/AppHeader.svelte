@@ -2,20 +2,17 @@
   import Icon from './Icon.svelte';
   import TogglePill from './TogglePill.svelte';
   import { platformLabel } from '../format';
-  import type { NodeInfo, PeerInfo } from '../types';
+  import type { NodeInfo, NodeSettings, PeerInfo } from '../types';
 
   export let node: NodeInfo | null = null;
   export let status = '';
   export let statusKind: 'ok' | 'warn' | 'error' = 'warn';
-  export let syncEnabled = true;
-  export let autostartEnabled = true;
-  export let settingsReady = false;
+  export let settings: NodeSettings | null;
   export let settingsDisabled = false;
   export let remoteTarget: PeerInfo | null = null;
   export let remoteAddress = '';
   export let remoteAddressLive = false;
   export let headless = false;
-  export let serviceControlError = '';
   export let terminalCount = 0;
   export let terminalVisible = false;
   export let onTerminal: () => void = () => {};
@@ -93,19 +90,19 @@
         <Icon name="terminal" size={16} />
         {headless ? '目标终端' : remoteTarget ? '终端工作区' : terminalCount ? '终端 · ' + terminalCount : '本机终端'}
       </button>
-      {#if settingsReady || !remoteTarget}
-        <TogglePill active={syncEnabled} label={headless ? '允许发布' : '自动同步'} pressedLabel={headless ? '发布已暂停' : '同步已暂停'} disabled={settingsDisabled} onToggle={onSync} />
-        {#if serviceControlError}
-          <span class="chip" title={serviceControlError}>自启状态未知</span>
+      {#if settings || !remoteTarget}
+        <TogglePill active={settings?.clipboard_sync_enabled ?? true} label={headless ? '允许发布' : '自动同步'} pressedLabel={headless ? '发布已暂停' : '同步已暂停'} disabled={settingsDisabled} onToggle={onSync} />
+        {#if settings?.service_control_error}
+          <span class="chip" title={settings.service_control_error}>自启状态未知</span>
         {:else}
-          <TogglePill active={autostartEnabled} label="开机自启" pressedLabel="自启已关闭" disabled={settingsDisabled} onToggle={onAutostart} />
+          <TogglePill active={settings?.autostart_enabled ?? true} label="开机自启" pressedLabel="自启已关闭" disabled={settingsDisabled} onToggle={onAutostart} />
         {/if}
       {/if}
       <button
         type="button" class="btn-icon"
         aria-label={remoteTarget ? '远程设置 · ' + remoteName : '本机设置'}
         title={remoteTarget ? '远程设置 · ' + remoteName : '本机设置'}
-        disabled={!remoteTarget && !settingsReady}
+        disabled={!remoteTarget && !settings}
         on:click={(event) => onSettings(event.currentTarget)}
       >
         <Icon name="settings" size={17} />

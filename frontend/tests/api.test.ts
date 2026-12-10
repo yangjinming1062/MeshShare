@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { ApiError, NODE_PROTOCOL_VERSION, browseManagedPath, clipboardPreviewPath, getClipboard, isNewerClipboardSnapshot, getManagedRoots, getSettings, outgoingPathsApi, patchSettings, request, requestUpdateCheck, restartService, setApiTarget, withPeerAddress, type ManagedRequestTarget } from '../src/api.ts';
+import { NODE_PROTOCOL_VERSION, browseManagedPath, clipboardPreviewPath, getClipboard, isNewerClipboardSnapshot, getManagedRoots, getSettings, outgoingPathsApi, patchSettings, request, requestUpdateCheck, restartService, setApiTarget, withPeerAddress, type ManagedRequestTarget } from '../src/api.ts';
+import { serveHttp } from './http.ts';
 
 test('clipboard keeps reading while bytes arrive, including UTF-8 split across chunks', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -52,29 +53,24 @@ test('clipboard timeouts stop a stalled connection or body and preserve the abor
   }
 });
 
-test('malformed clipboard JSON reports the endpoint and keeps the parse error', async t => {
-  t.mock.method(globalThis, 'fetch', () => new Response('{"text":'));
-  await assert.rejects(getClipboard('http://clipboard.local'), error =>
-    error instanceof Error && error.message.includes('/api/v1/clipboard') && error.cause instanceof SyntaxError);
-});
-
-test('clipboard requests and previews distinguish matching and changed snapshots', async t => {
+test('clipboard responses distinguish unchanged snapshots, new versions, and malformed JSON', async t => {
   const calls: string[] = [];
   const snapshot = {
     event_id: 'image & text',
     clock: { physical_ms: 12, logical: 3, node_id: 'peer/a' },
     text: '共享',
   };
-  t.mock.method(globalThis, 'fetch', (url: string) => {
+  const base = await serveHttp(t, ({ url = '' }, response) => {
     calls.push(url);
-    return new URL(url).searchParams.get('known_event_id') === snapshot.event_id ? new Response(null, { status: 204 }) : Response.json(snapshot);
+    const known = new URLSearchParams(url.split('?')[1]).get('known_event_id');
+    if (known === snapshot.event_id) response.writeHead(204).end();
+    else response.end(known ? JSON.stringify(snapshot) : '{"text":');
   });
-  assert.equal(await getClipboard('http://clipboard.local', new AbortController(), snapshot), undefined);
-  assert.deepEqual(await getClipboard('http://clipboard.local', new AbortController(), { ...snapshot, event_id: 'older' }), snapshot);
-  assert.deepEqual(calls, [
-    'http://clipboard.local/api/v1/clipboard?known_event_id=image%20%26%20text&known_clock=12%3A3%3Apeer%2Fa',
-    'http://clipboard.local/api/v1/clipboard?known_event_id=older&known_clock=12%3A3%3Apeer%2Fa',
-  ]);
+  assert.equal(await getClipboard(base, new AbortController(), snapshot), undefined);
+  assert.deepEqual(await getClipboard(base, new AbortController(), { ...snapshot, event_id: 'older' }), snapshot);
+  await assert.rejects(getClipboard(base), error =>
+    error instanceof Error && error.message.includes('/api/v1/clipboard') && error.cause instanceof SyntaxError);
+  assert.equal(calls[0], '/api/v1/clipboard?known_event_id=image%20%26%20text&known_clock=12%3A3%3Apeer%2Fa');
   assert.equal(clipboardPreviewPath(snapshot), '/api/v1/clipboard/preview/image%20%26%20text?clock=12%3A3%3Apeer%2Fa');
 });
 
@@ -111,20 +107,23 @@ test('prepare status and cancellation stay on their creating node across target 
   ]);
 });
 
-test('peer routes verify identity and propagate a business rejection immediately', async (t) => {
-  t.mock.method(globalThis, 'fetch', async (url: string) => Response.json({
-    node_id: url.includes('first.local') ? 'other-node' : 'target',
-    protocol_version: url.includes('outdated.local') ? NODE_PROTOCOL_VERSION - 1 : NODE_PROTOCOL_VERSION,
-  }));
-  const origins: string[] = [];
-  const bases = ['http://first.local', 'http://outdated.local', 'http://second.local', 'http://third.local'];
-  await assert.rejects(withPeerAddress('target', bases, async (base) => {
-    origins.push(base);
-    throw new ApiError('访问已关闭', 403);
-  }), (error) => error instanceof ApiError && error.status === 403);
-  assert.deepEqual(origins, [bases[2]]);
+test('peer routes skip invalid identities and stop on a business rejection', async t => {
+  const paths: string[] = [];
+  const origin = await serveHttp(t, ({ url = '' }, response) => {
+    paths.push(url);
+    if (!url.endsWith('/info')) {
+      response.writeHead(403).end('{"error":"访问已关闭"}');
+      return;
+    }
+    response.end(JSON.stringify({
+      node_id: url.startsWith('/other/') ? 'other' : 'target',
+      protocol_version: url.startsWith('/outdated/') ? NODE_PROTOCOL_VERSION - 1 : NODE_PROTOCOL_VERSION,
+    }));
+  });
+  const bases = ['other', 'outdated', 'correct', 'unused'].map(name => `${origin}/${name}`);
+  await assert.rejects(withPeerAddress('target', bases, base => getSettings(base)), { status: 403, message: '访问已关闭' });
+  assert.deepEqual(paths, ['/other/api/v1/info', '/outdated/api/v1/info', '/correct/api/v1/info', '/correct/api/v1/settings']);
 });
-
 
 test('an address takeover suspends management until the original node is rediscovered', async t => {
   const oldBase = 'http://old.local';
@@ -165,41 +164,38 @@ test('a pending identity probe cannot publish after switching back to the local 
   assert.deepEqual(calls, ['http://nas.local/api/v1/info']);
 });
 
-test('explicit management sends reads and writes to the chosen node while the local target stays active', async t => {
-  const local = 'http://home.local';
-  const remote = 'http://desktop.local';
-  const calls: string[] = [];
+test('explicit management binds remote requests without changing the local target', async t => {
+  const calls: Array<[method: string | undefined, path: string | undefined, target: string | string[] | undefined]> = [];
+  const origin = await serveHttp(t, ({ url, method, headers }, response) => {
+    calls.push([method, url, headers['x-meshshare-target']]);
+    if (url?.endsWith('/info')) response.end(JSON.stringify({ node_id: 'desk', protocol_version: NODE_PROTOCOL_VERSION }));
+    else if (url?.endsWith('/service/restart')) response.writeHead(202).end();
+    else response.end('{}');
+  });
+  const local = `${origin}/local`;
   setApiTarget(local);
   t.after(() => setApiTarget(''));
   const target: ManagedRequestTarget = {
-    base: remote, nodeId: 'desk', isCurrent: () => true, onMismatch: () => assert.fail('unexpected mismatch'),
+    base: `${origin}/remote`, nodeId: 'desk', isCurrent: () => true, onMismatch: () => assert.fail('unexpected mismatch'),
   };
-  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
-    const method = options.method ?? 'GET';
-    const header = new Headers(options.headers).get('X-MeshShare-Target');
-    calls.push(method + ' ' + url);
-    if (url === remote + '/api/v1/info') {
-      assert.equal(header, null);
-      return Response.json({ node_id: 'desk', protocol_version: NODE_PROTOCOL_VERSION });
-    }
-    assert.equal(header, url.startsWith(remote) ? 'desk' : null);
-    return Response.json({});
-  });
   await getSettings(target);
   await getManagedRoots(target);
   await browseManagedPath('/incoming', target);
   await patchSettings({ receive_settings: { mode: 'auto', default_path: '/incoming' } }, target);
   await requestUpdateCheck(target);
+  await restartService(target);
   await request('/api/v1/peers');
   assert.deepEqual(calls, [
-    'GET ' + remote + '/api/v1/settings',
-    'GET ' + remote + '/api/v1/management/files/roots',
-    'GET ' + remote + '/api/v1/management/files?path=%2Fincoming',
-    'GET ' + remote + '/api/v1/info',
-    'PATCH ' + remote + '/api/v1/settings',
-    'GET ' + remote + '/api/v1/info',
-    'POST ' + remote + '/api/v1/settings/update-check',
-    'GET ' + local + '/api/v1/peers',
+    ['GET', '/remote/api/v1/settings', 'desk'],
+    ['GET', '/remote/api/v1/management/files/roots', 'desk'],
+    ['GET', '/remote/api/v1/management/files?path=%2Fincoming', 'desk'],
+    ['GET', '/remote/api/v1/info', undefined],
+    ['PATCH', '/remote/api/v1/settings', 'desk'],
+    ['GET', '/remote/api/v1/info', undefined],
+    ['POST', '/remote/api/v1/settings/update-check', 'desk'],
+    ['GET', '/remote/api/v1/info', undefined],
+    ['POST', '/remote/api/v1/management/service/restart', 'desk'],
+    ['GET', '/local/api/v1/peers', undefined],
   ]);
 });
 
@@ -281,17 +277,4 @@ test('closing an explicit settings session stops discovery or a pending write be
   open = true;
   await assert.rejects(patchSettings({ autostart_enabled: true }, target), { status: 421 });
   assert.deepEqual(calls, [base + '/api/v1/info', base + '/api/v1/info']);
-});
-
-test('service restart verifies and binds the requested node, then accepts the empty 202 response', async t => {
-  const calls: string[] = [];
-  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
-    calls.push(url);
-    if (url.endsWith('/info')) return Response.json({ node_id: 'nas', protocol_version: NODE_PROTOCOL_VERSION });
-    assert.equal(options.method, 'POST');
-    assert.equal(new Headers(options.headers).get('X-MeshShare-Target'), 'nas');
-    return new Response(null, { status: 202 });
-  });
-  await restartService({ base: 'http://nas.local', nodeId: 'nas', isCurrent: () => true, onMismatch: () => assert.fail('unexpected mismatch') });
-  assert.deepEqual(calls, ['http://nas.local/api/v1/info', 'http://nas.local/api/v1/management/service/restart']);
 });

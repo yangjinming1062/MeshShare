@@ -4,14 +4,14 @@
   import type { PeerInfo } from '../types';
   import Icon from './Icon.svelte';
   import TerminalPane from './TerminalPane.svelte';
-  import { canOpenTerminal, terminalSessionId, type TerminalState, type TerminalTarget } from '../terminal';
+  import { canOpenTerminal, terminalSessionId, type TerminalTarget } from '../terminal';
 
   export let visible = false;
   export let count = 0;
   export let mobile = false;
   export let peers: PeerInfo[] | null = null;
   const local: TerminalTarget = { peerId: null, name: '本机' };
-  type Tab = { id: string; target: TerminalTarget; label: string; state: TerminalState };
+  type Tab = { id: string; target: TerminalTarget; label: string; ended: boolean };
   let tabs: Tab[] = [];
   let active = '';
   let tabList: HTMLDivElement;
@@ -58,12 +58,12 @@
     let number = 1;
     while (tabs.some((tab) => tab.label === label)) label = base + ' · ' + ++number;
     const id = terminalSessionId();
-    tabs = [...tabs, { id, target, label, state: 'connecting' }];
+    tabs = [...tabs, { id, target, label, ended: false }];
     selectTab(id);
   }
 
   export function showPeer(target: TerminalTarget) {
-    const existing = tabs.find(tab => tab.target.peerId === target.peerId && tab.state !== 'ended');
+    const existing = tabs.find(tab => tab.target.peerId === target.peerId && !tab.ended);
     if (existing) selectTab(existing.id);
     else openSession(target);
   }
@@ -73,14 +73,14 @@
     else selectTab(active);
   }
 
-  function selectTab(id: string) {
+  function selectTab(id: string, focus = false) {
     active = id;
     visible = true;
-    void tick().then(() => tabList?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
-  }
-
-  function updateState(id: string, state: TerminalState) {
-    tabs = tabs.map((tab) => tab.id === id ? { ...tab, state } : tab);
+    void tick().then(() => {
+      const selected = tabList?.querySelector<HTMLButtonElement>('[aria-selected="true"]');
+      selected?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      if (focus) selected?.focus();
+    });
   }
 
   function closeTab(id: string) {
@@ -100,8 +100,7 @@
       default: return;
     }
     event.preventDefault();
-    selectTab(tabs[next].id);
-    void tick().then(() => tabList.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus());
+    selectTab(tabs[next].id, true);
   }
 </script>
 
@@ -114,7 +113,7 @@
       {#each tabs as tab, index (tab.id)}
         <div class="session-tab" class:selected={tab.id === active} role="presentation">
           <button type="button" role="tab" id={'tab-' + tab.id} aria-selected={tab.id === active} aria-controls={'pane-' + tab.id} tabindex={tab.id === active ? 0 : -1} title={tab.label} on:click={() => selectTab(tab.id)} on:keydown={(event) => tabKey(event, index)}>
-            <i class:remote={!!tab.target.peerId} class:ended={tab.state === 'ended'}></i>
+            <i class:remote={!!tab.target.peerId} class:ended={tab.ended}></i>
             <span>{tab.label}</span>
           </button>
           <button type="button" class="btn-icon tab-close" aria-label={'关闭 ' + tab.label + ' 终端'} title="结束并关闭会话" on:click={() => closeTab(tab.id)}><Icon name="close" size={12} /></button>
@@ -125,7 +124,11 @@
   </div>
   {#each tabs as tab (tab.id)}
     <div class="pane-wrapper" role="tabpanel" id={'pane-' + tab.id} aria-labelledby={'tab-' + tab.id} hidden={tab.id !== active}>
-      <TerminalPane {mobile} canReconnect={!tab.target.peerId || !available || available.has(tab.target.peerId)} id={tab.id} target={tab.target} visible={visible && tab.id === active} onState={(state) => updateState(tab.id, state)} onReconnect={() => openSession(tab.target)} />
+      <TerminalPane
+        {mobile} canReconnect={!tab.target.peerId || !available || available.has(tab.target.peerId)}
+        id={tab.id} target={tab.target} visible={visible && tab.id === active}
+        onEnded={() => { tab.ended = true; }} onReconnect={() => openSession(tab.target)}
+      />
     </div>
   {/each}
 </section>

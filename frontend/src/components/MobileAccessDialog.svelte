@@ -1,8 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import Dialog from './Dialog.svelte';
-  import { clientPlatform, clientPlatformName } from '../format';
-  import type { ClientPlatform } from '../format';
+  import { clientPlatform, clientPlatformName, type ClientPlatform } from '../format';
   import type { AddressInfo } from '../types';
 
   export let open = false;
@@ -10,17 +9,21 @@
   export let addresses: AddressInfo[] = [];
   export let selectedAddress = '';
   export let mobileUrl = '';
-  export let qrImage = '';
   export let secureUrl = '';
   export let caUrl = '';
   export let onSelect: (url: string) => void = () => {};
   export let onClose: () => void = () => {};
 
-  let caDownloadState: 'idle' | 'saving' | 'error' = 'idle';
-  let caDownloadMessage = '';
-  let caSavedPath = '';
-  let caResultUrl = '';
+  let caSave: { url: string; pending?: true; path?: string; error?: string } = { url: '' };
   let guideOpen = false;
+
+  $: if (caUrl !== caSave.url) {
+    caSave = { url: caUrl };
+    guideOpen = false;
+  }
+  $: qr = open && mobileUrl
+    ? import('qrcode').then(({ default: code }) => code.toDataURL(mobileUrl, { width: 192, margin: 1, color: { dark: '#111827', light: '#ffffff' } }))
+    : null;
 
   const platform = clientPlatform(navigator.userAgent);
   const installSteps: Record<ClientPlatform, string[]> = {
@@ -48,33 +51,18 @@
   };
   const installHint = installSteps[platform];
 
-  // 切换访问地址后，上一个地址的保存结果不再适用。
-  $: if (caUrl !== caResultUrl) {
-    caResultUrl = caUrl;
-    caDownloadState = 'idle';
-    caDownloadMessage = '';
-    caSavedPath = '';
-    guideOpen = false;
-  }
-
   async function saveCaCertificate() {
-    if (!caUrl || caDownloadState === 'saving') return;
-    caDownloadState = 'saving';
-    caDownloadMessage = '';
-    caSavedPath = '';
+    if (!caUrl || caSave.pending) return;
     guideOpen = false;
+    const pending = { url: caUrl, pending: true } as const;
+    caSave = pending;
     try {
-      const saved = await invoke<string | null>('save_ca_certificate', { url: caUrl });
-      if (saved === null) {
-        caDownloadState = 'idle';
-        return;
-      }
-      caDownloadState = 'idle';
-      caSavedPath = saved;
-      guideOpen = true;
+      const path = await invoke<string | null>('save_ca_certificate', { url: pending.url });
+      if (caSave !== pending) return;
+      caSave = { url: pending.url, path: path ?? undefined };
+      guideOpen = !!path;
     } catch (error) {
-      caDownloadState = 'error';
-      caDownloadMessage = error instanceof Error ? error.message : String(error);
+      if (caSave === pending) caSave = { url: pending.url, error: error instanceof Error ? error.message : String(error) };
     }
   }
 </script>
@@ -82,11 +70,13 @@
 <Dialog {open} title="浏览器访问" width={420} {onClose}>
   {#if addresses.length}
     <div class="qr-wrap">
-      {#if qrImage}
-        <img class="qr" src={qrImage} alt="浏览器访问二维码" />
-      {:else}
+      {#await qr}
         <div class="qr-placeholder">二维码生成中</div>
-      {/if}
+      {:then image}
+        {#if image}<img class="qr" src={image} alt="浏览器访问二维码" />{/if}
+      {:catch}
+        <div class="qr-placeholder">无法生成二维码，请使用访问地址</div>
+      {/await}
     </div>
     <label class="field-label" for="address-select">选择访问地址</label>
     <select id="address-select" class="field" value={selectedAddress} on:change={(event) => onSelect(event.currentTarget.value)}>
@@ -99,17 +89,16 @@
     {#if secureUrl}
       <p class="hint">
         如需选择本地目录并直接写入，请先
-        <button type="button" class="link" on:click={saveCaCertificate} disabled={!caUrl || caDownloadState === 'saving'}>
-          {caDownloadState === 'saving' ? '正在保存 CA 证书…' : '下载本节点 CA 证书'}
+        <button type="button" class="link" on:click={saveCaCertificate} disabled={!caUrl || caSave.pending}>
+          {caSave.pending ? '正在保存 CA 证书…' : '下载本节点 CA 证书'}
         </button>
         并完成安装，再打开 HTTPS 地址。
       </p>
-      {#if caDownloadMessage}
-        <p class="hint hint-danger" role="status" aria-live="polite">{caDownloadMessage}</p>
-      {/if}
-      {#if caSavedPath}
-        <p class="hint" role="status" aria-live="polite">证书已保存到：</p>
-        <div class="code-block">{caSavedPath}</div>
+      {#if caSave.error}
+        <p class="hint hint-danger" role="status">{caSave.error}</p>
+      {:else if caSave.path}
+        <p class="hint" role="status">证书已保存到：</p>
+        <div class="code-block">{caSave.path}</div>
       {/if}
       <details class="install-guide" bind:open={guideOpen}>
         <summary>安装步骤（{clientPlatformName(platform)}）</summary>

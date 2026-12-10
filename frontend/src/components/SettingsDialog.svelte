@@ -24,8 +24,7 @@
   export let onCheckUpdates: () => void = () => {};
   export let onReceiveMode: (value: ReceiveMode) => void = () => {};
   export let onChooseDirectory: () => void = () => {};
-  export let onHistoryMode: (value: ClipboardHistoryMode) => void = () => {};
-  export let onHistoryValue: (value: number) => void = () => {};
+  export let onHistoryRetention: (value: ClipboardHistoryMode | number) => void;
   export let onRemoteFileAccess: (value: boolean) => void = () => {};
   export let onClose: () => void = () => {};
 
@@ -173,8 +172,8 @@
         </div>
         <div class="setting-actions">
           <div class="segmented" role="radiogroup" aria-label="剪贴板历史保留模式">
-            <label><input type="radio" name="history-mode" value="count" checked={historySettings.mode === 'count'} disabled={settingsDisabled} on:click|preventDefault={() => onHistoryMode('count')} />按条数</label>
-            <label><input type="radio" name="history-mode" value="days" checked={historySettings.mode === 'days'} disabled={settingsDisabled} on:click|preventDefault={() => onHistoryMode('days')} />按天数</label>
+            <label><input type="radio" name="history-mode" value="count" checked={historySettings.mode === 'count'} disabled={settingsDisabled} on:click|preventDefault={() => onHistoryRetention('count')} />按条数</label>
+            <label><input type="radio" name="history-mode" value="days" checked={historySettings.mode === 'days'} disabled={settingsDisabled} on:click|preventDefault={() => onHistoryRetention('days')} />按天数</label>
           </div>
           <input
             class="field setting-number"
@@ -188,7 +187,7 @@
               const input = event.currentTarget;
               const next = input.valueAsNumber;
               input.value = String(historyValue);
-              onHistoryValue(next);
+              onHistoryRetention(next);
             }}
           />
           <span class="muted">{historySettings.mode === 'count' ? '条' : '天'}</span>

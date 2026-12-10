@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import ClipboardPreview from './ClipboardPreview.svelte';
+  import ClipboardImage from './ClipboardImage.svelte';
   import Dialog from './Dialog.svelte';
   import Icon from './Icon.svelte';
   import { clipboardHistoryThumbnailUrl } from '../api';
@@ -8,42 +8,34 @@
   import { clipboardHistoryKind, formatHistoryTime, formatSize } from '../format';
   import type { ClipboardHistoryDetail, ClipboardHistoryItem } from '../types';
 
-  export let open = false;
-  export let items: ClipboardHistoryItem[] = [];
-  export let selected: ClipboardHistoryDetail | null = null;
-  export let detailLoading = false;
-  export let busy = false;
-  export let retentionLabel = '';
-  export let onSelect: (item: ClipboardHistoryItem | null) => void = () => {};
-  export let onRestore: () => void = () => {};
-  export let onClear: () => void = () => {};
-  export let onClose: () => void = () => {};
+  export let open: boolean;
+  export let items: ClipboardHistoryItem[];
+  export let selected: ClipboardHistoryDetail | null;
+  export let detailLoading: boolean;
+  export let busy: boolean;
+  export let retentionLabel: string;
+  export let onSelect: (item: ClipboardHistoryItem | null) => void;
+  export let onRestore: () => void;
+  export let onClear: () => void;
+  export let onClose: () => void;
 
   let query = '';
   let failedThumbs = new Set<string>();
   let searchEl: HTMLInputElement | null = null;
   let listEl: HTMLDivElement | null = null;
-  let lastQuery = '';
-  let lastSelectedId = '';
 
   $: filtered = filterClipboardHistory(items, query);
   $: selectedId = selected?.item.event_id ?? '';
-  $: if (!open && query) query = '';
-  $: if (query !== lastQuery) {
-    lastQuery = query;
-    if (listEl) listEl.scrollTop = 0;
-  }
-  $: if (selectedId && selectedId !== lastSelectedId) {
-    lastSelectedId = selectedId;
-    void revealSelected();
-  }
+  $: if (!open && query) updateQuery('');
+  $: if (selectedId) void revealSelected();
 
-  function focusSearch() {
-    searchEl?.focus();
+  function updateQuery(value: string) {
+    query = value;
+    if (listEl) listEl.scrollTop = 0;
   }
 
   function clearQuery() {
-    query = '';
+    updateQuery('');
     searchEl?.focus();
   }
 
@@ -85,7 +77,7 @@
   }
 </script>
 
-<Dialog {open} title="剪贴板历史" width={840} bodyClass="sheet-body--clip-history" {onClose} onOpened={focusSearch}>
+<Dialog {open} title="剪贴板历史" width={840} bodyClass="sheet-body--clip-history" {onClose} onOpened={() => searchEl?.focus()}>
   <div class="clip-history" class:is-detail={!!selected}>
     <div class="clip-history-toolbar">
       <div class="clip-history-search">
@@ -98,7 +90,8 @@
           aria-label="搜索剪贴板历史"
           autocomplete="off"
           spellcheck="false"
-          bind:value={query}
+          value={query}
+          on:input={(event) => updateQuery(event.currentTarget.value)}
           on:keydown={handleSearchKey}
         />
         {#if query}
@@ -161,6 +154,7 @@
 
       <div class="clip-history-detail" aria-busy={detailLoading}>
         {#if selected}
+          {@const { image_png, text } = selected.snapshot}
           <div class="clip-history-detail-head">
             <button type="button" class="btn btn-ghost btn-sm clip-history-back" on:click={() => onSelect(null)}>
               <Icon name="arrow-left" size={14} /> 返回列表
@@ -174,7 +168,14 @@
             </div>
           </div>
           <div class="clip-history-detail-body">
-            <ClipboardPreview snapshot={selected.snapshot} sizeBytes={selected.item.size_bytes} />
+            {#if image_png}
+              <ClipboardImage imagePng={image_png} sizeBytes={selected.item.size_bytes} />
+            {/if}
+            {#if text}
+              <textarea class="field clip-preview-text" aria-label="剪贴板历史文字" readonly value={text}></textarea>
+            {:else if !image_png}
+              <div class="empty">这条历史没有可预览的内容。</div>
+            {/if}
             <p class="hint">恢复会写入本机系统剪贴板，并向在线设备广播。</p>
           </div>
         {:else if detailLoading}

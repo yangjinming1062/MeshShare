@@ -7,27 +7,25 @@
   import { isActiveTransferStatus, transferRatio, transferItemsLabel, transferStatusText } from '../format';
   import type { TransferFailure, TransferHistoryEntry, TransferPrepare, TransferProgress } from '../types';
 
-  export let transfers: TransferProgress[] = [];
-  export let prepares: TransferPrepare[] = [];
-  export let failures: TransferFailure[] = [];
-  export let transferHistory: TransferHistoryEntry[] = [];
-  export let transferHistoryBusy = false;
-  export let onClearTransferHistory: () => void = () => {};
-  export let onOpenLocation: (entry: TransferHistoryEntry) => void = () => {};
-  export let onViewLocation: (entry: TransferHistoryEntry) => void = () => {};
-  export let onAccept: (transfer: TransferProgress) => void = () => {};
-  export let onReject: (transfer: TransferProgress) => void = () => {};
-  export let onRetry: (failure: TransferFailure) => void = () => {};
-  export let onDismissFailure: (failure: TransferFailure) => void = () => {};
-  export let onCancelPrepare: (prepareId: string) => void = () => {};
-  export let remoteMode = false;
+  export let transfers: TransferProgress[];
+  export let prepares: TransferPrepare[];
+  export let failures: TransferFailure[];
+  export let transferHistory: TransferHistoryEntry[];
+  export let transferHistoryBusy: boolean;
+  export let actionsBusy: boolean;
+  export let onClearTransferHistory: () => void;
+  export let onLocation: (entry: TransferHistoryEntry) => void;
+  export let onAccept: (transfer: TransferProgress) => void;
+  export let onReject: (transfer: TransferProgress) => void;
+  export let onRetry: (failure: TransferFailure) => void;
+  export let onDismissFailure: (failure: TransferFailure) => void;
+  export let onCancelPrepare: (prepareId: string) => void;
+  export let remoteMode: boolean;
 
   $: activeTransfers = transfers.filter((transfer) => isActiveTransferStatus(transfer.status));
   $: historyEntries = transferHistory.filter((entry) => !failures.some((failure) => failure.progress.transfer_id === entry.transfer_id));
   $: waiting = activeTransfers.some((transfer) => transfer.direction === 'receive' && transfer.status === 'waiting');
   $: hasContent = prepares.length > 0 || activeTransfers.length > 0 || failures.length > 0 || historyEntries.length > 0;
-
-
 </script>
 
 <section class="surface area-transfers">
@@ -50,19 +48,22 @@
         <TransferPrepareRow {prepare} onCancel={onCancelPrepare} />
       {/each}
       {#each activeTransfers as transfer (transfer.transfer_id)}
-        <article class="transfer-row" class:waiting={transfer.direction === 'receive' && transfer.status === 'waiting'}>
+        {@const waiting = transfer.direction === 'receive' && transfer.status === 'waiting'}
+        {@const title = transfer.offer?.source_name ?? '文件传输'}
+        {@const items = transferItemsLabel(transfer)}
+        <article class="transfer-row" class:waiting>
           <span class="transfer-icon" aria-hidden="true">
             <Icon name={transfer.direction === 'receive' ? 'arrow-down' : 'arrow-up'} size={14} />
           </span>
           <div class="transfer-copy">
-            <strong title={transfer.offer?.source_name ?? '文件传输'}>{transfer.offer?.source_name ?? '文件传输'}</strong>
-            <span title={transferItemsLabel(transfer)}>{transferItemsLabel(transfer)}</span>
+            <strong {title}>{title}</strong>
+            <span title={items}>{items}</span>
           </div>
           <TransferProgressBar ratio={transferRatio(transfer)} label="传输进度" status={transferStatusText(transfer, 'desktop')} />
-          {#if transfer.direction === 'receive' && transfer.status === 'waiting'}
+          {#if waiting}
             <div class="transfer-actions">
-              <button type="button" class="btn btn-primary btn-sm" on:click={() => onAccept(transfer)}>接收</button>
-              <button type="button" class="btn btn-ghost btn-sm" on:click={() => onReject(transfer)}>拒绝</button>
+              <button type="button" class="btn btn-primary btn-sm" disabled={actionsBusy} on:click={() => onAccept(transfer)}>接收</button>
+              <button type="button" class="btn btn-ghost btn-sm" disabled={actionsBusy} on:click={() => onReject(transfer)}>拒绝</button>
             </div>
           {/if}
         </article>
@@ -90,7 +91,7 @@
       </div>
       <div class="transfer-list transfer-list--history">
           {#each historyEntries as entry (entry.transfer_id)}
-            <TransferHistoryRow {entry} remote={remoteMode} onLocation={remoteMode ? onViewLocation : onOpenLocation} />
+            <TransferHistoryRow {entry} remote={remoteMode} {onLocation} />
           {/each}
         </div>
       </div>

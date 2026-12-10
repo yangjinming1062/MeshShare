@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fetchAndSaveMobileFile, isSavedMobileFileCurrent, saveMobileResponse, type MobileDirectoryHandle, type MobileFileHandle, type MobileWritable } from '../src/mobileSave.ts';
-import { Sha256 } from '../src/sha256.ts';
 
 // Node 22 没有浏览器的 Web Locks，按同名请求的先后顺序运行回调。
 if (!navigator.locks) {
@@ -62,14 +62,13 @@ function fakeDirectory() {
   return { directory, files };
 }
 
+const sha256 = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
+
 test('two downloads with the same destination preserve the first successful file', async () => {
   const { directory, files } = fakeDirectory();
   const payloads = [new Uint8Array([1]), new Uint8Array([2])];
-  const results = await Promise.allSettled(payloads.map((bytes) => {
-    const hash = new Sha256();
-    hash.update(bytes);
-    return saveMobileResponse(directory, 'shared.bin', new Response(bytes), bytes.length, hash.digestHex());
-  }));
+  const results = await Promise.allSettled(payloads.map(bytes =>
+    saveMobileResponse(directory, 'shared.bin', new Response(bytes), bytes.length, sha256(bytes))));
   assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
   const winner = results.findIndex((result) => result.status === 'fulfilled');
   assert.deepEqual(files.get('shared.bin'), payloads[winner]);
@@ -78,8 +77,7 @@ test('two downloads with the same destination preserve the first successful file
 
 test('unrelated directories with the same basename can stream at the same time', { timeout: 1000 }, async () => {
   const bytes = new Uint8Array([1]);
-  const hash = new Sha256();
-  hash.update(bytes);
+  const digest = sha256(bytes);
   const bothReading = Promise.withResolvers<void>();
   let reading = 0;
   const downloads = Array.from({ length: 2 }, () => {
@@ -92,7 +90,7 @@ test('unrelated directories with the same basename can stream at the same time',
         controller.close();
       },
     }, { highWaterMark: 0 });
-    return saveMobileResponse(directory, 'shared.bin', new Response(body), bytes.length, hash.digestHex());
+    return saveMobileResponse(directory, 'shared.bin', new Response(body), bytes.length, digest);
   });
   await Promise.all(downloads);
   assert.equal(reading, 2);
@@ -123,46 +121,19 @@ test('writer acquisition failure removes the new empty entry so a retry can succ
     if (!options?.create || !fail) return handle;
     return { ...handle, createWritable: async () => { throw new Error('writer unavailable'); } };
   };
-  const hash = new Sha256();
-  hash.update(new Uint8Array([1]));
-  const save = () => saveMobileResponse(directory, 'file.bin', new Response(new Uint8Array([1])), 1, hash.digestHex());
+  const bytes = new Uint8Array([1]);
+  const save = () => saveMobileResponse(directory, 'file.bin', new Response(bytes), bytes.length, sha256(bytes));
   await assert.rejects(save(), /writer unavailable/);
   assert.ok(!files.has('file.bin'));
   fail = false;
   await save();
-  assert.deepEqual(files.get('file.bin'), new Uint8Array([1]));
-});
-
-test('keeps a verified file when completion notification fails', async () => {
-  const { directory, files } = fakeDirectory();
-  const bytes = new TextEncoder().encode('保存后通知失败仍保留');
-  const hasher = new Sha256();
-  hasher.update(bytes);
-
-  await saveMobileResponse(
-    directory,
-    '报告.txt',
-    new Response(bytes),
-    bytes.length,
-    hasher.digestHex(),
-  );
-  const completion = async () => {
-    throw new Error('HTTP 500');
-  };
-  await assert.rejects(async () => {
-    await completion();
-  }, /HTTP 500/);
-
-  assert.deepEqual(files.get('报告.txt'), bytes);
-  const savedHash = new Sha256();
-  savedHash.update(files.get('报告.txt')!);
-  assert.equal(savedHash.digestHex(), hasher.digestHex());
+  assert.deepEqual(files.get('file.bin'), bytes);
 });
 
 test('download only creates a new file after a missing-file result', async () => {
   const { directory, files } = fakeDirectory();
   const saveEmpty = (dir: MobileDirectoryHandle, path: string) =>
-    saveMobileResponse(dir, path, new Response(''), 0, new Sha256().digestHex());
+    saveMobileResponse(dir, path, new Response(''), 0, sha256(''));
   files.set('已有.txt', new Uint8Array([1]));
   await assert.rejects(saveEmpty(directory, '已有.txt'), /目标文件已存在/);
   await assert.rejects(saveEmpty(directory, '../文件'), /传输路径无效/);
@@ -184,16 +155,14 @@ test('verification failure removes only the original empty entry', async () => {
       controller.close();
     },
   }, { highWaterMark: 0 }));
-  await assert.rejects(saveMobileResponse(directory, 'replaced.bin', response, 0, new Sha256().digestHex()), /目标文件已变化/);
+  await assert.rejects(saveMobileResponse(directory, 'replaced.bin', response, 0, sha256('')), /目标文件已变化/);
   assert.deepEqual(files.get('replaced.bin'), new Uint8Array());
 });
 
 test('completion rechecks both the verified path and same-size modifications', async () => {
   const { directory, files } = fakeDirectory();
   const original = new TextEncoder().encode('one');
-  const hasher = new Sha256();
-  hasher.update(original);
-  const digest = hasher.digestHex();
+  const digest = sha256(original);
   const saved = await saveMobileResponse(directory, 'same.txt', new Response(original), original.length, digest);
   const current = () => isSavedMobileFileCurrent(saved, original.length, digest, new AbortController().signal);
   assert.equal(await current(), true);
@@ -210,9 +179,7 @@ test('a saved file with revoked read permission can be replaced in a new receive
   const { directory, files } = fakeDirectory();
   const replacement = fakeDirectory();
   const bytes = new Uint8Array([1, 2]);
-  const hasher = new Sha256();
-  hasher.update(bytes);
-  const digest = hasher.digestHex();
+  const digest = sha256(bytes);
   const signal = new AbortController().signal;
   const save = (target: MobileDirectoryHandle) => saveMobileResponse(target, 'report.txt', new Response(bytes), bytes.length, digest);
   const saved = await save(directory);
@@ -233,7 +200,7 @@ test('a saved file with revoked read permission can be replaced in a new receive
 test('cancellation wins when the saved file also becomes inaccessible', async () => {
   const { directory } = fakeDirectory();
   const controller = new AbortController();
-  const digest = new Sha256().digestHex();
+  const digest = sha256('');
   const saved = await saveMobileResponse(directory, 'report.txt', new Response(''), 0, digest);
   directory.getFileHandle = async () => {
     controller.abort(new Error('stopped'));
