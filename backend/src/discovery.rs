@@ -70,9 +70,9 @@ async fn browse_mdns(runtime: &Arc<NodeRuntime>) -> mdns_sd::Result<()> {
                     published = None;
                 }
             } else {
-                let advertisement = (active, node.capabilities.clone());
+                let advertisement = active;
                 if published.as_ref() != Some(&advertisement)
-                    && service_info(&node, &advertisement.0)
+                    && service_info(&node, &advertisement)
                         .and_then(|info| daemon.register(info))
                         .is_ok()
                 {
@@ -99,15 +99,28 @@ async fn browse_mdns(runtime: &Arc<NodeRuntime>) -> mdns_sd::Result<()> {
     receiver.map(|_| ())
 }
 
+/// DNS TXT 单条属性连同 `key=` 前缀最多 255 字节，超长会让 mdns-sd 编码线程 panic。
+const TXT_PROPERTY_MAX_BYTES: usize = 255;
+
+fn txt_value<'a>(key: &str, value: &'a str) -> &'a str {
+    let budget = TXT_PROPERTY_MAX_BYTES.saturating_sub(key.len() + 1);
+    if value.len() <= budget {
+        return value;
+    }
+    let mut end = budget;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 fn service_info(node: &NodeInfo, addresses: &[IpAddr]) -> mdns_sd::Result<ServiceInfo> {
     let host = format!("{}.local.", node.node_id.replace('-', ""));
     let protocol = PROTOCOL_VERSION.to_string();
-    let features = node.capabilities.join(",");
     let properties = [
-        ("node_id", node.node_id.as_str()),
-        ("node_name", node.node_name.as_str()),
-        ("protocol", protocol.as_str()),
-        ("features", features.as_str()),
+        ("node_id", txt_value("node_id", &node.node_id)),
+        ("node_name", txt_value("node_name", &node.node_name)),
+        ("protocol", txt_value("protocol", &protocol)),
     ];
     ServiceInfo::new(
         SERVICE_TYPE,
@@ -307,7 +320,7 @@ async fn run_peer_session(
 
 #[cfg(test)]
 mod tests {
-    use super::{dial_peer, service_info};
+    use super::{dial_peer, service_info, TXT_PROPERTY_MAX_BYTES};
     use crate::model::WireMessage;
     use crate::runtime::{NodeProfile, NodeRuntime, PeerEndpointSource};
     use crate::server;
@@ -584,6 +597,47 @@ mod tests {
             Some(node.node_id.as_str())
         );
         assert_eq!(info.get_addresses(), &HashSet::from(addresses));
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn mdns_txt_properties_fit_with_desktop_capabilities_and_long_names() {
+        let data = std::env::temp_dir().join(format!("meshshare-mdns-txt-{}", Uuid::new_v4()));
+        let runtime = NodeRuntime::new_with_profile(
+            data.clone(),
+            37881,
+            "test".into(),
+            NodeProfile::Desktop,
+        )
+        .expect("create runtime");
+        let mut node = runtime.node_info();
+        node.capabilities.push("x".repeat(300));
+        node.node_name = "测".repeat(86);
+        let addresses = [IpAddr::from([192, 168, 1, 2])];
+        let info = service_info(&node, &addresses).expect("compose mDNS service");
+        for property in info.get_properties().iter() {
+            let encoded_len =
+                property.key().len() + property.val().map_or(0, |value| value.len() + 1);
+            assert!(
+                encoded_len <= TXT_PROPERTY_MAX_BYTES,
+                "TXT 属性 {} 超过单条长度上限：{encoded_len}",
+                property.key()
+            );
+        }
+        let expected_name = "测".repeat(81);
+        assert_eq!(
+            info.get_property_val_str("node_name"),
+            Some(expected_name.as_str())
+        );
+        assert_eq!(
+            info.get_property_val_str("node_id"),
+            Some(node.node_id.as_str())
+        );
+        let protocol = crate::model::PROTOCOL_VERSION.to_string();
+        assert_eq!(
+            info.get_property_val_str("protocol"),
+            Some(protocol.as_str())
+        );
         let _ = std::fs::remove_dir_all(data);
     }
 
